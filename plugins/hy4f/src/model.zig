@@ -163,7 +163,7 @@ pub const Model = struct {
     /// Attention reads only the keys each query may see (`attendSparse`).
     attn_sparse: bool = false,
     /// The sparse path's query block on the sliding band and the causal prefix.
-    sparse_rows: c_int = 256,
+    sparse_rows: c_int = @intCast(config_mod.sparse_rows),
     /// With `attn_sparse`, the prompt route on one kernel per layer
     /// kind (`sparse_sk`: f32 q, keys and P on the tensor units as MLX's f32 matmuls run there under TF32) where the
     /// device, MLX's TF32 setting and the geometry allow; off: the f32 MLX ops route only.
@@ -397,9 +397,6 @@ pub fn cachedGroupKeys(c: *const Config, g: *Graph, ix: *const Indexer, cops: *c
 /// buffer itself, which the selection's score launch reads whole (`idx_sel.s2LogitsOn`).
 pub const GroupKeys = struct { keys: Array, all: ?Array = null };
 
-/// The kept buffer's rows beyond the complete groups at an allocation, and its granule.
-const pooli_slack: c_int = 512;
-const pooli_block: c_int = 1024;
 /// Tests only: a planted extra reference on the kept buffer before its update, so MLX cannot donate it (the slice
 /// update then copies it whole: the donation-identity check's red).
 pub var pooli_hold_fault: bool = false;
@@ -459,7 +456,7 @@ pub fn pooliReleaseHeld() void {
 /// before `p0` are taken only as far as this buffer is known to hold them written (`pooliWritten`: the served state's
 /// row count, kept host-side by cache and layer; a state the plugin did not leave counts as none), so a restore or an
 /// engine's copy re-pools. A new buffer (the first forward, past the capacity) re-pools every group; capacity is G +
-/// `pooli_slack` rounded to `pooli_block`.
+/// `config.pooli_slack` rounded to `config.pooli_block` (`config.pooliRows`, the bill's rule too).
 pub fn cachedGroupKeysInPlace(c: *const Config, g: *Graph, ix: *const Indexer, cops: *const abi.CacheOps, cache: abi.Handle, l: u32, tks: Array, kv_start: c_int, p0: c_int, min_groups: c_int) !GroupKeys {
     if (kv_start != 0) return error.Hy4fIdxCacheKeysNotFromZero;
     const r: c_int = @intCast(c.idx_ratio);
@@ -476,7 +473,8 @@ pub fn cachedGroupKeysInPlace(c: *const Config, g: *Graph, ix: *const Indexer, c
     const written = if (buf.ctx != null) (if (pooli_guard_off) cap else pooliWritten(cache, l, buf)) else 0;
     var valid = @min(@min(cap, written), @divTrunc(p0, r));
     if (cap < groups) {
-        buf = try g.zeros(&.{ @divTrunc(groups + pooli_slack + pooli_block - 1, pooli_block) * pooli_block, hd }, .float32);
+        const rows_new: c_int = @intCast(config_mod.pooliRows(@intCast(groups)));
+        buf = try g.zeros(&.{ rows_new, hd }, .float32);
         valid = 0;
     }
     if (valid >= groups) return .{ .keys = try g.sliceAxis(buf, 0, 0, groups), .all = buf };
@@ -970,7 +968,7 @@ pub fn windowAllowed(g: *Graph, qpos0: c_int, kpos0: c_int, n: c_int, l: c_int, 
 }
 
 /// Prompt forwards wider than this many rows take the tensor units' route (glm53f's threshold).
-pub const nax_min_rows: c_int = 8;
+pub const nax_min_rows: c_int = @intCast(config_mod.prompt_min_rows);
 
 /// Every query's selected rows on an indexed layer past the threshold (`selectGather`): `idx` `[S, W]` int32 and
 /// `valid` `[S, W]`, the selection run in the base path's attention pieces of rows (`queryChunk` at `t + 1` keys), so
@@ -978,9 +976,8 @@ pub const nax_min_rows: c_int = 8;
 /// evaluated before the next is built; under `Model.pf_host` (on the GPU) each piece is
 /// `selectTopkOn`'s and is handed to the GPU without the host's wait, the host then waiting for the piece
 /// `Switches.sel_depth` (`Config.sw.sel_depth`, d) before it (1: the piece before), so the GPU runs up to d pieces while
-/// the host builds the next and at most d + 1 pieces' transients are live (the bill's d pieces of the indexer beside an
-/// attention core that is not yet live; `config.indexedSet`). The same kernels in the same order on one stream: where
-/// the host waits moves no value. The wait is on the piece's own event (MLX's `eval` of a scheduled array waits for the
+/// the host builds the next and at most d + 1 pieces' transients are live (the working set prices them:
+/// `config.workingSet`). The same kernels in the same order on one stream: where the host waits moves no value. The wait is on the piece's own event (MLX's `eval` of a scheduled array waits for the
 /// array alone), so no later piece is waited for with it.
 pub fn selectRows(m: *const Model, g: *Graph, sl: Sel, nh: c_int, pos: c_int, t: c_int) !Picks {
     const c = &m.cfg;
@@ -1040,8 +1037,7 @@ pub fn selectRows(m: *const Model, g: *Graph, sl: Sel, nh: c_int, pos: c_int, t:
 /// Query rows of one gathered piece at `w` slots of `d` gathered values (keys and their latent part) and `heads`
 /// heads: the gathered rows and about six score-sized copies within `budget`.
 fn gatherRows(heads: c_int, w: c_int, d: c_int, budget: u64) c_int {
-    const per: u64 = @as(u64, @intCast(w)) * 4 * @as(u64, @intCast(d + 6 * heads));
-    return @intCast(std.math.clamp(budget / @max(per, 1), 1, 1 << 16));
+    return @intCast(config_mod.gatherRows(@intCast(heads), @intCast(w), @intCast(d), budget));
 }
 
 /// The absorbed core over gathered rows: query `i` of `q` `[1, H, n, D]` f32 reads the cached rows `idx[i]` (`[n, W]`

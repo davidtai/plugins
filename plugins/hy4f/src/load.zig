@@ -128,12 +128,25 @@ pub fn f32TOf(g: *Graph, t: Array) !Array {
     return g.keep(try s.contiguous(try s.transpose(try f32Copy(&s, t), &.{ 1, 0 })));
 }
 
+/// The kind of stream the engine loads on, by the kit's one predicate (`mlx.servesMetalKernels`: what `streamIsGpu`
+/// answers of the stream the engine loads on): the bill, the resident bytes and the load read it (plugin.zig), and the
+/// load refuses a stream of another kind.
+pub fn streamKind() config.StreamKind {
+    return if (kit.mlx.servesMetalKernels()) .gpu else .cpu;
+}
+
 pub fn load(ctx: *const abi.LoadCtx) !*Loaded {
     const src = ctx.weights orelse return error.UnsupportedWeightSource;
     const s: ops.Stream = if (ctx.stream.ctx) |p| .{ .ctx = p } else mlx.gpuStream();
-    // The parse's options as a load on this stream runs them (`config.configFor`: off the GPU every fused path
-    // declines to the composed MLX ops); the bill counts the same (`residentBytes`).
-    const c = config.configFor(config.of(ctx.parsed).*, if (mlx.streamIsGpu(s)) .gpu else .cpu);
+    // The parse's options as a load of the engine's stream kind runs them (`config.configFor`: off the GPU every fused
+    // path declines to the composed MLX ops), the kind the bill and the resident bytes price (`streamKind`). A
+    // stream of another kind would run options they do not price: refused.
+    const kind = streamKind();
+    if (mlx.streamIsGpu(s) != (kind == .gpu)) {
+        kit.log.err("hy4f: the load's stream is not of the kind the engine loads on ({s}): the bill prices that kind's options\n", .{@tagName(kind)});
+        return error.Hy4fLoadStreamKind;
+    }
+    const c = config.configFor(config.of(ctx.parsed).*, kind);
     const o = c.opts;
     const ld = try gpa.create(Loaded);
     errdefer gpa.destroy(ld);

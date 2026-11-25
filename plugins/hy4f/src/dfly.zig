@@ -159,7 +159,7 @@ fn need(src: *const quant_abi.Source, comptime fmt: []const u8, args: anytype) !
 /// the projections as stored, the norms and sinks in f32, kv_b split per head. Under `cfg.lean` the projections
 /// that read one input are fused (`keepFused`) and kv_b's halves widened to f32, all built in a scope the store does not
 /// keep: after the eval the store holds those and no part they came from, the same bytes as without the switch
-/// (`config.dflyDerivedBytes`).
+/// (`config.dflyHeld`).
 pub fn load(m: *const model.Model, src: *const quant_abi.Source) !*Dfly {
     const c = &m.cfg;
     const dc = c.dfly.?;

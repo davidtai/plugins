@@ -59,9 +59,9 @@ pub const Opts = struct { gemv: bool = false, pf: bool = false };
 pub const MAX_LAYERS = hash.MAX_LAYERS;
 pub const MAX_COLS = hash.MAX_COLS;
 
-/// Keys of the SSD tables: never loaded by the engine.
+/// Keys of the SSD tables: never loaded by the engine (the load's keep rule, `config.keeps`, owns the test).
 pub fn isTableKey(key: []const u8) bool {
-    return std.mem.indexOf(u8, key, ".engram_layer.multi_head_embedding.embedding.") != null;
+    return @import("../../config.zig").isEngramTableKey(key);
 }
 
 /// The Engram fields of the pack's config.json (`text_config`, the token ids from the top level).

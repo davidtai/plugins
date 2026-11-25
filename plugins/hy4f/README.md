@@ -14,9 +14,11 @@ decline and the composed MLX ops run.
 ## Requirements
 
 - mlx-serve 26.11.3 or later, with the native drafter hook (`SpecHooks.native_drafter`, a native round on the engine's
-  cache that the host settles after the round, `Forward.settles_round`; on a host without it the drafter stays off)
-  and the plugin ABI's prefill options (`BillFlags.cp_stride_on_chunk`, `BillFlags.prefill_keep_cache`). The
-  plugin's bill asks for both prefill options, so the server needs no extra flags or environment words for them.
+  cache that the host settles after the round, `Forward.settles_round`; on a host without it the drafter stays off),
+  the plugin ABI's prefill options (`BillFlags.cp_stride_on_chunk`, `BillFlags.prefill_keep_cache`) and its request
+  price (`BillFlags.prices_request`). The plugin's bill asks for both prefill options, so the server needs no extra
+  flags or environment words for them. It gives the request's byte rates (KV and ring rows, the slot's state at a
+  position, one forward's working set) and the engine counts the rows, positions and copies.
 - turboexl3 (davidtai/turboexl3) at the line build.zig.zon names; turboexl3_hy4f pins the same line.
 
 ## What it runs

@@ -4,7 +4,7 @@
 //! The layers allocate like sizes within a forward, but the engine's prompt cache limit (2 GiB as served)
 //! releases every buffer freed past it, and MLX reuses a cached buffer only near its request's size, so each layer
 //! allocates its working set afresh. At the run's first layer (layer 0), MLX's cache limit goes up by `cap`
-//! (`config.layerEnvelope`: the prompt bill's one-layer working set at the forward's rows and keys) and stays there
+//! (`config.reuseCap`: a one-layer working set bound at the forward's rows and keys) and stays there
 //! through the run: what a layer frees stays cached, and the run's next layer takes it back. The cache holds only what
 //! the run's layers freed and did not take back, at most the cap; the limit is not lowered inside the run, since MLX
 //! trims a cache over its limit from its oldest buffers, the held ones. At the run's end the limit goes back to the
@@ -20,16 +20,17 @@
 //! at the begin of a forward that does not hold (a decode step, a verify window, a short tail chunk), at a slot's
 //! release and at the unload, never inside a forward: a carried run's limit only rises (base + the largest cap of its
 //! forwards), since a lowered limit trims the held buffers first (oldest first). Level 3's cap adds layer 0's dense
-//! MLP set (`denseSet`), which no other layer reuses. The schedule (`Schedule`) keeps glm53f's runs of same-kind layers:
-//! the plugin's one kind makes its one run.
+//! MLP set (`config.denseSet`), which no other layer reuses. The schedule (`Schedule`) keeps glm53f's runs of
+//! same-kind layers: the plugin's one kind makes its one run.
 //!
 //! Only which buffer an array uses changes: the same kernels over the same rows, so the same words. Memory: the cache
-//! holds at most `cap` more than the engine's limit through a run, not billed (as glm53f's): at an 8192-row chunk of a
-//! 16K prompt, `cap` is the test's printed figure (`hy4f pf reuse: the cap ...`). MLX's peak memory is never reset
-//! here; the pass line at a prompt forward's end prints what a run's first layer left and the most the cache held.
+//! holds at most `cap` more than the engine's limit through a run, and the bill's working set counts it
+//! (`config.workingSet` adds `config.reuseCap`, the same function): at an 8192-row chunk of a 16K prompt, `cap` is the
+//! test's printed figure (`hy4f pf reuse: the cap ...`). MLX's peak memory is never reset here; the pass line at a
+//! prompt forward's end prints what a run's first layer left and the most the cache held.
 //! copied_from: CommunityServe/plugins plugins/glm53f/src/pf_reuse.zig (`Schedule`, `Mlx`, the module
 //! schedule, the Fake and its tests); edits: a run keyed by a layer's kind (`u8`, two levels) in place of KDA, a run
-//! may start at the layer that ends the previous one, the cap from the plugin's bill (`config.layerEnvelope`) for the
+//! may start at the layer that ends the previous one, the cap from the plugin's bill (`config.reuseCap`) for the
 //! whole forward, `min_rows` a variable (the GPU proofs run 30-row prompts), Hy4's pattern in the tests; level 3's
 //! run carried across prompt forwards (`Carry`, `release`) up to the prompt's last chunk (`promptStart`).
 
@@ -218,18 +219,9 @@ pub const Mlx = struct {
 /// The plugin's schedule (forwards are serial); the GPU proofs read its stats.
 pub var schedule: Schedule(Mlx) = .{ .b = .{} };
 
-/// Level 3's raise past `config.layerEnvelope`: the dense MLP's gate, up and activation `[rows, intermediate]` f32
-/// (`layerTransient`'s dense term), the set of layer 0 that no MoE layer reuses; 0 without a dense layer.
-pub fn denseSet(c: *const config.Config, rows: u64) u64 {
-    for (c.dense_mlp[0..c.num_hidden_layers]) |d| {
-        if (d) return rows * c.intermediate_size * 4 * 3;
-    }
-    return 0;
-}
-
-/// A prompt forward's raise: the bill's one-layer envelope and `denseSet`.
+/// A prompt forward's raise (`config.reuseCap`: the working set the bill prices counts the same bytes).
 pub fn capFor(c: *const config.Config, rows: u64, pos: u64) u64 {
-    return config.layerEnvelope(c, rows, pos + rows) + denseSet(c, rows);
+    return config.reuseCap(c, rows, pos);
 }
 
 /// Level 3: the end position of the prompt the engine is prefilling (`CacheHooks.resume_prompt`'s whole prompt, before
@@ -357,8 +349,8 @@ test "hy4f pf reuse: no limit set outside a prompt forward of min_rows or more w
 
 test "hy4f pf reuse: the cap at the pack's geometry, a 16K prompt in 8192-row chunks (the memory a run may hold past the engine's limit)" {
     const c = try packConfig();
-    const first = config.layerEnvelope(&c, 8192, 8192);
-    const second = config.layerEnvelope(&c, 8192, 16384);
+    const first = capFor(&c, 8192, 0);
+    const second = capFor(&c, 8192, 8192);
     std.debug.print("hy4f pf reuse: the cap at 8192 rows: {d} MiB (keys 8192), {d} MiB (keys 16384)\n", .{ first >> 20, second >> 20 });
     try testing.expect(second >= first and first > 0);
     // off: the module schedule never starts (a call into MLX here would fail the MLX-free binary)
@@ -506,14 +498,16 @@ test "hy4f pf reuse: level 3's last chunk (Carry.into) goes on with the carried 
     try testing.expectEqual(@as(?u64, null), prompt_end);
 }
 
-test "hy4f pf reuse: level 3's cap adds the dense MLP's set at a 3584-row chunk of a 17,492-token prompt (keys 3584 and 17492)" {
+test "hy4f pf reuse: level 3's cap is the bill's raise, the dense MLP's set in it, at a 3584-row chunk of a 17,492-token prompt (keys 3584 and 17492)" {
     const c = try packConfig();
-    const dense = denseSet(&c, 3584);
+    const dense = config.denseSet(&c, 3584);
     try testing.expectEqual(@as(u64, 3584 * 13824 * 4 * 3), dense);
+    var no_dense = c;
+    no_dense.dense_mlp = @splat(false);
     for ([_]u64{ 0, 17492 - 3584 }) |pos| {
-        const env = config.layerEnvelope(&c, 3584, pos + 3584);
         const l3 = capFor(&c, 3584, pos);
-        std.debug.print("hy4f pf reuse: the cap at 3584 rows, keys {d}: the envelope {d} MiB, level 3 {d} MiB (+{d} MiB dense MLP)\n", .{ pos + 3584, env >> 20, l3 >> 20, dense >> 20 });
-        try testing.expectEqual(env + dense, l3);
+        std.debug.print("hy4f pf reuse: the cap at 3584 rows, keys {d}: {d} MiB (+{d} MiB dense MLP)\n", .{ pos + 3584, l3 >> 20, dense >> 20 });
+        try testing.expectEqual(config.reuseCap(&c, 3584, pos), l3);
+        try testing.expectEqual(capFor(&no_dense, 3584, pos) + dense, l3);
     }
 }

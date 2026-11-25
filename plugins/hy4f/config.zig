@@ -66,6 +66,8 @@ pub const Config = struct {
     dfly: ?Dfly = null,
     /// The options the parse took (`parseWith`); `configFor` derives a load's from them.
     opts: Options = .{},
+    /// The pack's tensors the load turns into copies (`scanStored`, at a parse that reads the pack).
+    stored: Stored = .{},
     /// The indexer's pooled group keys kept in the cache, one `.ssm` state per indexed layer (`model.cachedGroupKeys`);
     /// off, every forward pools them afresh.
     idx_cache: bool = false,
@@ -209,7 +211,7 @@ pub const Switches = struct {
     /// (`model.promptEnd`) 0 evaluates each prompt layer's output and waits for it; 1 hands every prompt layer's output
     /// to the GPU without the host's wait (as glm53f's prompt cadence does), at the cut points 0 has.
     cadence: u8 = 0,
-    /// (`src/pf_reuse.zig`) 0 leaves MLX's cache limit alone; 3 raises it, by `layerEnvelope`, through one run of every
+    /// (`src/pf_reuse.zig`) 0 leaves MLX's cache limit alone; 3 raises it, by `reuseCap`, through one run of every
     /// layer from layer 0 of a prompt forward of 2048 rows or more, so a layer takes back the buffers the layers before
     /// it freed; the run is carried across a prompt's consecutive prompt forwards and ended at its last chunk (the
     /// prompt's length from `CacheHooks.resume_prompt`; without it no run carries).
@@ -220,8 +222,8 @@ pub const Switches = struct {
     router_kit: bool = false,
     /// (`model.selectRows` under `Model.pf_host`; 1 to `max_sel_depth`) after handing selection piece `i` to the GPU
     /// the host waits for piece `i - sel_depth`, so up to `sel_depth` pieces run while it builds the next. 1 waits on
-    /// the piece before. The same kernels in the same order on one stream. The bill carries `sel_depth` pieces'
-    /// indexer transient (`layerEnvelope`).
+    /// the piece before. The same kernels in the same order on one stream. The working set carries the pieces in flight
+    /// (`selectionBytes`).
     sel_depth: u8 = 1,
 };
 
@@ -398,13 +400,17 @@ pub fn configFor(c: Config, kind: StreamKind) Config {
     return r;
 }
 
-/// The resident bytes of a load of `c` on a `kind` stream: the shards', the copies the load derives and the Engram's
-/// projections (`derivedBytes`), the Engram's LRU (`lru` where the pack has Engram layers), the first Engram layer's
-/// row scales where they are held, and the drafter's file (a fixture's rides the shards) and derived copies.
+/// The resident bytes of a load of `c` on a `kind` stream: the engine's shard bytes less their headers and the tensors
+/// the load never keeps or frees for its own copies, the copies the load makes (`derivedHeld`), the drafter's
+/// (`dflyHeld`), the Engram's LRU (`lru` where the pack has Engram layers) and the first Engram layer's row scales where
+/// they are held (both in host RAM).
 pub fn residentFor(c: *const Config, kind: StreamKind, shards: u64, lru: u64) u64 {
     const r = configFor(c.*, kind);
+    const s = if (r.stored.read) r.stored else publishedStored(&r);
+    const k = derivedHeld(&r, &s);
+    const d = dflyHeld(&r, &s);
     const engram_lru: u64 = if (r.engramCount() > 0) lru else 0;
-    return shards + derivedBytes(&r) + engram_lru + engramScalesBytes(&r) + (if (r.dfly) |d| d.file_bytes else 0) + dflyDerivedBytes(&r);
+    return (shards + k.plus + d.plus + engram_lru + engramScalesBytes(&r)) -| (k.minus + d.minus + s.headers + s.dropped);
 }
 
 /// The cache rows' bytes per value: f32.
@@ -442,16 +448,18 @@ pub const Dfly = struct {
     /// (Exact) the drafter's fewest launches: the projections that read one input fused into one matmul each (q_a |
     /// kv_a | linear_gate; mlp gate | up; hidden_correction gate | up), kv_b's halves widened to f32 once at the load,
     /// the input cast to bf16 once. The load keeps the fused copies and the f32 halves in place of the parts they come
-    /// from: the same resident bytes as off (`dflyDerivedBytes`).
+    /// from: the same resident bytes as off (`dflyHeld`).
     lean: bool = false,
     /// (Exact) the drafter's kv_b matmuls on its halves as stored (bf16) in MLX's NAX GEMM with the weight tiles
     /// widened in registers (`kvb_mix.matmulBf16`, where MLX's f32 matmuls run that GEMM: TF32 on), in place of the f32
-    /// copies; with `lean` the load keeps the bf16 halves and not the f32 ones (`dflyDerivedBytes`). Elsewhere the
+    /// copies; with `lean` the load keeps the bf16 halves and not the f32 ones (`dflyHeld`). Elsewhere the
     /// forward widens them a call, as without `lean`.
     kvb16: bool = false,
     /// (Exact) each draft layer's selected history rows in one launch (`src/dfly_rows.zig`) in place of MLX's
     /// ArgPartition (its full merge sort); the same words.
     rows: bool = false,
+    /// `dfly.safetensors`' tensors as stored, from its header (`checkDflyHeader`).
+    stored: DflyStored = .{},
 };
 
 /// A `dfly_*` key at the config's root (the pack's) or in `text_config`.
@@ -631,6 +639,7 @@ pub fn checkDflyHeader(c: *const Config, d: *Dfly, json: []const u8) ?[]const u8
         const sh = field(e.value_ptr.object, "shape") orelse return "a tensor has no shape";
         if (sh != .array or sh.array.items.len != w.rank) return "a tensor's rank differs";
         for (sh.array.items, 0..) |dim, i| if ((int(dim) orelse return "a tensor's shape") != w.shape[i]) return "a tensor's shape differs";
+        _ = classifyDfly(&d.stored, local, tensorOf(e.value_ptr.*) orelse return "a tensor has no data offsets");
         seen += 1;
     }
     if (seen != want.len) return "a tensor the drafter reads is missing";
@@ -853,6 +862,11 @@ pub fn parseWith(dir: *const abi.PackDir, config_json: abi.Str, settings_json: a
     applyOptions(&c, o);
     c.opts = o;
     if (c.engram_scales0 and c.engramCount() > 0 and c.engram_rows0 == 0) return unsupported("the first Engram layer's row scales need its table sizes (engram_layer_head_vocab_sizes)");
+    // The pack's tensors the load turns into copies, for the resident bytes (discovery's stub parse reads none).
+    if (!stub) c.stored = scanStored(dir) orelse blk: {
+        kit.log.warn("hy4f: the shards' safetensors headers do not read: the resident bytes assume the published packs' dtypes\n", .{});
+        break :blk .{};
+    };
     p.cache.sliding_ring = c.ring();
     c.idx_cache = o.idx_cache;
     // The Engram's id history rides layer 0's recurrent entry (`engram_hook.history_layer`); the indexer's kept group
@@ -904,49 +918,716 @@ pub fn of(p: *const abi.Parsed) *const Config {
 }
 
 // ── the bill ──
+//
+// hy4f prices its requests (`BillFlags.prices_request`): its Bill gives byte rates and the engine owns every count
+// (KV rows, ring rows, checkpoint positions, copies; mlx-serve's `admission/price.zig`). Each rate is priced for `c` as
+// its load runs it (`configFor` of the load's stream kind, `load.streamKind`).
 
-/// One indexed layer's cache bytes per token.
+/// One indexed layer's cache bytes per token: its f32 row of the latent and the roped key (`indexedK`) and of the
+/// indexer's token key (`indexedV`).
 pub fn indexedRowBytes(c: *const Config) u64 {
     return @as(u64, c.indexedK() + c.indexedV()) * kv_elem;
 }
 
-/// One sliding layer's ring bytes (the ring's rows, whatever the context).
-pub fn slidingRingBytes(c: *const Config) u64 {
-    return @as(u64, c.ring()) * (c.slidingK() + c.slidingV()) * kv_elem;
-}
-
-/// KV per token (the indexed layers, with their kept group keys under `idx_cache`: one f32 key per `ratio` tokens)
-/// and the sliding rings, a slot's fixed share.
+/// `Bill.kv_per_token`: the bytes one token adds to the slot's KV buffers, the indexed layers' rows. The indexer's kept
+/// group keys are the slot's state (`stateBytes`), not a KV row.
 pub fn kvPerToken(c: *const Config) u64 {
-    const keys: u64 = if (c.idx_cache) (@as(u64, c.idx_head_dim) * 4 + c.idx_ratio - 1) / c.idx_ratio else 0;
-    return c.indexedCount() * (indexedRowBytes(c) + keys);
-}
-pub fn fixedSlotBytes(c: *const Config) u64 {
-    return (c.num_hidden_layers - c.indexedCount()) * slidingRingBytes(c);
+    return c.indexedCount() * indexedRowBytes(c);
 }
 
-/// What the load holds beyond the shards' bytes: the f32 copies it derives (each MoE layer's router, under
-/// `router_nax` its fp16 transpose, 2 B; each indexed layer's indexer, every hyper-connection's transposed mix:
-/// one f32 `[in, out]` a site, `load.f32TOf`, no widening held beside it), kv_b's per-head k and v copies (stored dtype,
-/// 2 B), and the Engram's f32 projections (`engram_layers` x (hc + 1) value and key projections with their biases; under
-/// `engram_gemv` a layer holds them bf16, half that, or f32 where its joined weight is not aligned, so the f32
-/// term bounds both). The Engram's LRU is billed by the caller.
-pub fn derivedBytes(c: *const Config) u64 {
+/// `Bill.fixed_slot_bytes`: the bytes one ring row adds over the sliding layers, each an f32 row of the latent and the
+/// roped key (`slidingK`, `slidingV`). The engine counts the rings' rows.
+pub fn ringRowBytes(c: *const Config) u64 {
+    return (c.num_hidden_layers - c.indexedCount()) * @as(u64, c.slidingK() + c.slidingV()) * kv_elem;
+}
+
+/// The kept group keys' buffer under `Config.idx_pooli` (`model.cachedGroupKeysInPlace`): an allocation for `groups`
+/// complete groups holds `groups + pooli_slack` rows rounded up to `pooli_block`.
+pub const pooli_slack: u64 = 512;
+pub const pooli_block: u64 = 1024;
+
+pub fn pooliRows(groups: u64) u64 {
+    return (groups + pooli_slack + pooli_block - 1) / pooli_block * pooli_block;
+}
+
+/// One indexed layer's kept group keys at position `p` (`Config.idx_cache`), f32 `[rows, idx_head_dim]`: none at or
+/// below the threshold, where the forward drops them; under `idx_pooli` the buffer's rows at the groups of `p`
+/// (`pooliRows`; the buffer last grew at an earlier position, so it holds at most this many rows and fewer than one
+/// `pooli_block` less), else the groups alone.
+pub fn groupKeysBytes(c: *const Config, p: u64) u64 {
+    if (!c.idx_cache or p <= c.candidate()) return 0;
+    const groups = p / c.idx_ratio;
+    const rows = if (c.idx_pooli) pooliRows(groups) else groups;
+    return rows * c.idx_head_dim * 4;
+}
+
+/// The Engram's id history (`engram_hook.setHistory`): f32 `[1, 3]` in layer 0's `.conv` state.
+pub const engram_history_bytes: u64 = 3 * 4;
+
+/// The drafter's source row of the slot at position `p` (`round.keepTail`, `dfly.Dfly.setTail`): its hidden f32
+/// `[1, H]` and, past the threshold, each draft layer's selection bool `[1, p]`; 0 without the drafter.
+pub fn dflyTailBytes(c: *const Config, p: u64) u64 {
+    const d = c.dfly orelse return 0;
+    if (p == 0) return 0;
+    return @as(u64, c.hidden_size) * 4 + (if (p > c.candidate()) @as(u64, d.layers) * p else 0);
+}
+
+/// `Bill.ssm_checkpoint` at `Shape.context` = `p`: one copy of the slot's state at `p`: the indexed layers' kept group
+/// keys, the Engram's id history and the drafter's source row. The engine counts the live copy and each checkpoint.
+pub fn stateBytes(c: *const Config, p: u64) u64 {
+    const history: u64 = if (c.engramCount() > 0 and p > 0) engram_history_bytes else 0;
+    return c.indexedCount() * groupKeysBytes(c, p) + history + dflyTailBytes(c, p);
+}
+
+/// How the load's forward runs where a runtime fact decides it, read from the predicates the forward reads (plugin.zig
+/// `serveOf`), so the bill and the forward take one decision.
+pub const Serve = struct {
+    /// The prompt attention kernel (`sparse_sk.available` and `sparse_sk.fits`) at an indexed and at a sliding layer.
+    sk_indexed: bool = false,
+    sk_sliding: bool = false,
+    /// Prompt forwards of fewer rows raise no cache limit (`pf_reuse.min_rows`).
+    reuse_min_rows: u64 = 2048,
+};
+
+/// hy4f's Bill at `shape` for `c` as its load runs it (`configFor` of the load's stream kind). `prefill` is the working
+/// set's hook (plugin.zig's, over `workingSet`). The forward forms no score sheet (`prefill_score_width` 0); the state is
+/// all in `ssm_checkpoint` (`state_per_token` 0).
+pub fn billFor(c: *const Config, shape: *const abi.Shape, prefill: @FieldType(abi.Bill, "prefill_bytes")) abi.Bill {
+    return .{
+        .kv_per_token = kvPerToken(c),
+        .fixed_slot_bytes = ringRowBytes(c),
+        .ssm_checkpoint = stateBytes(c, shape.context),
+        .prefill_score_width = 0,
+        .prefill_bytes = prefill,
+        .flags = .{ .cp_stride_on_chunk = true, .prefill_keep_cache = true, .prices_request = true },
+    };
+}
+
+// ── the working set ──
+
+/// The bytes of one attention piece's `[heads, rows, keys]` f32 scores: the forward cuts a chunk's query rows to it.
+pub const attn_piece_bytes: u64 = 256 << 20;
+
+/// Query rows of one attention piece at `keys` keys (the sink's column included), `heads` query heads.
+pub fn pieceRows(heads: u64, keys: u64, budget: u64) u64 {
+    return std.math.clamp(budget / @max(heads * keys * 4, 1), 1, 1 << 16);
+}
+
+/// Query rows of one gathered piece (`model.attendSparse`) at `w` slots of `d` gathered values and `heads` heads: the
+/// gathered rows and about six score-sized copies within `budget`.
+pub fn gatherRows(heads: u64, w: u64, d: u64, budget: u64) u64 {
+    return std.math.clamp(budget / @max(w * 4 * (d + 6 * heads), 1), 1, 1 << 16);
+}
+
+/// The sparse path's query block on the sliding band and the causal prefix (`model.Model.sparse_rows`).
+pub const sparse_rows: u64 = 256;
+
+/// Forwards of more rows than this take the prompt routes (`model.nax_min_rows`); this many or fewer are a decode
+/// step or a verify window.
+pub const prompt_min_rows: u64 = 8;
+
+/// The streams a forward carries across its layers: a layer's input and output `[rows, 4, H]` f32.
+pub fn streamsBytes(c: *const Config, rows: u64) u64 {
+    return rows * hc_streams * @as(u64, c.hidden_size) * 4 * 2;
+}
+
+/// One layer's transient outside attention and the experts, at `rows` rows: the streams `[rows, 4, H]` f32 (4
+/// copies: the input, the flat stack, the update, the result), `[rows, H]` f32 arrays (12: the collapse, norms, gate,
+/// outputs), the q/gate projections `[rows, heads x 256]` f32 (3), the dense MLP's `[rows, intermediate]` (3), and
+/// the router's `[rows, E]` f32 (4).
+pub fn layerTransient(c: *const Config, rows: u64) u64 {
     const h: u64 = c.hidden_size;
-    var b: u64 = (hc_streams * h * hc_streams) * 4;
-    for (0..c.num_hidden_layers) |li| {
-        const l: u32 = @intCast(li);
-        const heads: u64 = c.headsOf(l);
-        b += 2 * (hc_streams * h * 2 * hc_streams) * 4;
-        b += heads * (c.qk_nope + c.v_head) * @as(u64, c.kv_lora_rank) * 2;
-        if (!c.dense_mlp[l]) b += h * c.num_experts * @as(u64, if (c.router_nax) 2 else 4);
-        if (c.indexed[l]) {
-            const hd: u64 = c.idx_head_dim;
-            b += (c.idx_heads * hd * @as(u64, c.q_lora_rank) + c.idx_heads * h + hd * h + 2 * hd * hd + c.idx_ratio * hd) * 4;
+    const qw: u64 = @as(u64, @max(c.heads, c.swa_heads)) * @max(c.qkHead(), c.v_head);
+    return rows * hc_streams * h * 4 * 4 + rows * h * 4 * 12 + rows * qw * 4 * 3 + rows * c.intermediate_size * 4 * 3 +
+        rows * c.num_experts * 4 * 4;
+}
+
+/// One routed-experts call at `rows` rows: the latent input, `P = rows x top_k` pairs' gate, up and activation
+/// `[P, moe_inter]` f32, their outputs `[P, routed_hidden]` f32, the sum.
+pub fn moeCallBytes(c: *const Config, rows: u64) u64 {
+    const pairs = rows * c.top_k;
+    return rows * c.routed_hidden * 4 * 2 + pairs * (3 * @as(u64, c.moe_intermediate_size) + c.routed_hidden) * 4;
+}
+
+/// The head at `rows` rows: the hidden and the logits `[rows, vocab]` f32, 4 copies.
+pub fn headBytes(c: *const Config, rows: u64) u64 {
+    return rows * @as(u64, c.hidden_size) * 4 * 2 + rows * @as(u64, c.vocab_size) * 4 * 4;
+}
+
+/// An attention call's query side at `rows` rows: the absorbed query and the latent output `[heads, rows, kv_lora +
+/// rope]` f32 (2 copies each: the pieces' outputs and their join, or the prompt kernel's output) and, without `kvb_mix`,
+/// kv_b's f32 head-split weights `[heads, nope + v, kv_lora]`.
+fn attnQuery(c: *const Config, heads: u64, rows: u64) u64 {
+    const kvb: u64 = if (c.opts.kvb_mix) 0 else heads * (c.qk_nope + c.v_head) * @as(u64, c.kv_lora_rank) * 4;
+    return heads * rows * (c.kv_lora_rank + c.qk_rope) * 4 * 4 + kvb;
+}
+
+/// The composed core's pieces (`model.attendPieces`) at `rows` queries against `keys` keys, per piece of `pieceRows`
+/// rows: `[heads, p, keys]` f32, 6 copies (the scores, the masked scores, the sink's concat, the softmax, its slice, the
+/// mask's broadcast), and `[p, keys]` 4 copies (the masks, i32 and bool).
+fn attnPieces(heads: u64, rows: u64, keys: u64) u64 {
+    const p = @min(rows, pieceRows(heads, keys, attn_piece_bytes));
+    return heads * p * keys * 4 * 6 + p * keys * 4 * 4;
+}
+
+/// `model.foldedCore` (`model.attendSparse` without a selection: an indexed layer below the threshold, a sliding
+/// layer's band) at `rows` queries over `keys` keys, `window` the keys a query reads at most (null: every earlier one):
+/// per block of rows, the scores `[1, heads x n, L + 1]` f32 (6 copies) and the masks `[n, L]` (i32, bool and the heads'
+/// broadcast).
+fn foldedBytes(heads: u64, rows: u64, keys: u64, window: ?u64) u64 {
+    const span = if (window) |w| sparse_rows + w else keys;
+    const n = @min(rows, @min(sparse_rows, pieceRows(heads, span + 1, attn_piece_bytes)));
+    const l = if (window) |w| @min(keys, w - 1 + n) else keys;
+    return heads * n * (l + 1) * 4 * 6 + n * l * (4 + 1) + heads * n * l;
+}
+
+/// `model.gatherCore` over each query's `w` selected rows (`model.attendSparse`'s gathered route: decode and verify
+/// rows, or a prompt where the kernel does not run) at `rows` queries, per piece of `gatherRows` rows: the rows
+/// `[n, w, kv_lora + rope]` f32, the scores `[n, heads, w + 1]` f32 (6 copies) and the slots' validity.
+fn gatherBytes(c: *const Config, heads: u64, rows: u64, w: u64) u64 {
+    const d: u64 = c.kv_lora_rank + c.qk_rope;
+    const n = @min(rows, gatherRows(heads, w, d + c.kv_lora_rank, attn_piece_bytes));
+    return n * w * d * 4 + n * heads * (w + 1) * 4 * 6 + n * w;
+}
+
+/// A query's selected slots at `groups` complete groups (`idx_sel.outWidth` of `idx_sel.selK`): the top groups' tokens
+/// and its own group's.
+pub fn pickWidth(c: *const Config, groups: u64) u64 {
+    return (@min(@as(u64, c.idx_group_topk) - 1, groups) + 1) * c.idx_ratio;
+}
+
+/// One composed selection piece's transient at `rows` queries against `keys` keys: the per-head scores
+/// `[rows, idx_heads, G]` f32 (2 copies), the logits and selection `[rows, G]` (4 copies) and the token mask
+/// `[rows, keys]` (2 copies). An upper bound of both composed routes' pieces (`model.selectGather`'s and, smaller,
+/// `model.selectMask`'s).
+pub fn indexerPiece(c: *const Config, rows: u64, keys: u64) u64 {
+    const groups = keys / c.idx_ratio + 1;
+    return 2 * rows * c.idx_heads * groups * 4 + 4 * rows * groups * 4 + 2 * rows * keys * 4;
+}
+
+/// The selection at `rows` queries whose keys end at `seq`, past the threshold (`model.selectRows`). Under
+/// `Model.pf_host` each piece of `pieceRows` rows holds the heads' scores `[idx_heads, n, G]` f32, their sum `[n, G]` and
+/// its picks `[n, W]` (the top-k's slots, their clamp and validity), with up to `Switches.sel_depth` pieces on the GPU
+/// beside the one the host builds; every row's picks are kept, joined and made the kernel's slot list. Without it, one
+/// composed piece at a time (`indexerPiece`).
+fn selectionBytes(c: *const Config, rows: u64, seq: u64) u64 {
+    const keys = seq + 1;
+    const p = @min(rows, pieceRows(c.heads, keys, attn_piece_bytes));
+    if (!c.opts.pf_host) return indexerPiece(c, p, keys);
+    const groups = seq / c.idx_ratio;
+    const w = pickWidth(c, groups);
+    const piece = p * groups * 4 * (@as(u64, c.idx_heads) + 1) + p * w * (4 + 4 + 1);
+    const live = @min((rows + p - 1) / p, @as(u64, @max(c.sw.sel_depth, 1)) + 1);
+    return live * piece + rows * w * (4 + 1) * 2 + rows * w * 4;
+}
+
+/// The group keys' pooling at `seq` keys on an indexed layer past the threshold. A new buffer (the first forward past
+/// it, the buffer outgrown, a restored state) pools every group: `idx_sel.poolFresh`'s one launch, `[G, idx_dim]` f32,
+/// under `idx_poolf`, else `model.groupKeysAt`'s op chain (6 copies of the `[keys, idx_dim]` token keys, and the keys),
+/// beside the buffer or keys it replaces. Without `idx_cache` every forward pools them afresh.
+fn repoolBytes(c: *const Config, seq: u64) u64 {
+    const hd4: u64 = @as(u64, c.idx_head_dim) * 4;
+    const groups = seq / c.idx_ratio;
+    const chain = 6 * seq * hd4 + groups * hd4;
+    if (!c.idx_cache) return chain;
+    const fresh = if (c.idx_poolf) groups * hd4 else chain;
+    const old = if (c.idx_pooli) groupKeysBytes(c, seq) else groups * hd4;
+    return fresh + old;
+}
+
+/// An indexed layer's attention at `rows` queries whose keys end at `seq`, on the route the load's options and `sv`
+/// pick (`model.attention`): the query side, then below the threshold the core over every key, past it the selection,
+/// the group keys' pooling and the core over the selected rows (at a prompt where the kernel runs, its output alone, in
+/// the query side; else the gathered pieces; the composed pieces without `attn_sparse`).
+fn indexedSet(c: *const Config, sv: Serve, rows: u64, seq: u64) u64 {
+    const heads: u64 = c.heads;
+    const keys = seq + 1;
+    const sk = rows > prompt_min_rows and sv.sk_indexed;
+    const q = attnQuery(c, heads, rows);
+    if (seq <= c.candidate()) {
+        if (!c.opts.attn_sparse) return q + attnPieces(heads, rows, keys);
+        return q + (if (sk) 0 else foldedBytes(heads, rows, seq, null));
+    }
+    const ix = selectionBytes(c, rows, seq) + repoolBytes(c, seq);
+    if (!c.opts.attn_sparse) return q + ix + attnPieces(heads, rows, keys);
+    const core = if (sk) 0 else gatherBytes(c, heads, rows, pickWidth(c, seq / c.idx_ratio));
+    return q + ix + core;
+}
+
+/// A sliding layer's attention at `rows` queries whose keys end at `seq` (`model.attention`): the query side, the ring
+/// view's latent and roped key joined into one key row `[view, kv_lora + rope]` f32, and the core over the band (at a
+/// prompt where the kernel runs, its output alone, in the query side; else the folded blocks; the composed pieces
+/// without `attn_sparse`).
+fn slidingSet(c: *const Config, sv: Serve, rows: u64, seq: u64) u64 {
+    const heads: u64 = c.swa_heads;
+    const w: u64 = c.sliding_window;
+    const view = @min(seq, w - 1 + rows);
+    const q = attnQuery(c, heads, rows) + view * (c.kv_lora_rank + c.qk_rope) * 4;
+    if (!c.opts.attn_sparse) return q + attnPieces(heads, rows, view + 1);
+    return q + (if (rows > prompt_min_rows and sv.sk_sliding) 0 else foldedBytes(heads, rows, view, w));
+}
+
+/// An Engram layer's update at `rows` rows (`engram/layer.zig` `applyRows`, `engram/fused.zig` `prompt`): under
+/// `engram_gemv` the joined weight's projections widened to f32 in the call (without it the f32 copies are resident),
+/// the embedding `[rows, E]` f32 (2 copies) and `[rows, 4, H]` f32 arrays (8: the streams' f32 view, the key, the query
+/// and its norm, their product, the delta, the output and its cast). 0 without an Engram.
+fn engramSet(c: *const Config, rows: u64) u64 {
+    if (c.engramCount() == 0) return 0;
+    const h: u64 = c.hidden_size;
+    const e: u64 = c.engram_width;
+    const widened: u64 = if (c.engram_gemv) (hc_streams + 1) * h * e * 4 else 0;
+    return widened + rows * (e * 2 + hc_streams * h * 8) * 4;
+}
+
+/// One layer's working set at `rows` rows whose keys end at `seq`: its transients outside attention and the experts
+/// (`layerTransient`), the wider of an indexed and a sliding layer's attention, one routed call and an Engram layer's
+/// update.
+fn layerSet(c: *const Config, sv: Serve, rows: u64, seq: u64) u64 {
+    return layerTransient(c, rows) + @max(indexedSet(c, sv, rows, seq), slidingSet(c, sv, rows, seq)) + moeCallBytes(c, rows) + engramSet(c, rows);
+}
+
+/// One forward of `rows` rows whose keys end at `seq`: the streams it carries, one layer's working set and the head on
+/// its last rows (`head_tail_rows` of a prompt chunk; every row of a decode step or a verify window).
+pub fn forwardBytes(c: *const Config, sv: Serve, rows: u64, seq: u64) u64 {
+    return streamsBytes(c, rows) + layerSet(c, sv, rows, seq) + headBytes(c, @min(rows, head_tail_rows));
+}
+
+/// One draft round's transient after `seq` context tokens (0 without the drafter), every draft layer's terms live at
+/// once (the draft is one graph): each layer's attention over the history (`dfly.attention`: under `Dfly.sparse` the
+/// source row's at most `candidate()` selected rows gathered and joined to the block's, their positions sorted out of
+/// the selection, and `model.foldedCore`'s scores; else every history row joined to the block's, `model.attendPieces`'
+/// scores and the history mask) and the block's own rows; then the verify forward of `dfly_block` rows and the heads of
+/// the drafts.
+pub fn dflyRoundBytes(c: *const Config, sv: Serve, seq: u64) u64 {
+    const d = c.dfly orelse return 0;
+    const b: u64 = dfly_block;
+    const row: u64 = (c.kv_lora_rank + c.qk_rope) * 4;
+    const heads: u64 = c.heads;
+    const own = b * (@as(u64, d.mlp) * 3 + heads * (c.qkHead() + c.v_head) * 2 + c.hidden_size * 8) * 4;
+    const per = if (d.sparse and seq > c.candidate()) sparse: {
+        const w = @min(@as(u64, c.candidate()), seq);
+        const keys = w + b;
+        // MLX's argpartition over the selection (`dfly.sortedRows`; `Dfly.rows` compacts it in one launch)
+        const sort: u64 = if (d.rows) 0 else seq * 4 * 3;
+        break :sparse w * row + keys * row + sort + w * 5 + heads * b * (keys + 1) * 4 * 6 + b * keys * 2;
+    } else dense: {
+        const keys = seq + b;
+        break :dense keys * row + heads * b * keys * 4 * 6 + b * keys * 4;
+    };
+    return d.layers * (per + own) + forwardBytes(c, sv, b, seq + b) + headBytes(c, b + dfly_drafts);
+}
+
+/// Layer 0's dense MLP set that no MoE layer reuses (`reuseCap`'s addend): the gate, up and activation
+/// `[rows, intermediate]` f32; 0 without a dense layer.
+pub fn denseSet(c: *const Config, rows: u64) u64 {
+    for (c.dense_mlp[0..c.num_hidden_layers]) |d| {
+        if (d) return rows * c.intermediate_size * 4 * 3;
+    }
+    return 0;
+}
+
+/// `Switches.reuse` 3's raise of MLX's cache limit for a prompt forward of `rows` rows from `pos` (`pf_reuse.begin`):
+/// what MLX's cache may hold above its base limit through the run, so the working set counts it (`workingSet`). Its
+/// value is the limit the run was tuned at, kept as it is: the composed op chain's one-layer bound at these rows and keys
+/// (`attnPieces`, the query side with kv_b's f32 weights, two copies of the cache view, the selection and the group
+/// keys' op chain), one routed call and layer 0's dense MLP set (`denseSet`); not a count of a served forward.
+pub fn reuseCap(c: *const Config, rows: u64, pos: u64) u64 {
+    const Cap = struct {
+        fn core(cc: *const Config, heads: u64, r: u64, keys: u64) u64 {
+            const lat: u64 = cc.kv_lora_rank;
+            return attnPieces(heads, r, keys) + heads * r * (lat + cc.qk_rope) * 4 * 4 + heads * (cc.qk_nope + cc.v_head) * lat * 4 +
+                2 * keys * (lat + cc.qk_rope + cc.idx_head_dim) * 4;
+        }
+    };
+    const seq = pos + rows;
+    const ix_keys = seq + 1;
+    var ix = Cap.core(c, c.heads, rows, ix_keys);
+    if (seq > c.candidate()) {
+        const p = @min(rows, pieceRows(c.heads, ix_keys, attn_piece_bytes));
+        ix += 6 * ix_keys * c.idx_head_dim * 4 + indexerPiece(c, p, ix_keys) + (@as(u64, @max(c.sw.sel_depth, 1)) - 1) * indexerPiece(c, p, ix_keys);
+    }
+    const sl_keys = @min(seq, c.sliding_window - 1 + rows) + 1;
+    const sliding = Cap.core(c, c.swa_heads, rows, sl_keys);
+    return layerTransient(c, rows) + @max(ix, sliding) + moeCallBytes(c, rows) + denseSet(c, rows);
+}
+
+/// `Bill.prefill_bytes`: the working set of one forward of `chunk` rows whose keys end at `seq`, with no KV, ring,
+/// state, floor or margin (those are the engine's counts of the Bill's rates): `forwardBytes`; at a decode step or a
+/// verify window the draft round where it is wider (`dflyRoundBytes`); at a prompt forward the cache limit it raises
+/// (`reuseCap`, where `pf_reuse.begin` raises it).
+pub fn workingSet(c: *const Config, sv: Serve, seq: u64, chunk: u64) u64 {
+    const rows = @max(@min(seq, chunk), 1);
+    const fwd = forwardBytes(c, sv, rows, seq);
+    if (rows <= prompt_min_rows) return @max(fwd, dflyRoundBytes(c, sv, seq));
+    const raise = if (c.sw.reuse == 3 and rows >= sv.reuse_min_rows) reuseCap(c, rows, seq - rows) else 0;
+    return fwd + raise;
+}
+
+/// The layout `Model.sparse_sk`'s prompt kernel is compiled in (src/kernels/sparse_sk.metal's UNROLL and OFF32
+/// templates): how the compiler is asked to lay out the kernel's work, never what it computes. `.{}` is the base
+/// kernel (the QK k-loop 4 deep, 64-bit row pointers), the words the served layout is proved against (src/sk_test.zig);
+/// `served` is the plugin's.
+pub const SkOcc = struct {
+    /// the QK k-loop unrolled this deep (2 or 4)
+    unroll: u8 = 4,
+    /// the q, key and value rows as 32-bit element offsets from their buffers in place of 64-bit pointers
+    off32: bool = false,
+
+    pub const served: SkOcc = .{ .unroll = 2, .off32 = true };
+
+    pub fn base(o: SkOcc) bool {
+        return o.unroll == 4 and !o.off32;
+    }
+
+    /// The layout's name (the logs'): u<unroll>, then _off32 where set.
+    pub fn name(o: SkOcc, buf: []u8) []const u8 {
+        return std.fmt.bufPrint(buf, "u{d}{s}", .{ o.unroll, if (o.off32) "_off32" else "" }) catch "?";
+    }
+};
+
+/// The rows a last-row prompt's head runs on (`Caps.prompt_last_row`): its chunk's last 64, past turboexl3's 32-row
+/// register path, so the head's linear takes the chunk's own path (inkling2's `head_tail_rows`).
+pub const head_tail_rows: u64 = 64;
+
+// ── the resident bytes ──
+
+/// One class of the pack's tensors as stored: their bytes and elements.
+pub const Tensors = struct {
+    bytes: u64 = 0,
+    elems: u64 = 0,
+
+    pub fn add(t: *Tensors, x: Tensor) void {
+        t.bytes += x.bytes;
+        t.elems += x.elems;
+    }
+};
+
+/// One tensor of a safetensors header: its bytes, elements and dtype.
+pub const Tensor = struct { bytes: u64, elems: u64, dtype: []const u8 };
+
+/// The pack's tensors the load does more with than keep, by what it does (`load.zig`), from the shards' safetensors
+/// headers (`scanStored`); without them (discovery's stub parse) the published packs' at the config's geometry
+/// (`publishedStored`). The engine's map of the shards' tensors goes once the load has read it, so a tensor the load
+/// keeps no reference to is not held.
+pub const Stored = struct {
+    /// Read from the headers.
+    read: bool = false,
+    /// The shards' header bytes (each the 8-byte length and the JSON): in the engine's shard bytes, never held.
+    headers: u64 = 0,
+    /// Tensors the load never keeps: keys outside the text model and the Engram's tables (`keeps`), the Engram's token
+    /// maps (read to the host), a drafter's confidence head.
+    dropped: u64 = 0,
+    /// The MoE routers `[E, hidden]`: an f32 `[hidden, E]` copy (`load.f32TOf`) or, under `router_nax` with every one
+    /// fp16 (`router_f16`), an fp16 transpose; the stored ones freed.
+    router: Tensors = .{},
+    router_f16: bool = false,
+    /// The indexer's query projection (an f32 copy; under `idx_qbf16` the stored one kept too) and its head-weight,
+    /// token-key, key-value and key-gate projections (f32 copies; the stored ones freed).
+    idx_q: Tensors = .{},
+    idx_f32t: Tensors = .{},
+    /// Every hyper-connection site's mix `hc_fn`: an f32 `[in, out]` copy and, under `hc_fused`, its rows f32 as well
+    /// (the stored rows where they are f32).
+    hc_fn: Tensors = .{},
+    /// Each layer's kv_b: its per-head k and v copies as stored, beside it.
+    kvb: Tensors = .{},
+    /// Tensors the load reads as f32 (`load.f32Copy`): the norms, biases and sinks, the indexer's ape, the
+    /// hyper-connections' base and scale; an f32 one kept, another widened and freed.
+    widened: Tensors = .{},
+    /// The Engram's key and value projections: under `engram_gemv` with every one bf16 (`engram_w_bf16`) one joined
+    /// weight as stored, else f32 copies; and its biases, norms, scales and gamma (f32 copies). The stored ones freed.
+    engram_w: Tensors = .{},
+    engram_w_bf16: bool = false,
+    engram_f32: Tensors = .{},
+    /// A dense pack's projections where no quant plugin claims one (`load.Loader.linear`: a transposed copy as stored,
+    /// beside it) and its routed experts (`load.stackExperts`: f32 `[E, out, in]` stacks beside each expert's f32 form).
+    linears: Tensors = .{},
+    experts: Tensors = .{},
+    /// A drafter that rides the shards (a fixture's).
+    dfly: DflyStored = .{},
+};
+
+/// The drafter's tensors as stored (`dfly.load`): the bytes of every tensor it reads, its kv_b (the lean load's
+/// per-head copies replace it: as stored under `kvb16`, else f32; without `lean` the copies sit beside it) and the
+/// tensors it reads as f32 (norms, sinks, the fusion gate).
+pub const DflyStored = struct {
+    read: bool = false,
+    weights: u64 = 0,
+    kvb: Tensors = .{},
+    widened: Tensors = .{},
+};
+
+/// Whether the load keeps the pack's tensor `key`: the text model only, never an Engram table (the Engram reads its
+/// rows from the SSD).
+pub fn keeps(key: []const u8) bool {
+    if (isEngramTableKey(key)) return false;
+    return std.mem.startsWith(u8, key, "model.") or std.mem.startsWith(u8, key, "lm_head.");
+}
+
+/// Whether `key` is one of the Engram's table tensors, which it reads from the SSD (`engram.isTableKey`).
+pub fn isEngramTableKey(key: []const u8) bool {
+    return std.mem.indexOf(u8, key, ".engram_layer.multi_head_embedding.embedding.") != null;
+}
+
+/// The stored bytes the load holds beyond the shards' tensors: its copies (`plus`) and the stored tensors it frees
+/// (`minus`).
+pub const Held = struct { plus: u64 = 0, minus: u64 = 0 };
+
+/// An f32 copy of `t` in place of it (`plus` its f32 bytes, `minus` the stored ones): nothing for an f32 tensor the load
+/// keeps as is.
+fn widen(h: *Held, t: Tensors) void {
+    h.plus += t.elems * 4;
+    h.minus += t.bytes;
+}
+
+/// What a load of `r` (a config as its load runs it) holds of `s` beyond the shards' tensors (`load.zig`).
+pub fn derivedHeld(r: *const Config, s: *const Stored) Held {
+    var h: Held = .{};
+    if (r.router_nax and s.router_f16) {
+        // the fp16 transpose in place of the stored fp16
+    } else widen(&h, s.router);
+    widen(&h, s.idx_q);
+    if (r.idx_qbf16) h.minus -= s.idx_q.bytes;
+    widen(&h, s.idx_f32t);
+    widen(&h, s.hc_fn);
+    if (r.opts.hc_fused) h.plus += s.hc_fn.elems * 4;
+    h.plus += s.kvb.bytes;
+    widen(&h, s.widened);
+    if (!(r.engram_gemv and s.engram_w_bf16)) widen(&h, s.engram_w);
+    widen(&h, s.engram_f32);
+    // the e4m3 code values (`engram.layer.Engram.lut`)
+    if (r.engramCount() > 0) h.plus += 256 * 4;
+    h.plus += s.linears.bytes;
+    widen(&h, s.experts);
+    h.plus += s.experts.elems * 4;
+    return h;
+}
+
+/// What the drafter holds beyond the shards' tensors (none without it): a pack's `dfly.safetensors` tensors it reads
+/// (the file's map freed after its load; a drafter riding the shards adds none), its kv_b copies and its f32 forms.
+pub fn dflyHeld(r: *const Config, s: *const Stored) Held {
+    const d = r.dfly orelse return .{};
+    const ds = if (d.stored.read) d.stored else if (s.dfly.read) s.dfly else publishedDfly(r, &d);
+    var h: Held = .{ .plus = if (d.file_bytes > 0) ds.weights else 0 };
+    widen(&h, ds.widened);
+    if (d.lean) {
+        h.plus += if (d.kvb16) ds.kvb.bytes else ds.kvb.elems * 4;
+        h.minus += ds.kvb.bytes;
+    } else h.plus += ds.kvb.bytes;
+    return h;
+}
+
+/// `Stored` for a config parsed without its headers: the published packs' dtypes at its geometry (the routers fp16; the
+/// indexer's query, head-weight and token-key projections bf16, its key-value and key-gate projections, ape and every
+/// hyper-connection mix f32; kv_b fp16; the Engram's projections and biases bf16; the rest kept as stored). No header
+/// or dropped bytes are known.
+pub fn publishedStored(c: *const Config) Stored {
+    var s: Stored = .{ .router_f16 = true, .engram_w_bf16 = true };
+    const h: u64 = c.hidden_size;
+    const hd: u64 = c.idx_head_dim;
+    const ix: u64 = c.indexedCount();
+    const T = struct {
+        fn of(elems: u64, elem: u64) Tensor {
+            return .{ .bytes = elems * elem, .elems = elems, .dtype = "" };
+        }
+    };
+    var moe_layers: u64 = 0;
+    for (c.dense_mlp[0..c.num_hidden_layers]) |d| moe_layers += @intFromBool(!d);
+    s.router.add(T.of(moe_layers * c.num_experts * h, 2));
+    s.idx_q.add(T.of(ix * c.idx_heads * hd * c.q_lora_rank, 2));
+    s.idx_f32t.add(T.of(ix * (@as(u64, c.idx_heads) + hd) * h, 2));
+    s.idx_f32t.add(T.of(ix * 2 * hd * hd, 4));
+    s.widened.add(T.of(ix * c.idx_ratio * hd, 4));
+    s.hc_fn.add(T.of(hc_streams * hc_streams * h + @as(u64, c.num_hidden_layers) * 2 * (2 * hc_streams) * hc_streams * h, 4));
+    for (0..c.num_hidden_layers) |li| s.kvb.add(T.of(@as(u64, c.headsOf(@intCast(li))) * (c.qk_nope + c.v_head) * c.kv_lora_rank, 2));
+    const eng: u64 = c.engramCount();
+    s.engram_w.add(T.of(eng * (hc_streams + 1) * h * c.engram_width, 2));
+    s.engram_f32.add(T.of(eng * (hc_streams + 1) * h, 2));
+    return s;
+}
+
+/// `DflyStored` for a drafter parsed without its header: bf16 as published, `dfly.safetensors`' bytes its weights.
+fn publishedDfly(c: *const Config, d: *const Dfly) DflyStored {
+    const h: u64 = c.hidden_size;
+    const kvb: u64 = @as(u64, d.layers) * c.heads * (c.qk_nope + c.v_head) * c.kv_lora_rank;
+    const widened: u64 = @as(u64, d.layers) * (3 * h + c.q_lora_rank + c.kv_lora_rank + c.heads) + 6 * h;
+    return .{ .read = true, .weights = d.file_bytes, .kvb = .{ .bytes = kvb * 2, .elems = kvb }, .widened = .{ .bytes = widened * 2, .elems = widened } };
+}
+
+/// Files the engine counts in a pack's shard bytes: those `model.safetensors.index.json` names, else
+/// `model.safetensors`.
+const index_file = "model.safetensors.index.json";
+
+/// `rel` read whole (`what` the file, or its safetensors header) into `a`, its bound grown while the read is refused as
+/// too large; null where it does not read.
+fn readAll(a: std.mem.Allocator, dir: *const abi.PackDir, rel: []const u8, comptime what: enum { file, header }) ?[]u8 {
+    var cap: usize = 8 << 20;
+    while (cap <= 1 << 30) : (cap *= 4) {
+        const buf = a.alloc(u8, cap) catch return null;
+        var len: usize = 0;
+        const f = if (what == .file) dir.read else dir.safetensors_header;
+        const v = f(dir.ctx, abi.Str.of(rel), buf.ptr, buf.len, &len);
+        if (v.isOk()) return buf[0..len];
+        a.free(buf);
+        if (v.code != .too_large) return null;
+    }
+    return null;
+}
+
+fn int64(v: std.json.Value) ?u64 {
+    return switch (v) {
+        .integer => |i| if (i >= 0) @intCast(i) else null,
+        else => null,
+    };
+}
+
+/// A header entry's bytes (`data_offsets`), elements (`shape`) and dtype; null where it is not one.
+pub fn tensorOf(v: std.json.Value) ?Tensor {
+    if (v != .object) return null;
+    const dt = field(v.object, "dtype") orelse return null;
+    const sh = field(v.object, "shape") orelse return null;
+    const off = field(v.object, "data_offsets") orelse return null;
+    if (dt != .string or sh != .array or off != .array or off.array.items.len != 2) return null;
+    var n: u64 = 1;
+    for (sh.array.items) |d| n *= int64(d) orelse return null;
+    const lo = int64(off.array.items[0]) orelse return null;
+    const hi = int64(off.array.items[1]) orelse return null;
+    if (hi < lo) return null;
+    return .{ .bytes = hi - lo, .elems = n, .dtype = dt.string };
+}
+
+fn ends(k: []const u8, suffixes: []const []const u8) bool {
+    for (suffixes) |s| if (std.mem.endsWith(u8, k, s)) return true;
+    return false;
+}
+
+/// The projections `load.Loader.linear` reads: a dense pack's `.weight` (a quant plugin claims a pack's own form).
+const linear_suffixes = [_][]const u8{
+    ".q_a_proj.weight",                  ".q_b_proj.weight",                  ".kv_a_proj_with_mqa.weight",
+    ".linear_gate.weight",               ".o_proj.weight",                    ".mlp.gate_proj.weight",
+    ".mlp.up_proj.weight",               ".mlp.down_proj.weight",             ".routed_expert_down_proj.weight",
+    ".routed_expert_up_proj.weight",     ".shared_experts.gate_proj.weight",  ".shared_experts.up_proj.weight",
+    ".shared_experts.down_proj.weight",
+};
+
+/// The tensors `load.zig` reads as f32 (`f32Of`) outside the indexer and the hyper-connections.
+const widened_suffixes = [_][]const u8{
+    "input_layernorm.weight", "post_attention_layernorm.weight", "q_a_layernorm.weight",    "kv_a_layernorm.weight",
+    "post_proj_norm.weight",  "learnable_sink_param",            "post_fc2_norm.weight",    "e_score_correction_bias",
+    "combine_output_norm.weight",
+};
+
+/// The drafter's tensors `dfly.load` reads as f32 (its `f32Of`), by their names after `dfly_prefix`.
+const dfly_widened_suffixes = [_][]const u8{
+    "input_layernorm.weight",       "post_attention_layernorm.weight",     "q_a_layernorm.weight",                 "kv_a_layernorm.weight",
+    "post_proj_norm.weight",        "learnable_sink_param",                "mtp_fusion.enorm.weight",              "mtp_fusion.hnorm.weight",
+    "mtp_fusion.gate",              "hidden_correction.hidden_norm.weight", "hidden_correction.embed_norm.weight", "final_norm.weight",
+};
+
+/// The drafter's tensor `local` (its name after `dfly_prefix`) into `ds`; false for one it does not read (the confidence
+/// head, which vLLM ignores too).
+fn classifyDfly(ds: *DflyStored, local: []const u8, t: Tensor) bool {
+    if (std.mem.startsWith(u8, local, "confidence_head.")) return false;
+    ds.read = true;
+    ds.weights += t.bytes;
+    if (std.mem.endsWith(u8, local, ".self_attn.kv_b_proj.weight")) ds.kvb.add(t) else if (ends(local, &dfly_widened_suffixes)) ds.widened.add(t);
+    return true;
+}
+
+/// The pack's tensor `k` into `s` by what the load does with it (`Stored`); a tensor in no class is kept as stored (the
+/// embedding, a quant plugin's tensors).
+pub fn classify(s: *Stored, k: []const u8, t: Tensor) void {
+    const has = struct {
+        fn in(x: []const u8, part: []const u8) bool {
+            return std.mem.indexOf(u8, x, part) != null;
+        }
+    }.in;
+    if (!keeps(k)) {
+        s.dropped += t.bytes;
+    } else if (std.mem.startsWith(u8, k, dfly_prefix)) {
+        if (!classifyDfly(&s.dfly, k[dfly_prefix.len..], t)) s.dropped += t.bytes;
+    } else if (has(k, ".engram_layer.")) {
+        if (std.mem.endsWith(u8, k, ".lookup_table")) {
+            s.dropped += t.bytes;
+        } else if ((has(k, ".key_projs.") or has(k, ".value_proj.")) and std.mem.endsWith(u8, k, ".weight")) {
+            s.engram_w.add(t);
+            if (!std.mem.eql(u8, t.dtype, "BF16")) s.engram_w_bf16 = false;
+        } else if (has(k, ".key_projs.") or has(k, ".value_proj.") or has(k, ".lookup_per_head_norms.") or has(k, ".norm_key.") or
+            has(k, ".norm_query.") or has(k, ".unified_per_hc_scales.") or std.mem.endsWith(u8, k, ".unified_pre_gamma"))
+        {
+            s.engram_f32.add(t);
+        }
+    } else if (std.mem.endsWith(u8, k, ".mlp.gate.weight")) {
+        s.router.add(t);
+        if (!std.mem.eql(u8, t.dtype, "F16")) s.router_f16 = false;
+    } else if (has(k, ".compressed_indexer.")) {
+        if (std.mem.endsWith(u8, k, ".query_projection.weight")) {
+            s.idx_q.add(t);
+        } else if (ends(k, &.{ ".head_weight_projection.weight", ".token_key_projection.weight", ".key_value_projection.weight", ".key_gate_projection.weight" })) {
+            s.idx_f32t.add(t);
+        } else if (ends(k, &.{ ".token_key_norm.weight", ".intra_group_ape", ".key_norm.weight" })) {
+            s.widened.add(t);
+        }
+    } else if (std.mem.endsWith(u8, k, "_fn")) {
+        s.hc_fn.add(t);
+    } else if (ends(k, &.{ "_base", "_scale" })) {
+        s.widened.add(t);
+    } else if (std.mem.endsWith(u8, k, ".self_attn.kv_b_proj.weight")) {
+        s.kvb.add(t);
+    } else if (has(k, ".mlp.experts.") and std.mem.endsWith(u8, k, ".weight")) {
+        s.experts.add(t);
+    } else if (ends(k, &linear_suffixes) or std.mem.eql(u8, k, "lm_head.weight")) {
+        s.linears.add(t);
+    } else if (ends(k, &widened_suffixes) or std.mem.eql(u8, k, "model.norm.weight")) {
+        s.widened.add(t);
+    }
+}
+
+/// `Stored` from the pack's shards' safetensors headers (the files the engine counts in its shard bytes, `index_file`);
+/// null where the index or a header does not read.
+pub fn scanStored(dir: *const abi.PackDir) ?Stored {
+    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var files: std.ArrayList([]const u8) = .empty;
+    if (dir.has(index_file)) {
+        const text = readAll(a, dir, index_file, .file) orelse return null;
+        const doc = std.json.parseFromSliceLeaky(std.json.Value, a, text, .{}) catch return null;
+        if (doc != .object) return null;
+        const wm = field(doc.object, "weight_map") orelse return null;
+        if (wm != .object) return null;
+        var it = wm.object.iterator();
+        while (it.next()) |e| {
+            if (e.value_ptr.* != .string) return null;
+            const f = e.value_ptr.string;
+            for (files.items) |have| {
+                if (std.mem.eql(u8, have, f)) break;
+            } else files.append(a, f) catch return null;
+        }
+    } else if (dir.has("model.safetensors")) {
+        files.append(a, "model.safetensors") catch return null;
+    } else return null;
+    var s: Stored = .{ .read = true, .router_f16 = true, .engram_w_bf16 = true };
+    for (files.items) |f| {
+        var fa = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        defer fa.deinit();
+        const hdr = readAll(fa.allocator(), dir, f, .header) orelse return null;
+        s.headers += 8 + hdr.len;
+        const doc = std.json.parseFromSliceLeaky(std.json.Value, fa.allocator(), hdr, .{}) catch return null;
+        if (doc != .object) return null;
+        var it = doc.object.iterator();
+        while (it.next()) |e| {
+            if (std.mem.eql(u8, e.key_ptr.*, "__metadata__")) continue;
+            classify(&s, e.key_ptr.*, tensorOf(e.value_ptr.*) orelse return null);
         }
     }
-    b += @as(u64, c.engramCount()) * (hc_streams + 1) * (c.engram_width * h + h) * 4;
-    return b;
+    return s;
+}
+
+/// What the load holds beyond the shards' bytes, `derivedHeld`'s copies alone (the tests' and the logs' view).
+pub fn derivedBytes(c: *const Config) u64 {
+    const s = if (c.stored.read) c.stored else publishedStored(c);
+    const h = derivedHeld(c, &s);
+    return h.plus -| h.minus;
 }
 
 /// The first listed Engram layer's table rows: the sum of its moduli, 0 where the config gives no sizes; null where
@@ -977,154 +1658,6 @@ pub fn engramScalesBytes(c: *const Config) u64 {
 /// Whether the linears' rows are f32 (`Model.act`): an f32 pack's (its embedding f32); a bf16 pack's are bf16.
 pub fn linearsF32(embed_f32: bool) bool {
     return embed_f32;
-}
-
-/// The bytes of one attention piece's `[heads, rows, keys]` f32 scores: the forward cuts a chunk's query rows to it.
-pub const attn_piece_bytes: u64 = 256 << 20;
-
-/// Query rows of one attention piece at `keys` keys (the sink's column included), `heads` query heads.
-pub fn pieceRows(heads: u64, keys: u64, budget: u64) u64 {
-    return std.math.clamp(budget / @max(heads * keys * 4, 1), 1, 1 << 16);
-}
-
-/// The layout `Model.sparse_sk`'s prompt kernel is compiled in (src/kernels/sparse_sk.metal's UNROLL and OFF32
-/// templates): how the compiler is asked to lay out the kernel's work, never what it computes. `.{}` is the base
-/// kernel (the QK k-loop 4 deep, 64-bit row pointers), the words the served layout is proved against (src/sk_test.zig);
-/// `served` is the plugin's.
-pub const SkOcc = struct {
-    /// the QK k-loop unrolled this deep (2 or 4)
-    unroll: u8 = 4,
-    /// the q, key and value rows as 32-bit element offsets from their buffers in place of 64-bit pointers
-    off32: bool = false,
-
-    pub const served: SkOcc = .{ .unroll = 2, .off32 = true };
-
-    pub fn base(o: SkOcc) bool {
-        return o.unroll == 4 and !o.off32;
-    }
-
-    /// The layout's name (the logs'): u<unroll>, then _off32 where set.
-    pub fn name(o: SkOcc, buf: []u8) []const u8 {
-        return std.fmt.bufPrint(buf, "u{d}{s}", .{ o.unroll, if (o.off32) "_off32" else "" }) catch "?";
-    }
-};
-
-/// The rows a last-row prompt's head runs on (`Caps.prompt_last_row`): its chunk's last 64, past turboexl3's 32-row
-/// register path, so the head's linear takes the chunk's own path (inkling2's `head_tail_rows`).
-pub const head_tail_rows: u64 = 64;
-
-/// One attention call's transient bytes at `rows` query rows against `keys` keys (`model.attendPieces`), counted from
-/// the shapes, per piece of `p` rows: `[heads, p, keys]` f32, 6 copies (the scores, the masked scores, the sink's
-/// concat, the softmax, its slice, the mask's broadcast); `[p, keys]` 4 copies (the masks, i32 and bool); and for the
-/// whole call the absorbed query and output `[heads, rows, kv_lora]` f32 (2 copies each), the head-split weights
-/// `[heads, nope + v, kv_lora]` f32 and the cache view `[keys, 576]` f32 (2 copies).
-pub fn attnTransient(c: *const Config, heads: u64, rows: u64, keys: u64) u64 {
-    const p = @min(rows, pieceRows(heads, keys, attn_piece_bytes));
-    const lat: u64 = c.kv_lora_rank;
-    return heads * p * keys * 4 * 6 + p * keys * 4 * 4 + heads * rows * (lat + c.qk_rope) * 4 * 4 +
-        heads * (c.qk_nope + c.v_head) * lat * 4 + 2 * keys * (lat + c.qk_rope + c.idx_head_dim) * 4;
-}
-
-/// The indexer's transient at `rows` queries against `keys` keys: the group keys `[G, idx_dim]` f32 (pooling: 6
-/// copies of the `[keys, idx_dim]` token keys, once a layer) and one piece's own (`indexerPiece`).
-pub fn indexerTransient(c: *const Config, rows: u64, keys: u64) u64 {
-    return 6 * keys * c.idx_head_dim * 4 + indexerPiece(c, rows, keys);
-}
-
-/// One selection piece's own transient at `rows` queries against `keys` keys: the per-head scores
-/// `[rows, idx_heads, G]` f32 (2 copies), the logits and selection `[rows, G]` (4 copies) and the token mask
-/// `[rows, keys]` (2 copies). An upper bound of both routes' pieces (`model.selectGather`'s and, smaller,
-/// `model.selectTopk`'s).
-pub fn indexerPiece(c: *const Config, rows: u64, keys: u64) u64 {
-    const groups = keys / c.idx_ratio + 1;
-    return 2 * rows * c.idx_heads * groups * 4 + 4 * rows * groups * 4 + 2 * rows * keys * 4;
-}
-
-/// An indexed layer's working set at `rows` query rows against `seq` keys: its attention core and, past the
-/// threshold, its indexer at one piece's rows, with `Switches.sel_depth`'s `sel_depth - 1` further pieces (the pieces
-/// the host has handed over and not waited for when the core is built: `sel_depth` with the piece before).
-pub fn indexedSet(c: *const Config, rows: u64, seq: u64) u64 {
-    const ix_keys = seq + 1;
-    const ix_core = attnTransient(c, c.heads, rows, ix_keys);
-    if (seq <= c.candidate()) return ix_core;
-    const p = @min(rows, pieceRows(c.heads, ix_keys, attn_piece_bytes));
-    return ix_core + indexerTransient(c, p, ix_keys) + (@as(u64, @max(c.sw.sel_depth, 1)) - 1) * indexerPiece(c, p, ix_keys);
-}
-
-/// One layer's transient outside attention and the experts, at `rows` rows: the streams `[rows, 4, H]` f32 (4
-/// copies: the input, the flat stack, the update, the result), `[rows, H]` f32 arrays (12: the collapse, norms, gate,
-/// outputs), the q/gate projections `[rows, heads x 256]` f32 (3), the dense MLP's `[rows, intermediate]` (3), and
-/// the router's `[rows, E]` f32 (4).
-pub fn layerTransient(c: *const Config, rows: u64) u64 {
-    const h: u64 = c.hidden_size;
-    const qw: u64 = @as(u64, @max(c.heads, c.swa_heads)) * @max(c.qkHead(), c.v_head);
-    return rows * hc_streams * h * 4 * 4 + rows * h * 4 * 12 + rows * qw * 4 * 3 + rows * c.intermediate_size * 4 * 3 +
-        rows * c.num_experts * 4 * 4;
-}
-
-/// One routed-experts call at `rows` rows: the latent input, `P = rows x top_k` pairs' gate, up and activation
-/// `[P, moe_inter]` f32, their outputs `[P, routed_hidden]` f32, the sum.
-pub fn moeCallBytes(c: *const Config, rows: u64) u64 {
-    const pairs = rows * c.top_k;
-    return rows * c.routed_hidden * 4 * 2 + pairs * (3 * @as(u64, c.moe_intermediate_size) + c.routed_hidden) * 4;
-}
-
-/// The head at `rows` rows: the hidden and the logits `[rows, vocab]` f32, 4 copies.
-pub fn headBytes(c: *const Config, rows: u64) u64 {
-    return rows * @as(u64, c.hidden_size) * 4 * 2 + rows * @as(u64, c.vocab_size) * 4 * 4;
-}
-
-/// The prompt pass's bytes at `seq` tokens in `chunk`-row chunks (`Bill.prefill_bytes`), an upper bound from the
-/// forward's shapes: the KV (`kvPerToken` x seq and the rings), the streams the chunk carries across its layers, one
-/// layer's transients at its widest keys (an indexed layer's last chunk against every key, with its indexer, or a
-/// sliding one against its window and the chunk), one routed call and the last-row head.
-pub fn prefillBytes(p: *const abi.Parsed, seq: u64, chunk: u32, kv_bits: u8, warm: u64) callconv(.c) u64 {
-    _ = .{ kv_bits, warm };
-    const c = of(p);
-    const rows: u64 = @min(seq, @max(chunk, 1));
-    const kv = kvPerToken(c) * seq + fixedSlotBytes(c);
-    const streams = rows * hc_streams * @as(u64, c.hidden_size) * 4 * 2;
-    // the drafter's round (`dflyRoundBytes`; 0 without it) where it is wider than the prompt pass
-    return kv + @max(streams + layerEnvelope(c, rows, seq) + headBytes(c, @min(rows, head_tail_rows)), dflyRoundBytes(c, seq));
-}
-
-/// One layer's working set in the prompt bill at `rows` query rows against `seq` keys: its transients at its widest
-/// keys (an indexed layer against every key, with its indexer past the threshold: `indexedSet`, or a sliding one
-/// against its window and the chunk) and one routed call. `Switches.reuse`'s raise for a forward (`src/pf_reuse.zig`).
-pub fn layerEnvelope(c: *const Config, rows: u64, seq: u64) u64 {
-    const sl_keys = @min(seq, c.sliding_window - 1 + rows) + 1;
-    const sliding = attnTransient(c, c.swa_heads, rows, sl_keys);
-    return layerTransient(c, rows) + @max(indexedSet(c, rows, seq), sliding) + moeCallBytes(c, rows);
-}
-
-/// One draft round's transient at `seq` context tokens (0 without the drafter), an upper bound from the shapes with every
-/// draft layer's terms live at once (the draft is one graph): each layer's history view widened to f32 and joined to
-/// the block `[seq + block, 576]` (2 copies), its scores `[heads, block, seq + block]` f32 (6 copies, as
-/// `attnTransient` counts them), the history mask `[block, seq + block]` (4 copies) and the block's own rows; then
-/// the verify of `dfly_block` rows (`layerTransient` and the widest attention with its indexer) and its head and
-/// the draft's five one-row heads.
-pub fn dflyRoundBytes(c: *const Config, seq: u64) u64 {
-    const d = c.dfly orelse return 0;
-    const b: u64 = dfly_block;
-    const keys = seq + b;
-    const per = 2 * keys * (c.kv_lora_rank + c.qk_rope) * 4 + c.heads * b * keys * 4 * 6 + b * keys * 4 +
-        b * (@as(u64, d.mlp) * 3 + c.heads * (c.qkHead() + c.v_head) * 2 + c.hidden_size * 8) * 4;
-    const verify = layerTransient(c, b) + @max(attnTransient(c, c.heads, b, keys) + indexerTransient(c, b, keys), attnTransient(c, c.swa_heads, b, @min(seq, c.sliding_window - 1 + b) + 1)) + moeCallBytes(c, b);
-    return d.layers * per + verify + headBytes(c, b + dfly_drafts);
-}
-
-/// The drafter's resident bytes beyond `dfly.safetensors` (or, for a fixture, beyond its shards): kv_b's per-head k and
-/// v copies (stored dtype, 2 B; the load's split) and the norms and sinks widened to f32. The same under `lean`: its
-/// fused projections take the bytes of the file's parts they replace (the load keeps no part), and kv_b's f32 halves
-/// those of the file's kv_b and its split. 0 without the drafter.
-pub fn dflyDerivedBytes(c: *const Config) u64 {
-    const d = c.dfly orelse return 0;
-    const h: u64 = c.hidden_size;
-    const kvb: u64 = @as(u64, c.heads) * (c.qk_nope + c.v_head) * c.kv_lora_rank;
-    // under `lean` and `kvb16` the load keeps the split as stored (2 B) in place of the file's kv_b: no derived bytes
-    const per = (if (d.lean and d.kvb16) 0 else kvb * 2) + (3 * h + c.q_lora_rank + c.kv_lora_rank + c.heads) * 4;
-    const once: u64 = 6 * h * 4;
-    return d.layers * per + once;
 }
 
 // ── tests ──
@@ -1198,45 +1731,64 @@ test "hy4f config: the 2.25bpw pack's geometry, 12 indexed layers, one dense lay
     try testing.expect(derivedBytes(c) > eg and derivedBytes(c) < eg + (2 << 30));
 }
 
-// The bill against what the load holds: each f32T site one f32 `[in, out]` copy (`load.f32TOf`), at the 2.08
-// pack's shapes and stored dtypes as its safetensors headers give them (this config's geometry: the same model); kv_b's
-// per-head k and v copies (fp16 as stored); the Engram's f32 projections; the indexer's ape, billed as an f32 copy
-// (the 2.08bpw pack stores it f32, so the load borrows it: 24,576 B billed above what it holds). Before `f32TOf` the
-// store also held each fp16/bf16 site's widened `[out, in]`, which the bill never covered: printed.
-test "hy4f config: f32t: the bill's derived bytes are the load's f32T copies (one f32 [in, out] a site at the 2.08bpw pack's shapes), kv_b's copies, the indexer's ape and the Engram's projections" {
+// The resident bytes against what the load holds at the 2.08 pack's shapes and stored dtypes (its safetensors headers;
+// this config's geometry: the same model). The engine's map of the shards' tensors goes once the load has read it, so
+// each f32T site's f32 `[in, out]` copy (`load.f32TOf`) stands in place of the stored tensor: it adds its f32 bytes and
+// frees the stored ones (an f32 site adds nothing), except the indexer's query under `idx_qbf16`, whose stored bf16 the
+// load keeps. kv_b's per-head copies (fp16 as stored) sit beside it. The Engram's projections and biases (bf16): f32
+// copies in their place, or under `engram_gemv` one joined bf16 weight in place of the projections. Under `router_nax`
+// each fp16 router's fp16 transpose takes its place; under `hc_fused` each mix also keeps its stored f32 rows.
+test "hy4f config: f32t: the derived bytes are the load's copies less the stored tensors it frees, at the 2.08bpw pack's shapes and dtypes, with every option off and as served" {
+    // count, stored [out, in], stored element bytes
+    const Site = struct { what: []const u8, n: u64, out: u64, in: u64, elem: u64 };
+    const router: Site = .{ .what = "router (fp16)", .n = 41, .out = 512, .in = 3072, .elem = 2 };
+    const q: Site = .{ .what = "indexer q (bf16)", .n = 12, .out = 2048, .in = 1024, .elem = 2 };
+    const rest = [_]Site{
+        .{ .what = "indexer hw (bf16)", .n = 12, .out = 16, .in = 3072, .elem = 2 },
+        .{ .what = "indexer tk (bf16)", .n = 12, .out = 128, .in = 3072, .elem = 2 },
+        .{ .what = "indexer kv (f32)", .n = 12, .out = 128, .in = 128, .elem = 4 },
+        .{ .what = "indexer kg (f32)", .n = 12, .out = 128, .in = 128, .elem = 4 },
+    };
+    const hc = [_]Site{
+        .{ .what = "hc site fn (f32)", .n = 84, .out = 8, .in = 12288, .elem = 4 },
+        .{ .what = "hc head fn (f32)", .n = 1, .out = 4, .in = 12288, .elem = 4 },
+    };
+    const S = struct {
+        fn elems(x: Site) u64 {
+            return x.n * x.out * x.in;
+        }
+        /// An f32 copy in place of the stored tensor.
+        fn net(x: Site) u64 {
+            return elems(x) * (4 - x.elem);
+        }
+    };
+    var rest_net: u64 = 0;
+    for (rest) |x| rest_net += S.net(x);
+    var hc_elems: u64 = 0;
+    for (hc) |x| hc_elems += S.elems(x);
+    // kv_b: 12 indexed layers of 32 heads and 30 sliding of 64, (nope 192 + v 256) x lat 512 each, fp16
+    const kvb: u64 = (12 * 32 + 30 * 64) * (192 + 256) * 512 * 2;
+    // the Engram: 4 layers of 5 projections [3072, 1536] and their biases [3072], bf16; the e4m3 code table
+    const ew: u64 = 4 * 5 * 1536 * 3072;
+    const eb: u64 = 4 * 5 * 3072;
+    const lut: u64 = 256 * 4;
     var p: abi.Parsed = .{};
     try testing.expect(parseJson(pack_config, &p).isOk());
     defer freeParsed(&p);
-    const c = of(&p);
-    // count, stored [out, in], stored narrower than f32 (fp16 router, bf16 indexer q, hw and tk)
-    const Site = struct { what: []const u8, n: u64, out: u64, in: u64, narrow: bool };
-    const sites = [_]Site{
-        .{ .what = "router (fp16)", .n = 41, .out = 512, .in = 3072, .narrow = true },
-        .{ .what = "indexer q (bf16)", .n = 12, .out = 2048, .in = 1024, .narrow = true },
-        .{ .what = "indexer hw (bf16)", .n = 12, .out = 16, .in = 3072, .narrow = true },
-        .{ .what = "indexer tk (bf16)", .n = 12, .out = 128, .in = 3072, .narrow = true },
-        .{ .what = "indexer kv (f32)", .n = 12, .out = 128, .in = 128, .narrow = false },
-        .{ .what = "indexer kg (f32)", .n = 12, .out = 128, .in = 128, .narrow = false },
-        .{ .what = "hc site fn (f32)", .n = 84, .out = 8, .in = 12288, .narrow = false },
-        .{ .what = "hc head fn (f32)", .n = 1, .out = 4, .in = 12288, .narrow = false },
-    };
-    var held: u64 = 0;
-    var widened: u64 = 0;
-    for (sites) |s| {
-        const b = s.n * s.out * s.in * 4;
-        held += b;
-        if (s.narrow) widened += b;
-        std.debug.print("hy4f config: f32t {s}: {d} x [{d}, {d}]: {d} B held, {d} B widened beside it before f32TOf\n", .{ s.what, s.n, s.out, s.in, b, if (s.narrow) b else 0 });
-    }
-    // kv_b: 12 indexed layers of 32 heads and 30 sliding of 64, (nope 192 + v 256) x lat 512 each, fp16
-    const kvb: u64 = (12 * 32 + 30 * 64) * (192 + 256) * 512 * 2;
-    const ape: u64 = 12 * 4 * 128 * 4;
-    const eg: u64 = 4 * 5 * (1536 * 3072 + 3072) * 4;
-    const bill = derivedBytes(c);
-    std.debug.print("hy4f config: f32t: the f32T copies {d} B (before f32TOf {d} B: {d} B widened); kv_b {d}, ape {d}, Engram {d}; the bill {d} B\n", .{ held, held + widened, widened, kvb, ape, eg, bill });
-    try testing.expectEqual(@as(u64, 414_646_272), held);
-    try testing.expectEqual(@as(u64, 379_846_656), widened);
-    try testing.expectEqual(held + kvb + ape + eg, bill);
+    const off = derivedBytes(of(&p));
+    const want_off = S.net(router) + S.net(q) + rest_net + kvb + ew * 2 + eb * 2 + lut;
+    var served = Options.served;
+    served.dfly = false;
+    var ps: abi.Parsed = .{};
+    try testing.expect(parseJsonWith(pack_config, served, &ps).isOk());
+    defer freeParsed(&ps);
+    const gpu = configFor(of(&ps).*, .gpu);
+    const on = derivedBytes(&gpu);
+    const want_on = S.elems(q) * 4 + rest_net + hc_elems * 4 + kvb + eb * 2 + lut;
+    std.debug.print("hy4f config: f32t: every option off {d} B (router {d}, indexer q {d}, the rest {d}, kv_b {d}, Engram {d}); served {d} B (hc rows {d})\n", .{ off, S.net(router), S.net(q), rest_net, kvb, ew * 2 + eb * 2, on, hc_elems * 4 });
+    try testing.expectEqual(@as(u64, 128_974_848), S.net(router));
+    try testing.expectEqual(want_off, off);
+    try testing.expectEqual(want_on, on);
 }
 
 // `engram_scales0`'s share of the bill: the first Engram layer's f32 row scales, its table's rows (the 2.08bpw pack's
@@ -1285,29 +1837,36 @@ test "hy4f config: the served options are the plugin's default and load as one c
     try testing.expect(q.private == null);
 }
 
-test "hy4f config: the kept group keys bill their bytes and declare the state entries without Engram" {
+test "hy4f config: the kept group keys are the slot's state, not KV: none at or below the threshold, then the buffer's rows; the state entries declared without Engram" {
     const proof = @import("src/reference.zig").proof_config_json;
     var off: abi.Parsed = .{};
     try testing.expect(parseJson(proof, &off).isOk());
     defer freeParsed(&off);
     try testing.expect(!of(&off).idx_cache);
     try testing.expectEqual(@as(u32, 0), off.cache.ssm_state.entries);
-    const o: Options = .{ .idx_cache = true };
+    try testing.expectEqual(@as(u64, 0), stateBytes(of(&off), 30));
+    const o: Options = .{ .idx_cache = true, .idx_pooli = true };
     var on: abi.Parsed = .{};
     try testing.expect(parseJsonWith(proof, o, &on).isOk());
     defer freeParsed(&on);
     const c = of(&on);
-    try testing.expect(c.idx_cache);
+    try testing.expect(c.idx_cache and c.idx_pooli);
     try testing.expectEqual(@as(u32, 4), on.cache.ssm_state.entries);
-    // the proof's indexer: 8 dims, ratio 4: 8 B of key per token on each of its 2 indexed layers
-    try testing.expectEqual(kvPerToken(of(&off)) + 2 * 8, kvPerToken(c));
+    try testing.expectEqual(kvPerToken(of(&off)), kvPerToken(c));
+    // the proof's indexer: 8 dims at ratio 4 past 12 keys, on 2 layers: at 30 tokens 7 groups in a buffer of 1,024 rows,
+    // at 2,400 tokens 600 groups in 2,048 (600 + 512 rounded up to 1,024), f32
+    try testing.expectEqual(@as(u64, 0), stateBytes(c, 12));
+    try testing.expectEqual(@as(u64, 2 * 1024 * 8 * 4), stateBytes(c, 30));
+    try testing.expectEqual(@as(u64, 2 * 2048 * 8 * 4), stateBytes(c, 2400));
+    // the pack: 12 layers of 128 dims; at 256K tokens 65,536 groups in 66,560 rows, and the Engram's id history
     var pk: abi.Parsed = .{};
     try testing.expect(parseJsonWith(pack_config, o, &pk).isOk());
     defer freeParsed(&pk);
-    try testing.expectEqual(@as(u64, 12 * (704 * kv_elem + 128)), kvPerToken(of(&pk)));
+    try testing.expectEqual(@as(u64, 12 * 704 * kv_elem), kvPerToken(of(&pk)));
+    try testing.expectEqual(@as(u64, 12 * 66_560 * 128 * 4 + engram_history_bytes), stateBytes(of(&pk), 262_144));
 }
 
-test "hy4f config: the fp16 router bills 2 B a router weight in place of 4 for the pack's 41 MoE layers" {
+test "hy4f config: the fp16 router's transpose stands in place of the stored fp16 (no bytes); off, its f32 copy adds 2 B a weight on the pack's 41 MoE layers" {
     var off: abi.Parsed = .{};
     try testing.expect(parseJson(pack_config, &off).isOk());
     defer freeParsed(&off);
@@ -1315,7 +1874,6 @@ test "hy4f config: the fp16 router bills 2 B a router weight in place of 4 for t
     try testing.expect(parseJsonWith(pack_config, .{ .router_nax = true }, &p).isOk());
     defer freeParsed(&p);
     try testing.expect(of(&p).router_nax);
-    // the f32 [3072, 512] copy (4 B) becomes the fp16 transpose (2 B) in each of the 41 MoE layers
     try testing.expectEqual(derivedBytes(of(&off)) - 41 * 3072 * 512 * 2, derivedBytes(of(&p)));
 }
 
@@ -1334,54 +1892,199 @@ test "hy4f config: the cache layout keeps the latent form, an indexed layer's 57
         try testing.expectEqual(@as(u32, if (ixd) 128 else 64), l.v_dim);
     }
     try testing.expect(p.cache.sliding_ring >= 512);
-    // 12 x (576 + 128) values a token; 30 rings of (512 + 64)-value rows; f32.
+    // 12 x (576 + 128) values a token; a ring row of (512 + 64) values on each of 30 sliding layers; f32.
     const c = of(&p);
     try testing.expectEqual(@as(u64, 12 * 704) * kv_elem, kvPerToken(c));
-    try testing.expectEqual(@as(u64, 30) * c.ring() * 576 * kv_elem, fixedSlotBytes(c));
+    try testing.expectEqual(@as(u64, 30 * 576) * kv_elem, ringRowBytes(c));
 }
 
-test "hy4f config: the prompt bill holds the KV and grows with the prompt and the chunk; the selection depth's pieces exactly" {
+// The Bill's rates at the conformance fixture's geometry (`reference.proofConfig`: 2 indexed and 2 sliding layers, an
+// indexer of 8 dims at ratio 4 past 12 keys) as the plugin serves it, against the bytes the forward's buffers hold: the
+// rows the forward appends (`model.attention`: each layer's layout row, f32), the rings', and the kept group keys'
+// buffer as the forward grows it (`model.cachedGroupKeysInPlace`: a new buffer of `pooliRows` rows whenever the groups
+// pass its capacity) over a prompt in chunks of each width, then verify windows. The buffer's rows depend on where it
+// last grew, so the state copy at a position is the most it can hold there: at most one `pooli_block` above it.
+test "hy4f config: price: the Bill's rates at the fixture's geometry are the bytes its forward holds, term by term" {
+    const proof = @import("src/reference.zig").proof_config_json;
+    var served = Options.served;
+    served.dfly = false;
+    var p: abi.Parsed = .{};
+    try testing.expect(parseJsonWith(proof, served, &p).isOk());
+    defer freeParsed(&p);
+    const c = configFor(of(&p).*, .gpu);
+    var lc: [max_layers]abi.LayerCache = undefined;
+    const n = layout(&p, null, &lc, max_layers);
+    var full_row: u64 = 0;
+    var ring_row: u64 = 0;
+    for (lc[0..n]) |l| {
+        const row = @as(u64, l.k_dim + l.v_dim) * kv_elem;
+        if (l.kind == .full) full_row += row else ring_row += row;
+    }
+    const b = billFor(&c, &.{ .context = 0 }, null);
+    try testing.expectEqual(full_row, b.kv_per_token);
+    try testing.expectEqual(ring_row, b.fixed_slot_bytes);
+    try testing.expectEqual(@as(u64, 2 * (16 + 4 + 8) * 4), b.kv_per_token);
+    try testing.expectEqual(@as(u64, 2 * (16 + 4) * 4), b.fixed_slot_bytes);
+    try testing.expectEqual(@as(u64, 0), b.state_per_token);
+    try testing.expectEqual(@as(u32, 0), b.prefill_score_width);
+    try testing.expect(b.flags.prices_request and !b.flags.reserves_request and b.flags.decode_room == .by_name);
+    try testing.expect(b.flags.cp_stride_on_chunk and b.flags.prefill_keep_cache);
+    const block: u64 = c.indexedCount() * pooli_block * c.idx_head_dim * 4;
+    for ([_]u64{ 1, 3, 6, 7, 64, 512, 4096 }) |chunk| {
+        var cap: u64 = 0;
+        var pos: u64 = 0;
+        while (pos < 6000) {
+            const end = pos + @as(u64, if (pos < 5000) chunk else 6);
+            if (end > c.candidate()) {
+                const groups = end / c.idx_ratio;
+                if (groups > cap) cap = pooliRows(groups);
+            } else cap = 0;
+            const held = c.indexedCount() * cap * c.idx_head_dim * 4;
+            const bill = billFor(&c, &.{ .context = end }, null).ssm_checkpoint;
+            try testing.expect(held <= bill and bill <= held + block);
+            if (held == 0) try testing.expectEqual(@as(u64, 0), bill);
+            pos = end;
+        }
+    }
+    // the keys alone (without the in-place buffer): the bill is the held bytes at every position
+    var keys_only = c;
+    keys_only.idx_pooli = false;
+    for ([_]u64{ 12, 13, 30, 4097, 6000 }) |end| {
+        const held: u64 = if (end > 12) 2 * (end / 4) * 8 * 4 else 0;
+        try testing.expectEqual(held, stateBytes(&keys_only, end));
+    }
+}
+
+// At the pack's geometry as served (the kernels' route where they run, `Serve`): the working set of one forward holds no
+// KV (a 128K longer prompt adds far less than its 4.1 GiB of rows), is below the composed chain's a CPU load runs, prices
+// a verify window's draft round on the source row's selected rows (the dense round a CPU load runs: GiBs), and adds the
+// reuse raise at a prompt chunk of 2,048 rows or more.
+test "hy4f config: price: the working set is the served forward's: no KV, the sparse draft round at a verify window, the reuse raise at a wide prompt chunk" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var p: abi.Parsed = .{};
+    try testing.expect((try dflyParseWith(a, pack_config, dfly_header, Options.served, &p)).isOk());
+    defer freeParsed(&p);
+    const c = configFor(of(&p).*, .gpu);
+    const cpu = configFor(of(&p).*, .cpu);
+    const sv: Serve = .{ .sk_indexed = true, .sk_sliding = true };
+    const gib: u64 = 1 << 30;
+    for ([_][2]u64{ .{ 16384, 4096 }, .{ 131072, 512 }, .{ 262144, 512 }, .{ 262144, 6 } }) |x| {
+        const ws = workingSet(&c, sv, x[0], x[1]);
+        const kernels_off = workingSet(&c, .{}, x[0], x[1]);
+        const composed = workingSet(&cpu, .{}, x[0], x[1]);
+        const raise = ws - @max(forwardBytes(&c, sv, @min(x[0], x[1]), x[0]), if (x[1] <= prompt_min_rows) dflyRoundBytes(&c, sv, x[0]) else 0);
+        std.debug.print("hy4f config: price: working set at {d} keys, {d} rows: served {d} MiB (the reuse raise {d} MiB), without the prompt kernel {d} MiB, a CPU load's {d} MiB\n", .{ x[0], x[1], ws >> 20, raise >> 20, kernels_off >> 20, composed >> 20 });
+        try testing.expect(ws <= kernels_off);
+    }
+    try testing.expect(workingSet(&c, sv, 262144, 512) < workingSet(&cpu, .{}, 262144, 512));
+    try testing.expect(workingSet(&c, sv, 262144, 512) - workingSet(&c, sv, 131072, 512) < kvPerToken(&c) * 131072 / 8);
+    // a verify window: the sparse round under 1 GiB; a CPU load's dense round over 8 GiB at 256K
+    const round = dflyRoundBytes(&c, sv, 262144);
+    try testing.expect(round < gib and dflyRoundBytes(&cpu, .{}, 262144) > 8 * gib);
+    try testing.expectEqual(@max(forwardBytes(&c, sv, 6, 262144), round), workingSet(&c, sv, 262144, 6));
+    // the reuse raise at a 4,096-row chunk of a 16K prompt, none below `reuse_min_rows`
+    try testing.expectEqual(@as(u8, 3), c.sw.reuse);
+    try testing.expectEqual(forwardBytes(&c, sv, 4096, 16384) + reuseCap(&c, 4096, 12288), workingSet(&c, sv, 16384, 4096));
+    try testing.expectEqual(forwardBytes(&c, sv, 4096, 16384), workingSet(&c, .{ .sk_indexed = true, .sk_sliding = true, .reuse_min_rows = 4097 }, 16384, 4096));
+}
+
+// Selection depth d under `pf_host`: up to d pieces on the GPU beside the one the host builds. At a 17,492-token
+// prompt in 512-row chunks a piece is 119 rows against 17,493 keys (4,373 groups, 2,048 slots a query): 119 x 4,373 x
+// 4 x 17 (the heads' scores and their sum) + 119 x 2,048 x 9 (the picks) = 37,579,724 B, and 5 pieces.
+test "hy4f config: price: the selection depth's pieces exactly" {
+    var p: abi.Parsed = .{};
+    try testing.expect(parseJsonWith(pack_config, .{ .pf_host = true }, &p).isOk());
+    defer freeParsed(&p);
+    const c = of(&p);
+    try testing.expect(c.opts.pf_host);
+    const seq: u64 = 17_492;
+    try testing.expectEqual(@as(u64, 119), pieceRows(c.heads, seq + 1, attn_piece_bytes));
+    try testing.expectEqual(@as(u64, 2048), pickWidth(c, seq / c.idx_ratio));
+    const piece: u64 = 37_579_724;
+    var cd = c.*;
+    for ([_]u8{ 1, 2, 4, 8 }) |d| {
+        cd.sw.sel_depth = d;
+        const live = @min(@as(u64, d) + 1, 5);
+        try testing.expectEqual(selectionBytes(c, 512, seq) + (live - 2) * piece, selectionBytes(&cd, 512, seq));
+    }
+    // without the host's pieces: one composed piece
+    var composed = c.*;
+    composed.opts.pf_host = false;
+    try testing.expectEqual(indexerPiece(c, 119, seq + 1), selectionBytes(&composed, 512, seq));
+}
+
+// `Switches.reuse` 3's raise stays the limit its runs were tuned at (the composed chain's one-layer bound before the
+// bill priced the served forward): the same bytes at the pack's geometry, so the cache a run holds is as before.
+test "hy4f config: price: the reuse raise is the limit the run was tuned at, byte for byte" {
     var p: abi.Parsed = .{};
     try testing.expect(parseJson(pack_config, &p).isOk());
     defer freeParsed(&p);
     const c = of(&p);
-    const a = prefillBytes(&p, 4096, 2048, 16, 0);
-    try testing.expect(a > kvPerToken(c) * 4096 + fixedSlotBytes(c));
-    try testing.expect(prefillBytes(&p, 16384, 2048, 16, 0) > a);
-    try testing.expect(prefillBytes(&p, 4096, 4096, 16, 0) > a);
-    // selection depth d: the indexed layer's set carries d - 1 more of a piece's own transient, from the shapes. At
-    // a 17,492-token prompt a piece is 119 rows against 17,493 keys (4,374 groups): 2 x 119 x 16 x 4,374 x 4
-    // (scores) + 4 x 119 x 4,374 x 4 (logits, selection) + 2 x 119 x 17,493 x 4 (the mask) = 91,606,200 B.
-    try testing.expectEqual(@as(u8, 1), c.sw.sel_depth);
-    const seq: u64 = 17_492;
-    const piece = indexerPiece(c, 119, seq + 1);
-    try testing.expectEqual(@as(u64, 91_606_200), piece);
-    try testing.expectEqual(@as(u64, 119), pieceRows(c.heads, seq + 1, attn_piece_bytes));
-    try testing.expectEqual(6 * (seq + 1) * 128 * 4 + piece, indexerTransient(c, 119, seq + 1));
-    var cd = c.*;
-    for ([_]u8{ 1, 2, 4, 8 }) |d| {
-        cd.sw.sel_depth = d;
-        // indexed-bound (512-row chunks) and sliding-bound (the served 3,584-row chunks: the sliding set is wider)
-        for ([_]u64{ 512, 3584 }) |rows| {
-            try testing.expectEqual(indexedSet(c, rows, seq) + (d - 1) * piece, indexedSet(&cd, rows, seq));
-            const env1 = layerEnvelope(c, rows, seq);
-            const envd = layerEnvelope(&cd, rows, seq);
-            std.debug.print("hy4f config: selection depth {d} at {d} rows of a 17,492-token prompt: piece {d} B, indexed set +{d} B, layer envelope +{d} B\n", .{ d, rows, piece, (d - 1) * piece, envd - env1 });
-            if (rows == 512) try testing.expectEqual(env1 + (d - 1) * piece, envd);
-            if (rows == 3584) try testing.expectEqual(env1, envd);
+    try testing.expectEqual(@as(u64, 8_427_044_928), reuseCap(c, 3584, 0));
+    try testing.expectEqual(@as(u64, 8_432_648_192), reuseCap(c, 3584, 13908));
+    try testing.expectEqual(@as(u64, 17_087_666_160), reuseCap(c, 8192, 0));
+    try testing.expectEqual(@as(u64, 17_096_704_000), reuseCap(c, 8192, 8192));
+    var d2 = c.*;
+    d2.sw.sel_depth = 2;
+    try testing.expectEqual(@as(u64, 5_537_247_216), reuseCap(&d2, 2048, 0));
+}
+
+// The resident bytes of the conformance fixture's pack (dense, f32: no quant plugin claims a projection) read from its
+// safetensors header at a parse that reads the pack: the engine's file bytes less the header, each projection's
+// transposed copy beside it, the routed experts' f32 stacks, kv_b's per-head copies, the hyper-connections' f32 rows
+// beside their transposed copies (`hc_fused`) and the indexer query's f32 copy beside the stored one (`idx_qbf16`). Every
+// other f32 tensor the load reads stays as stored.
+test "hy4f config: price: the resident bytes of the fixture's pack from its header: the load's copies beside the tensors it keeps" {
+    const reference = @import("src/reference.zig");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const cfg = reference.proofConfig();
+    const w = try reference.randomWeights(a, &cfg, 7);
+    const st = try fixture.safetensors(a, try reference.packTensors(a, &cfg, &w));
+    const mem: fixture.MemDir = .{ .files = &.{
+        .{ .name = "config.json", .bytes = reference.proof_config_json },
+        .{ .name = "model.safetensors", .bytes = st },
+    } };
+    const dir = mem.packDir();
+    var served = Options.served;
+    served.dfly = false;
+    var p: abi.Parsed = .{};
+    try testing.expect(parseWith(&dir, abi.Str.of(reference.proof_config_json), .{}, null, false, served, &p).isOk());
+    defer freeParsed(&p);
+    const s = of(&p).stored;
+    try testing.expect(s.read and !s.router_f16);
+    try testing.expectEqual(@as(u64, 8 + std.mem.readInt(u64, st[0..8], .little)), s.headers);
+    try testing.expectEqual(@as(u64, 0), s.dropped);
+    // the geometry's projections (kv_a with its pad rows) and lm_head, f32
+    const c = &cfg;
+    const h: u64 = c.hidden_size;
+    var lin: u64 = @as(u64, c.vocab_size) * h;
+    var kvb: u64 = 0;
+    var moe_layers: u64 = 0;
+    for (0..c.num_hidden_layers) |li| {
+        const l: u32 = @intCast(li);
+        const heads: u64 = c.headsOf(l);
+        lin += c.q_lora_rank * h + heads * c.qkHead() * c.q_lora_rank + (c.kv_lora_rank + c.qk_rope + reference.kv_a_pad) * h + 2 * heads * c.v_head * h;
+        kvb += heads * (c.qk_nope + c.v_head) * c.kv_lora_rank;
+        if (c.dense_mlp[l]) {
+            lin += 3 * @as(u64, c.intermediate_size) * h;
+        } else {
+            lin += 2 * @as(u64, c.routed_hidden) * h + 3 * @as(u64, c.moe_intermediate_size) * h;
+            moe_layers += 1;
         }
-        // below the threshold no piece is billed
-        try testing.expectEqual(indexedSet(c, 512, c.candidate()), indexedSet(&cd, 512, c.candidate()));
     }
-    // through the parse: the bill's prompt pass at 512-row chunks
-    var o4: Options = .{};
-    o4.sw.sel_depth = 4;
-    var p4: abi.Parsed = .{};
-    try testing.expect(parseJsonWith(pack_config, o4, &p4).isOk());
-    defer freeParsed(&p4);
-    try testing.expectEqual(@as(u8, 4), of(&p4).sw.sel_depth);
-    try testing.expectEqual(prefillBytes(&p, seq, 512, 16, 0) + 3 * piece, prefillBytes(&p4, seq, 512, 16, 0));
-    try testing.expectEqual(prefillBytes(&p, seq, 3584, 16, 0), prefillBytes(&p4, seq, 3584, 16, 0));
+    const experts: u64 = moe_layers * c.num_experts * 3 * c.moe_intermediate_size * c.routed_hidden;
+    try testing.expectEqual(lin * 4, s.linears.bytes);
+    try testing.expectEqual(kvb * 4, s.kvb.bytes);
+    try testing.expectEqual(experts, s.experts.elems);
+    try testing.expectEqual(experts * 4, s.experts.bytes);
+    const shards: u64 = st.len;
+    const want = shards - s.headers + lin * 4 + experts * 4 + kvb * 4 + s.hc_fn.elems * 4 + s.idx_q.elems * 4;
+    try testing.expectEqual(want, residentFor(of(&p), .gpu, shards, 256 << 20));
+    std.debug.print("hy4f config: price: the fixture pack's resident bytes {d} B (shards {d}, header {d}, projections {d}, experts {d}, kv_b {d})\n", .{ want, shards, s.headers, lin * 4, experts * 4, kvb * 4 });
 }
 
 fn swappedConfig(a: std.mem.Allocator, from: []const u8, to: []const u8) ![]const u8 {
@@ -1447,11 +2150,9 @@ fn dflyParseWith(a: std.mem.Allocator, cfg: []const u8, header: ?[]const u8, o: 
     return parseWith(&dir, abi.Str.of(cfg), .{}, null, true, o, out);
 }
 
-// A load off the GPU runs the composed options (`configFor`), and the bill counts that load: for the published
-// pack config with its drafter, the CPU bill is the bill of a parse with only the kept group keys and the drafter, and
-// it differs from the GPU bill by the fp16 router's saving (2 B a router weight on the 41 MoE layers), the drafter's
-// kv_b copies (the lean load's bf16 halves) and the held row scales.
-test "hy4f config: the bill off the GPU is the composed load's: the router's f32 copies, the drafter's kv_b copies, no held row scales" {
+// A load off the GPU runs the composed options (`configFor`), and the resident bytes count that load: for the published
+// pack config with its drafter, the CPU load's are those of a parse with only the kept group keys and the drafter.
+test "hy4f config: the resident bytes off the GPU are the composed load's: the router's and the Engram's f32 copies, the drafter's kv_b copies, no held row scales" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -1468,12 +2169,17 @@ test "hy4f config: the bill off the GPU is the composed load's: the router's f32
     try testing.expect(!cpu.dfly.?.lean and !cpu.dfly.?.kvb16 and !cpu.dfly.?.sparse and !cpu.dfly.?.rows);
     try testing.expectEqualDeep(Options{ .idx_cache = true, .dfly = true }, cpu.opts);
     try testing.expectEqual(residentFor(of(&q), .gpu, 0, lru), residentFor(c, .cpu, 0, lru));
-    try testing.expectEqual(derivedBytes(of(&q)) + dflyDerivedBytes(of(&q)), derivedBytes(&cpu) + dflyDerivedBytes(&cpu));
-    // the GPU's served load against it
+    try testing.expectEqual(derivedBytes(of(&q)), derivedBytes(&cpu));
+    // the GPU's served load against it: the routers' fp16 transposes, the lean drafter's kv_b copies in place of its
+    // kv_b and the Engram's joined weight in place of the projections add nothing; the held row scales, the indexer
+    // query's stored bf16 (`idx_qbf16`) and the hyper-connections' f32 rows (`hc_fused`) are held beside the rest
     const d = c.dfly.?;
+    const s = publishedStored(c);
     const router: u64 = 41 * @as(u64, c.hidden_size) * c.num_experts * 2;
     const kvb: u64 = @as(u64, d.layers) * c.heads * (c.qk_nope + c.v_head) * c.kv_lora_rank * 2;
-    try testing.expectEqual(residentFor(c, .cpu, 0, lru) + engramScalesBytes(c), residentFor(c, .gpu, 0, lru) + router + kvb);
+    try testing.expectEqual(kvb, d.stored.kvb.bytes);
+    const engram = s.engram_w.elems * 4 - s.engram_w.bytes;
+    try testing.expectEqual(residentFor(c, .cpu, 0, lru) + engramScalesBytes(c) + s.idx_q.bytes + s.hc_fn.elems * 4, residentFor(c, .gpu, 0, lru) + router + kvb + engram);
 }
 
 fn swapped(a: std.mem.Allocator, text: []const u8, from: []const u8, to: []const u8) ![]const u8 {
@@ -1505,16 +2211,23 @@ test "hy4f config: the drafter is read from the pack against its dfly.safetensor
     try testing.expectEqual(@as(usize, 85), want.len);
     try testing.expectEqual(@as(usize, 2), std.mem.count(u8, dfly_header, "confidence_head."));
     for (want) |w| try testing.expectEqual(@as(usize, 1), std.mem.count(u8, dfly_header, try std.mem.concat(a, u8, &.{ "\"", dfly_prefix, w.name, "\"" })));
-    // the round's terms reach the bill
-    try testing.expect(dflyDerivedBytes(c) > 5 * 32 * 448 * 512 * 2);
-    try testing.expect(dflyRoundBytes(c, 17500) > 5 * 32 * 6 * 17500 * 4 * 6);
+    // what the load holds of the file: every tensor it reads (all but the confidence head) and, without the lean
+    // load, kv_b's per-head copies beside them; its norms, sinks and fusion gate widened to f32
+    try testing.expectEqual(@as(u64, 1_691_372_866 - 6_146), d.stored.weights);
+    try testing.expectEqual(@as(u64, 5 * 32 * 448 * 512 * 2), d.stored.kvb.bytes);
+    const ps = publishedStored(c);
+    const held = dflyHeld(c, &ps);
+    try testing.expectEqual(d.stored.weights + d.stored.kvb.bytes + d.stored.widened.elems * 4, held.plus);
+    try testing.expectEqual(d.stored.widened.bytes, held.minus);
+    // the round's terms reach the working set
+    try testing.expect(dflyRoundBytes(c, .{}, 17500) > 5 * 32 * 6 * 17500 * 4 * 6);
     // off: no drafter, no stages
     var q: abi.Parsed = .{};
     try testing.expect((try dflyParse(a, pack_config, dfly_header, false, &q)).isOk());
     defer freeParsed(&q);
     try testing.expect(of(&q).dfly == null);
     try testing.expectEqual(@as(u32, 0), q.spec.native_stages);
-    try testing.expectEqual(@as(u64, 0), dflyRoundBytes(of(&q), 17500));
+    try testing.expectEqual(@as(u64, 0), dflyRoundBytes(of(&q), .{}, 17500));
 }
 
 test "hy4f config: the parse refuses a drafter the config or the header does not match, by name" {
