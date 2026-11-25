@@ -1,0 +1,15 @@
+.{
+    .name = .hy4f,
+    .version = "0.1.0",
+    .fingerprint = 0x9b0d64b5c3e1a742,
+    .minimum_zig_version = "0.17.0",
+    .dependencies = .{
+        .mlx_serve_kit = .{ .path = "../../.kit/kit" },
+        // turboexl3 (davidtai/turboexl3): the fused finishes (gate, SwiGLU, q_b rope, the norms and prepares) and pg2 at
+        // Hy4's tiles, over the turboexl3_hy4f quant plugin's EXL3 weights; the quant plugin pins the same line.
+        // TODO: pin by URL and hash, like turboexl3_qwen38, once turboexl3's Hy4-flash branch is merged; until then the
+        // checkout beside this repository.
+        .turboexl3 = .{ .path = "../../../turboexl3-hy4f-publish" },
+    },
+    .paths = .{ "build.zig", "build.zig.zon", "plugin.zig", "config.zig", "src", "tests", "NOTICE", "README.md" },
+}
