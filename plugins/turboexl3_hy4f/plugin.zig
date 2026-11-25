@@ -1,0 +1,307 @@
+//! turboexl3_hy4f: OpensourceWTF/Hy4-flash-exl3's exllamav3 (EXL3, mcg codebook) packs, as a quant plugin. The model
+//! plugin `hy4f` runs the forward (iHC, attention, the indexer, Engram, the router, the shared expert, the head's norm);
+//! this plugin loads the pack's trellis linears and runs them on turboexl3's Metal kernels (`load_tensor`, `matmul`), and
+//! runs the routed experts, resident, with exllamav3's clamped SwiGLU (`load_bank`, `swiglu`: min(silu(g), L) *
+//! clamp(u, -L, L), turboexl3's `silu_out`). No expert streams.
+
+const std = @import("std");
+const kit = @import("mlx_serve");
+const abi = kit.abi.quant;
+const t3 = @import("turboexl3");
+const tkit = @import("turboexl3_kit");
+const log = @import("src/host/log.zig");
+pub const config = @import("config.zig");
+
+const mlx = kit.mlx;
+
+/// Shown at install and in Settings.
+pub const version = "0.1.0";
+
+pub const plugin = kit.sdk.Plugin{ .name = "turboexl3_hy4f", .kind = .quant, .options = &.{} };
+
+pub const table = abi.QuantTable{
+    .name = abi.Str.of(plugin.name),
+    .claims = &config.claims,
+    .validate = &config.validate,
+    .bill = &config.bill,
+    .open = &open,
+    .close = &close,
+    .load_tensor = &loadTensor,
+    .load_bank = &loadBank,
+    .release = &release,
+    .matmul = &matmul,
+    .moe = &moe,
+    .swiglu = &swiglu,
+    // `swiglu` reads `Swiglu.limit_out` (the clamp after the SiLU, Hy4's routed form).
+    .swiglu_limit_out = true,
+    // `matmul` at up to DECODE_ROWS_MAX rows runs turboexl3's decode GEMV, whose every row has its one-row call's bytes
+    // (turboexl3's DEC-ONE byte tests). Past it the prompt GEMM.
+    .exact_rows = t3.kernels.DECODE_ROWS_MAX,
+};
+
+const Verdict = abi.Verdict;
+const A = mlx.mlx_array;
+const gpa = std.heap.c_allocator;
+/// The one codebook `validate` admits.
+const dec: t3.format.Decode = .mcg;
+const missing = Verdict.refuse(.failed, "MissingWeight");
+const oom = Verdict.refuse(.failed, "turboexl3_hy4f: out of memory");
+const too_long = Verdict.refuse(.failed, "turboexl3_hy4f: a name too long");
+/// turboexl3's prompt kernels run on MLX's matrix units (NAX): an M5-class GPU.
+const no_nax = Verdict.refuse(.unsupported, "turboexl3_hy4f: an M5-class GPU (NAX) is needed (turboexl3's prompt kernels run on its matrix units)");
+
+/// The pack's routed clamp (`text_config.swiglu_limit`), read at `open` (the process's one loaded pack); `swiglu` runs
+/// only a call whose post-SiLU limit is this one.
+pub var routed_limit: ?u32 = null;
+
+fn open(ctx: *abi.LoadCtx) callconv(.c) Verdict {
+    const h = kit.host.Host.of(ctx.host) catch |e| return Verdict.named(.unsupported, @errorName(e));
+    // The pack again (validate's process may not be this one): the codebook, the geometry, the clamp.
+    const c = config.checkPack(ctx.block_json.slice(), ctx.config_json.slice()) catch |e| return Verdict.named(.unsupported, @errorName(e));
+    routed_limit = c.swiglu_limit;
+    rates = .{};
+    // Kernels from the server's cache, launched through its launcher; MLX's matrix units only where its NAX gate holds.
+    tkit.bind(h.t);
+    log.use(h);
+    if (!tkit.nax.available()) return no_nax;
+    // turboexl3's configuration for Hy4-flash, set before the first call (each engine reads it when it is made): form
+    // 9 at 4 output tiles a GEMV threadgroup from two rows; the dense chain at 2 output tiles from 5 rows; the routed
+    // GEMVs' 32-bit tile index; the dense chain's lean chunks on the matrix units (reorder-class); the routed prompt
+    // GEMMs' 32-bit row and word offsets; and pg2's tabled tiles at the trunk shapes, split K in registers where MLX
+    // splits it. Every one but the matrix-unit chunks gives the same bytes as the engine's defaults.
+    var cfg = t3.config.get().*;
+    cfg.decode_bt9 = 4;
+    cfg.chain_bt = 2;
+    cfg.decode_iop = true;
+    cfg.dense_mma = true;
+    cfg.pf_occ = 1;
+    t3.configure(cfg) catch |e| return Verdict.named(.failed, @errorName(e));
+    t3.hy4f_pg2.serve(true);
+    log.info("[turboexl3_hy4f] resident routed experts: {d} x {d} -> {d}, top-{d}, SwiGLU clamped after the SiLU at {d}\n", .{ c.experts, c.routed_hidden, c.inter, c.top_k, c.swiglu_limit });
+    return .ok;
+}
+
+fn close(_: *abi.LoadCtx) callconv(.c) void {}
+
+/// `<base>.trellis` (I16 [in/16, out/16, 16 K]) beside `<base>.suh` (f16 [in]), `<base>.svh` (f16 [out]) and the mcg
+/// codebook's marker `<base>.mcg` (I32), as exllamav3 stores a linear: every trunk linear (self_attn q_a, q_b,
+/// kv_a_proj_with_mqa, linear_gate, o_proj; layer 0's mlp gate/up/down; mlp routed_expert_down_proj and
+/// routed_expert_up_proj; mlp shared_experts gate/up/down) and the head `lm_head`. Stored widths, unchanged:
+/// kv_a_proj_with_mqa's output is 640 wide (exllamav3 pads 576 to a multiple of 128; the first 576 are the projection,
+/// `trim_padded_out`), so its `matmul` gives 640 columns and the model keeps [..., 0..576]. A name without the three
+/// arrays is `MissingWeight` (the model then reads a dense one); one without its marker is refused by name.
+fn loadTensor(ctx: *const abi.LoadCtx, name: abi.Str, in_dim: u32, out: *abi.Weight) callconv(.c) Verdict {
+    const p = (partsOf(ctx, name.slice()) catch return too_long) orelse return missing;
+    if (!shaped(p, in_dim)) return not_shaped;
+    if (!hasMcg(ctx, name.slice())) return not_mcg;
+    out.* = .{ .w = share(p[0]), .scales = share(p[1]), .biases = share(p[2]) };
+    return .ok;
+}
+
+const not_shaped = Verdict.refuse(.unsupported, "turboexl3_hy4f: not an EXL3 linear of the expected input width (trellis [in/16, out/16, n], suh f16 [in], svh f16 [out])");
+const not_mcg = Verdict.refuse(.unsupported, "turboexl3_hy4f: Exl3CodebookUnsupported (a linear without its mcg marker)");
+const rates_differ = Verdict.refuse(.unsupported, "turboexl3_hy4f: Hy4LayerRatesDiffer (the layer's gate, up and down projections are not at one whole K)");
+
+/// `p` (trellis, suh, svh) as exllamav3 stores a linear of `in_dim` inputs (0: any).
+fn shaped(p: [3]A, in_dim: u32) bool {
+    const t = mlx.getShape(p[0]);
+    const u = mlx.getShape(p[1]);
+    const v = mlx.getShape(p[2]);
+    if (t.len != 3 or u.len != 1 or v.len != 1 or u[0] != t[0] * 16 or v[0] != t[1] * 16) return false;
+    if (in_dim != 0 and u[0] != in_dim) return false;
+    return mlx.mlx_array_dtype(p[1]) == .float16 and mlx.mlx_array_dtype(p[2]) == .float16;
+}
+
+/// Whether the source holds `<base>.mcg` (exllamav3's marker of the mcg codebook; a mul1 linear holds `<base>.mul1`).
+fn hasMcg(ctx: *const abi.LoadCtx, base: []const u8) bool {
+    var buf: [192]u8 = undefined;
+    const n = std.fmt.bufPrint(&buf, "{s}.mcg", .{base}) catch return false;
+    return ctx.source.tensor(n).ctx != null;
+}
+
+/// Each layer's routed rate as its first `load_bank` found it (by the experts' prefix), so the layer's other two
+/// projections are held to it: the stack lets the source drop each expert's arrays, so a later call cannot read them.
+const Rates = struct {
+    keys: [config.max_layers]u64 = undefined,
+    ns: [config.max_layers]u32 = undefined,
+    len: usize = 0,
+
+    /// Whether `n` is the layer's rate (recorded on the layer's first call); false on a full table.
+    fn hold(r: *Rates, prefix: []const u8, n: u32) bool {
+        const key = std.hash.Wyhash.hash(0, prefix);
+        for (r.keys[0..r.len], r.ns[0..r.len]) |k, held| if (k == key) return held == n;
+        if (r.len == r.keys.len) return false;
+        r.keys[r.len] = key;
+        r.ns[r.len] = n;
+        r.len += 1;
+        return true;
+    }
+};
+var rates: Rates = .{};
+
+/// The routed experts `<prefix>.<proj>` (the model asks `model.layers.L.mlp.experts.{gate,up,down}_proj` through
+/// `outside_model.Load.experts`) as one resident bank: the pack's per-expert linears `<prefix>.<e>.<proj>`, e = 0 until
+/// the first missing one, stacked on a new first axis, the trellis viewed as u16 (the same bits). Every expert must carry
+/// its mcg marker, the count must be the experts the layer's router scores (`<layer>.mlp.gate.weight` [E, hidden]), and
+/// the layer's three projections must share one whole K (turboexl3 runs a bank at one rate). Each expert's arrays are
+/// dropped from the source once stacked, so the experts are resident once.
+fn loadBank(ctx: *const abi.LoadCtx, name: abi.Str, in_dim: u32, out: *abi.Weight) callconv(.c) Verdict {
+    const full = name.slice();
+    const dot = std.mem.lastIndexOfScalar(u8, full, '.') orelse return missing;
+    const prefix = full[0..dot];
+    const suffix = full[dot..];
+    var count: usize = 0;
+    var n0: u32 = 0;
+    while (true) : (count += 1) {
+        var buf: [192]u8 = undefined;
+        const each = std.fmt.bufPrint(&buf, "{s}.{d}{s}", .{ prefix, count, suffix }) catch return too_long;
+        const p = (partsOf(ctx, each) catch return too_long) orelse break;
+        if (!shaped(p, in_dim)) return not_shaped;
+        if (!hasMcg(ctx, each)) return not_mcg;
+        const n: u32 = @intCast(mlx.getShape(p[0])[2]);
+        if (count == 0) n0 = n;
+        if (n != n0) return rates_differ;
+    }
+    if (count == 0) return missing;
+    if (config.layerRate(.{ n0, n0, n0 }) == null or !rates.hold(prefix, n0)) return rates_differ;
+    const routed = routerRows(ctx, prefix);
+    if (routed == null or routed.? != count) return Verdict.refuse(.unsupported, "turboexl3_hy4f: the bank holds another count of experts than its router scores");
+    return stackParts(ctx, prefix, suffix, count, out);
+}
+
+/// The experts the router beside `<layer>.mlp.experts` scores (`<layer>.mlp.gate.weight` [experts, hidden]); null
+/// without one.
+fn routerRows(ctx: *const abi.LoadCtx, experts: []const u8) ?usize {
+    if (!std.mem.endsWith(u8, experts, ".experts")) return null;
+    var buf: [192]u8 = undefined;
+    const name = std.fmt.bufPrint(&buf, "{s}.gate.weight", .{experts[0 .. experts.len - ".experts".len]}) catch return null;
+    const g: A = .{ .ctx = ctx.source.tensor(name).ctx };
+    if (g.ctx == null) return null;
+    const sh = mlx.getShape(g);
+    return if (sh.len == 2 and sh[0] > 0) @intCast(sh[0]) else null;
+}
+
+/// The linears `<prefix>.<i><suffix>` for i below `count` stacked on a new first axis, the trellis viewed as u16; each
+/// expert's arrays then dropped from the source.
+fn stackParts(ctx: *const abi.LoadCtx, prefix: []const u8, suffix: []const u8, count: usize, out: *abi.Weight) Verdict {
+    var parts: [3]std.ArrayList(A) = .{ .empty, .empty, .empty };
+    defer for (&parts) |*l| l.deinit(gpa);
+    for (0..count) |e| {
+        var buf: [192]u8 = undefined;
+        const each = std.fmt.bufPrint(&buf, "{s}.{d}{s}", .{ prefix, e, suffix }) catch return too_long;
+        const p = (partsOf(ctx, each) catch return too_long) orelse return missing;
+        for (&parts, p) |*l, a| l.append(gpa, a) catch return oom;
+    }
+    var stacked: [3]A = @splat(.{ .ctx = null });
+    for (&stacked, &parts) |*s, *l| s.* = stack(ctx, l.items) catch |err| {
+        for (stacked) |x| {
+            if (x.ctx != null) _ = mlx.mlx_array_free(x);
+        }
+        return Verdict.named(.failed, @errorName(err));
+    };
+    var trellis = mlx.mlx_array_new();
+    const viewed = mlx.mlx_view(&trellis, stacked[0], .uint16, .{ .ctx = ctx.stream.ctx }) == 0 and mlx.mlx_array_eval(trellis) == 0;
+    _ = mlx.mlx_array_free(stacked[0]);
+    stacked[0] = trellis;
+    if (!viewed) {
+        for (stacked) |x| _ = mlx.mlx_array_free(x);
+        return Verdict.refuse(.failed, "turboexl3_hy4f: the bank's trellis does not view as u16");
+    }
+    // The stack holds its own copy: the source's per-expert arrays go (a source without `release` keeps them).
+    for (&parts) |*l| for (l.items) |a| {
+        _ = ctx.source.releaseTensor(.{ .ctx = a.ctx });
+    };
+    out.* = .{ .w = .{ .ctx = stacked[0].ctx }, .scales = .{ .ctx = stacked[1].ctx }, .biases = .{ .ctx = stacked[2].ctx } };
+    return .ok;
+}
+
+/// `base`'s trellis, suh and svh as the source holds them (borrowed); null when the pack has no such linear.
+fn partsOf(ctx: *const abi.LoadCtx, base: []const u8) !?[3]A {
+    var out: [3]A = undefined;
+    for (&out, [_][]const u8{ "trellis", "suh", "svh" }) |*a, part| {
+        var buf: [192]u8 = undefined;
+        a.* = .{ .ctx = ctx.source.tensor(try std.fmt.bufPrint(&buf, "{s}.{s}", .{ base, part })).ctx };
+        if (a.ctx == null) return null;
+    }
+    return out;
+}
+
+/// `xs` stacked on a new first axis and evaluated (each evaluated first: a stack waiting on hundreds of queued disk
+/// reads times out).
+fn stack(ctx: *const abi.LoadCtx, xs: []const A) !A {
+    for (xs) |x| try mlx.check(mlx.mlx_array_eval(x));
+    const vec = mlx.mlx_vector_array_new_data(xs.ptr, xs.len);
+    defer _ = mlx.mlx_vector_array_free(vec);
+    var o = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(o);
+    try mlx.check(mlx.mlx_stack_axis(&o, vec, 0, .{ .ctx = ctx.stream.ctx }));
+    try mlx.check(mlx.mlx_array_eval(o));
+    return o;
+}
+
+/// A new handle on `a`.
+fn share(a: A) abi.Array {
+    var h = mlx.mlx_array_new();
+    _ = mlx.mlx_array_set(&h, a);
+    return .{ .ctx = h.ctx };
+}
+
+fn release(w: *abi.Weight) callconv(.c) void {
+    for ([_]abi.Array{ w.w, w.scales, w.biases, w.side }) |a| if (a.ctx != null) {
+        _ = mlx.mlx_array_free(.{ .ctx = a.ctx });
+    };
+    w.* = .{};
+}
+
+fn arr(a: abi.Array) A {
+    return .{ .ctx = a.ctx };
+}
+
+fn projOf(w: *const abi.Weight) t3.Proj {
+    return .{ .trellis = arr(w.w), .suh = arr(w.scales), .svh = arr(w.biases) };
+}
+
+/// Every trunk linear and the head: turboexl3's `linear` (the decode GEMV at decode rows, the prompt GEMM past them),
+/// y [..., out] in x's dtype at the stored output width.
+fn matmul(w: *const abi.Weight, x: abi.Array, s: abi.Stream, out: *abi.Array) callconv(.c) Verdict {
+    const st: mlx.mlx_stream = .{ .ctx = s.ctx };
+    const y = t3.linear(st, arr(x), arr(w.w), arr(w.scales), arr(w.biases), dec) catch |e| return Verdict.named(.failed, @errorName(e));
+    out.* = .{ .ctx = y.ctx };
+    return .ok;
+}
+
+fn moe(_: *const abi.Weight, _: abi.Array, _: abi.Array, _: abi.Array, _: bool, _: abi.Stream, _: *abi.Array) callconv(.c) Verdict {
+    return Verdict.refuse(.unsupported, "turboexl3_hy4f: routed experts run through swiglu");
+}
+
+/// Resident routed experts on turboexl3's `moeSwiglu` at `silu_out`: x [B, S, routed_hidden] (the latent rows from
+/// routed_expert_down_proj), `inds` [B, S, top_k] the routed experts, `scores` [B, S, top_k] their weights as the model's
+/// router gives them (normalized and scaled by routed_scaling_factor: the plugin multiplies each expert's output by its
+/// weight and sums); y [B, S, routed_hidden] in x's dtype. The call must clamp after the SiLU at the pack's
+/// `swiglu_limit` (`Swiglu.limit_out`); a clamp before the SiLU (`Swiglu.limit`, the HF reference's form) or another
+/// limit is refused by name, as is a dense call (no `inds`: the model runs its own chain).
+fn swiglu(gate: *const abi.Weight, up: *const abi.Weight, down: *const abi.Weight, x: abi.Array, inds: abi.Array, scores: abi.Array, opts: *const abi.Swiglu, s: abi.Stream, out: *abi.Array) callconv(.c) Verdict {
+    if (inds.ctx == null) return Verdict.refuse(.unsupported, "turboexl3_hy4f: a dense SwiGLU runs the caller's chain");
+    if (opts.limit != 0) return Verdict.refuse(.unsupported, "turboexl3_hy4f: Hy4RoutedClampForm (Hy4's routed SwiGLU clamps after the SiLU: Swiglu.limit_out, not Swiglu.limit)");
+    const lim = routed_limit orelse return Verdict.refuse(.failed, "turboexl3_hy4f: Hy4SwigluLimit (swiglu before open read the pack's swiglu_limit)");
+    if (limitOut(opts) != @as(f32, @floatFromInt(lim))) return Verdict.refuse(.unsupported, "turboexl3_hy4f: Hy4RoutedClamp (the call's post-SiLU limit is not the pack's swiglu_limit)");
+    const bank: t3.Bank = .{ .gate = projOf(gate), .up = projOf(up), .down = projOf(down) };
+    const st: mlx.mlx_stream = .{ .ctx = s.ctx };
+    const y = t3.moeSwiglu(st, arr(x), bank, arr(inds), arr(scores), dec, lim, .silu_out) catch |e| return Verdict.named(.failed, @errorName(e));
+    out.* = .{ .ctx = y.ctx };
+    return .ok;
+}
+
+/// `opts.limit_out` where the caller's struct reaches it.
+fn limitOut(opts: *const abi.Swiglu) f32 {
+    return if (opts.size >= @offsetOf(abi.Swiglu, "limit_out") + @sizeOf(f32)) opts.limit_out else 0;
+}
+
+/// The kit's conformance run: the 2.25bpw pack's config, cut to the fields this plugin reads, claimed and validated.
+pub fn conformanceFixture(a: std.mem.Allocator) !kit.sdk.fixture.Fixture {
+    _ = a;
+    return .{
+        .files = &.{.{ .name = "config.json", .bytes = config.fixture_config }},
+        .block = config.fixture_block,
+    };
+}
