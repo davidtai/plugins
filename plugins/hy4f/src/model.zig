@@ -47,6 +47,7 @@ const moe = kit.bases.blocks.moe;
 const router_kernel = kit.blocks.moe.router_kernel;
 const config_mod = @import("../config.zig");
 const Config = config_mod.Config;
+const KVCache = kit.kv_cache.KVCache;
 const dump = @import("dump.zig");
 const engram = @import("engram_hook.zig");
 const pf_reuse = @import("pf_reuse.zig");
@@ -427,8 +428,8 @@ fn dataAddr(x: Array) usize {
     return if (mlx.mlx_array_data_float32(x)) |d| @intFromPtr(d) else 0;
 }
 
-/// The groups the kept buffer `st` holds as written (`pooli_written`), 0 where it is not known.
-fn pooliWritten(cache: abi.Handle, l: u32, st: Array) c_int {
+/// The groups the kept buffer `st` holds as written (`pooli_written`), 0 where it is not known (tests read it).
+pub fn pooliWritten(cache: abi.Handle, l: u32, st: Array) c_int {
     const e = pooli_written.getPtr(.{ .cache = ptrWord(cache), .layer = l }) orelse return 0;
     const addr = dataAddr(st);
     if (addr != 0 and addr == e.addr) return e.written;
@@ -455,14 +456,14 @@ pub fn pooliReleaseHeld() void {
 /// written over when their groups complete again and never read before (the keys are the first G rows). The groups
 /// before `p0` are taken only as far as this buffer is known to hold them written (`pooliWritten`: the served state's
 /// row count, kept host-side by cache and layer; a state the plugin did not leave counts as none), so a restore or an
-/// engine's copy re-pools. A new buffer (the first forward, past the capacity) re-pools every group; capacity is G +
-/// `config.pooli_slack` rounded to `config.pooli_block` (`config.pooliRows`, the bill's rule too).
+/// engine's copy re-pools. The buffer holds at least G rows (`growGroupKeys` grows it before the forward's graph, never
+/// inside it); a new one (the first forward past the threshold, a grown one) re-pools every group.
 pub fn cachedGroupKeysInPlace(c: *const Config, g: *Graph, ix: *const Indexer, cops: *const abi.CacheOps, cache: abi.Handle, l: u32, tks: Array, kv_start: c_int, p0: c_int, min_groups: c_int) !GroupKeys {
     if (kv_start != 0) return error.Hy4fIdxCacheKeysNotFromZero;
     const r: c_int = @intCast(c.idx_ratio);
     const hd: c_int = @intCast(c.idx_head_dim);
     const groups = @divTrunc(ops.shape(tks)[0], r);
-    var buf: Array = .{ .ctx = cops.state(cache, l, .ssm).ctx };
+    const buf: Array = .{ .ctx = cops.state(cache, l, .ssm).ctx };
     var cap: c_int = 0;
     if (buf.ctx != null) {
         const sh = ops.shape(buf);
@@ -471,12 +472,8 @@ pub fn cachedGroupKeysInPlace(c: *const Config, g: *Graph, ix: *const Indexer, c
     }
     // the groups before `p0`, as far as this buffer is known to hold them written (the served state's row count)
     const written = if (buf.ctx != null) (if (pooli_guard_off) cap else pooliWritten(cache, l, buf)) else 0;
-    var valid = @min(@min(cap, written), @divTrunc(p0, r));
-    if (cap < groups) {
-        const rows_new: c_int = @intCast(config_mod.pooliRows(@intCast(groups)));
-        buf = try g.zeros(&.{ rows_new, hd }, .float32);
-        valid = 0;
-    }
+    const valid = @min(@min(cap, written), @divTrunc(p0, r));
+    if (cap < groups) return error.Hy4fIdxKeysNotGrown;
     if (valid >= groups) return .{ .keys = try g.sliceAxis(buf, 0, 0, groups), .all = buf };
     // the address a donated update keeps (0: a new buffer, or one not evaluated yet)
     const in_addr: usize = if (buf.ctx != null and cap >= groups) dataAddr(buf) else 0;
@@ -498,6 +495,35 @@ pub fn cachedGroupKeysInPlace(c: *const Config, g: *Graph, ix: *const Indexer, c
         kit.log.info("hy4f: the kept group keys written in place engaged ({d} groups afresh at {d} of {d} in a buffer of {d})\n", .{ groups - lo, lo, groups, ops.shape(upd)[0] });
     }
     return .{ .keys = try g.sliceAxis(upd, 0, 0, groups), .all = upd };
+}
+
+/// The step before a forward whose keys end at `end` (`slot`): each indexed layer's kept group keys' buffer
+/// (`Config.idx_pooli`) grown to the kit's block rule at the forward's groups (`KVCache.blockStoreRows`, the rows the
+/// bill prices: `config.groupKeysBytes`) where it holds fewer, each new buffer evaluated before the next, so no buffer
+/// grows inside the forward's graph. A new buffer is written to none (`pooliWritten`): the forward re-pools every group
+/// into it. Nothing at or below the threshold, where the forward drops the keys.
+pub fn growGroupKeys(c: *const Config, s: ops.Stream, cops: *const abi.CacheOps, cache: abi.Handle, end: u32) !void {
+    if (!c.idx_cache or !c.idx_pooli or end <= c.candidate()) return;
+    for (c.indexed[0..c.num_hidden_layers], 0..) |ix, li| if (ix) try growGroupKeysLayer(c, s, cops, cache, @intCast(li), end);
+}
+
+/// `growGroupKeys` on indexed layer `l`. A state of another shape is left to the forward, which refuses it by name.
+pub fn growGroupKeysLayer(c: *const Config, s: ops.Stream, cops: *const abi.CacheOps, cache: abi.Handle, l: u32, end: u32) !void {
+    const hd: c_int = @intCast(c.idx_head_dim);
+    const rows: c_int = @intCast(KVCache.blockStoreRows(end / c.idx_ratio));
+    const st: Array = .{ .ctx = cops.state(cache, l, .ssm).ctx };
+    if (st.ctx != null) {
+        const sh = ops.shape(st);
+        if (sh.len != 2 or sh[1] != hd or ops.dtype(st) != .float32 or sh[0] >= rows) return;
+    }
+    var g = Graph.init(gpa, s);
+    defer g.deinit();
+    const buf = try g.zeros(&.{ rows, hd }, .float32);
+    try ops.eval(buf);
+    if (!cops.set_state(cache, l, .ssm, .{ .ctx = buf.ctx }).isOk()) return error.CacheStateRefused;
+    // written to none, by its own address: MLX may give the new buffer the address an earlier buffer of this cache and
+    // layer had, which the guard would otherwise take for that buffer's writes
+    try pooli_written.put(gpa, .{ .cache = ptrWord(cache), .layer = l }, .{ .addr = dataAddr(buf), .ctx = ptrWord(cops.state(cache, l, .ssm).ctx), .written = 0 });
 }
 
 /// A forward on indexed layer `l` that reads no group keys (`Config.idx_cache`) clears the kept ones: the keys it
@@ -848,7 +874,7 @@ fn attendSparse(m: *const Model, g: *Graph, qcat: Array, keys: Array, sinks: Arr
     const sk = if (fault == .no_sink) try g.broadcast(try g.scalar(neg_big, .float32), ops.shape(sinks)) else sinks;
     const r: c_int = @intCast(c.idx_ratio);
     const prompt = s > nax_min_rows;
-    if (prompt and m.sparse_sk and sparse_sk.fits(nh, lat, dk) and ops.shape(qcat)[3] == dk and ops.dtype(keys) == .float32 and sparse_sk.available()) {
+    if (prompt and m.sparse_sk and sparse_sk.serves(nh, lat, dk) and ops.shape(qcat)[3] == dk and ops.dtype(keys) == .float32) {
         if (try attendSk(m, g, qcat, keys, sk, pos, t, w, sel, cap, scale)) |o| return o;
     }
     const gather = sel != null;
@@ -977,7 +1003,7 @@ pub const nax_min_rows: c_int = @intCast(config_mod.prompt_min_rows);
 /// `selectTopkOn`'s and is handed to the GPU without the host's wait, the host then waiting for the piece
 /// `Switches.sel_depth` (`Config.sw.sel_depth`, d) before it (1: the piece before), so the GPU runs up to d pieces while
 /// the host builds the next and at most d + 1 pieces' transients are live (the working set prices them:
-/// `config.workingSet`). The same kernels in the same order on one stream: where the host waits moves no value. The wait is on the piece's own event (MLX's `eval` of a scheduled array waits for the
+/// `config.promptBytes`). The same kernels in the same order on one stream: where the host waits moves no value. The wait is on the piece's own event (MLX's `eval` of a scheduled array waits for the
 /// array alone), so no later piece is waited for with it.
 pub fn selectRows(m: *const Model, g: *Graph, sl: Sel, nh: c_int, pos: c_int, t: c_int) !Picks {
     const c = &m.cfg;
@@ -1417,7 +1443,15 @@ fn dumpArms(pos: u32, rows: c_int) void {
     kit.log.info("hy4f: dump arms pos={d} rows={d} this forward: gate {d} declined {d}, qrope {d} declined {d}, swiglu {d} declined {d}, pg2 launches {d}; norms: addnorm {d} declined {d}, qnorm {d} declined {d}, kvnorm {d} declined {d}, down_prep {d} declined {d}, gate_prep {d} declined {d}; since load: pg2 launches {d}\n", .{ pos, rows, d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7], d[8], d[9], d[10], d[11], d[12], d[13], d[14], d[15], d[16], now[6] });
 }
 
+/// Tests only: called before each layer of a forward (`l` its index) and before the head (`l` = the layer count), at
+/// prompt cadence 0 after the layer before has been evaluated: the working-set attribution's probe
+/// (src/ws_attr_test.zig).
+pub var layer_probe: ?*const fn (l: u32) void = null;
+
 pub fn slot(m: *const Model, parent: *Graph, cops: *const abi.CacheOps, cache: abi.Handle, ids: Array, pos: u32, fwd: ?engram.Fwd, cap: ?*SelCap) !Array {
+    // the kept group keys' buffers grown in their own step, before this forward's graph
+    try growGroupKeys(&m.cfg, m.s, cops, cache, pos + @as(u32, @intCast(ops.shape(ids)[0])));
+    defer inflightDone();
     if (m.hc_fused) return slotFused(m, parent, cops, cache, ids, pos, fwd, cap);
     const c = &m.cfg;
     const hs: c_int = @intCast(c.hidden_size);
@@ -1437,6 +1471,7 @@ pub fn slot(m: *const Model, parent: *Graph, cops: *const abi.CacheOps, cache: a
     defer pf_reuse.end(c);
     for (m.layers, 0..) |*ly, li| {
         const l: u32 = @intCast(li);
+        if (layer_probe) |f| f(l);
         pf_reuse.layer(c, l);
         var next = parent.scope();
         streams = layer(m, &next, ly, l, cops, cache, streams, pos, fwd, cap) catch |e| {
@@ -1450,6 +1485,7 @@ pub fn slot(m: *const Model, parent: *Graph, cops: *const abi.CacheOps, cache: a
             try dump.write(d, pos, try std.fmt.bufPrint(&nb, "layer{d}", .{l}), try held.reshape(streams, &.{ s, H4 * hs }), m.s);
         };
     }
+    if (layer_probe) |f| f(@intCast(m.layers.len));
     var t = parent.scope();
     defer t.deinit();
     const y = try hcHead(c, &t, &m.hc_head, streams);
@@ -1486,29 +1522,74 @@ pub fn layer(m: *const Model, parent: *Graph, ly: *const Layer, l: u32, cops: *c
     };
     const out = try hcApply(g, streams, mm.post, try postNorm(g, y, post_norm, c.rms_norm_eps));
     // A prompt layer's output evaluated before the next layer is built, or handed to the GPU (`Switches.cadence`);
-    // decode adds no sync.
-    if (s > 1) try promptEnd(c, &.{out});
+    // decode adds no sync (but under the attribution probe, `layer_probe`, each layer is evaluated for its own peak).
+    if (s > 1) try promptEnd(c, &.{out}) else if (layer_probe != null) try ops.eval(out);
     return parent.keep(out);
 }
 
 /// The prompt pass's evals since the load, by kind (the switch's proofs read them): evaluated with the host's wait,
 /// handed to the GPU without it.
-pub var pf_evals: struct { waits: u64 = 0, commits: u64 = 0 } = .{};
+pub var pf_evals: struct { waits: u64 = 0, commits: u64 = 0, depth_waits: u64 = 0 } = .{};
 
 /// A prompt layer's end, `Switches.cadence` (`Config.sw.cadence`), on its output `outs` (the streams; on the fused
 /// path's one-launch rows the pending expand's three arrays). 0: `outs` evaluated, the host waiting for it. 1:
 /// `outs` handed to the GPU without the wait at every layer (as glm53f's prompt cadence does), so the GPU runs a
 /// layer while the host builds the next. The same arrays by the same kernels in the same order on one stream: where the
 /// graph is cut moves no value. The host waits where it reads a value (an attention call's pieces, the engine's read
-/// of the logits). Not billed: under 1 a committed layer's buffers can be held while the host makes the next layer's
-/// (MLX bounds the run-ahead by its active tasks and its memory limit).
+/// of the logits). Under 1 a committed layer's buffers stay held until its GPU work completes, so the depth is bounded:
+/// before it commits a layer the host waits for the layer `config.prompt_inflight` + 1 layers back (layer l - k before
+/// layer l + 1, as `Switches.sel_depth` bounds the selection pieces), so at most k + 1 layers' work is in flight, which
+/// the working set prices (`config.forwardBytes`).
 /// copied_from: CommunityServe/plugins plugins/glm53f/src/table_forward.zig (the cadence test at :120,
 /// `evalWith` and `asyncEval` at :652-674) and plugins/turboexl3_glm53f/src/tail_eval.zig (`due`, `commit`);
 /// edits: no conv states (the Engram history is a host value written after the forward), one switch for both.
 fn promptEnd(c: *const Config, outs: []const Array) !void {
-    if (c.sw.cadence == 1) return commit(outs);
+    if (c.sw.cadence == 1) {
+        // the oldest committed layer waited for once k + 1 are on the GPU, so this one makes at most k + 1
+        if (inflight_n == inflight.len) {
+            const e = &inflight[0];
+            try ops.evalMany(e.outs[0..e.n]);
+            e.free();
+            std.mem.copyForwards(Inflight, inflight[0 .. inflight.len - 1], inflight[1..]);
+            inflight_n -= 1;
+            pf_evals.depth_waits += 1;
+        }
+        try commit(outs);
+        var e: Inflight = .{ .n = @min(outs.len, 3) };
+        for (outs[0..e.n], e.outs[0..e.n]) |o, *r| r.* = try newRef(o);
+        inflight[inflight_n] = e;
+        inflight_n += 1;
+        return;
+    }
     pf_evals.waits += 1;
     return if (outs.len == 1) ops.eval(outs[0]) else ops.evalMany(outs);
+}
+
+/// One committed layer's outputs, a reference each (`promptEnd`).
+const Inflight = struct {
+    outs: [3]Array = undefined,
+    n: usize = 0,
+    fn free(e: *Inflight) void {
+        for (e.outs[0..e.n]) |o| _ = mlx.mlx_array_free(.{ .ctx = o.ctx });
+        e.n = 0;
+    }
+};
+
+/// The layers committed and not yet waited for, oldest first (at most `config.prompt_inflight` + 1).
+var inflight: [config_mod.prompt_inflight + 1]Inflight = @splat(.{});
+var inflight_n: usize = 0;
+
+/// A new reference on `x`.
+fn newRef(x: Array) !Array {
+    var r = mlx.mlx_array_new();
+    try mlx.check(mlx.mlx_array_set(&r, .{ .ctx = x.ctx }));
+    return .{ .ctx = r.ctx };
+}
+
+/// A forward's end: the references on its committed layers dropped (the arrays stay until their work completes).
+fn inflightDone() void {
+    for (inflight[0..inflight_n]) |*e| e.free();
+    inflight_n = 0;
 }
 
 /// `outs` (their graph) handed to the GPU without the host's wait.
@@ -1612,6 +1693,7 @@ fn slotFused(m: *const Model, parent: *Graph, cops: *const abi.CacheOps, cache: 
     defer pf_reuse.end(c);
     for (m.layers, 0..) |*ly, li| {
         const l: u32 = @intCast(li);
+        if (layer_probe) |f| f(l);
         pf_reuse.layer(c, l);
         var next = parent.scope();
         st = layerFused(m, &next, ly, l, cops, cache, st, pos, fwd, one, cap) catch |e| {
@@ -1625,6 +1707,7 @@ fn slotFused(m: *const Model, parent: *Graph, cops: *const abi.CacheOps, cache: 
             try dump.write(d, pos, try std.fmt.bufPrint(&nb, "layer{d}", .{l}), try held.reshape(try whole(&held, st), &.{ s, H4 * hs }), m.s);
         };
     }
+    if (layer_probe) |f| f(@intCast(m.layers.len));
     var t = parent.scope();
     defer t.deinit();
     const ep = hcEps(c);
@@ -1671,10 +1754,13 @@ fn layerFused(m: *const Model, parent: *Graph, ly: *const Layer, l: u32, cops: *
     const yn = try postNorm(g, y, post_norm, c.rms_norm_eps);
     st = try siteOut(g, one, mi, yn);
     // A prompt layer's end as `layer`'s (`promptEnd`: evaluated, or handed to the GPU under `Switches.cadence`); decode
-    // adds no sync.
+    // adds no sync (but under the attribution probe, `layer_probe`, each layer is evaluated for its own peak).
     if (ops.shape(ai.x)[1] > 1) switch (st) {
         .full => |w| try promptEnd(c, &.{w}),
         .deferred => |d| try promptEnd(c, &.{ d.y, d.post, d.h }),
+    } else if (layer_probe != null) switch (st) {
+        .full => |w| try ops.eval(w),
+        .deferred => |d| try ops.evalMany(&.{ d.y, d.post, d.h }),
     };
     return keepStreams(parent, st);
 }

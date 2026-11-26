@@ -32,7 +32,7 @@ const testing = std.testing;
 const gpa = std.heap.c_allocator;
 const tol = reference.tol;
 
-const Proof = struct {
+pub const Proof = struct {
     arena: std.heap.ArenaAllocator,
     arrays: gt.Arrays = .empty,
     parsed: abi.Parsed = .{},
@@ -42,12 +42,12 @@ const Proof = struct {
     dw: dref.Weights,
     st: reference.State,
 
-    fn init() !*Proof {
+    pub fn init() !*Proof {
         return initFused(false);
     }
 
     /// `init` loaded with `Options.hc_fused` set to `fused`.
-    fn initFused(fused: bool) !*Proof {
+    pub fn initFused(fused: bool) !*Proof {
         return initJson(dref.proof_config_json, fused, false);
     }
 
@@ -103,7 +103,7 @@ const Proof = struct {
         return p;
     }
 
-    fn deinit(p: *Proof) void {
+    pub fn deinit(p: *Proof) void {
         plugin.table.unload(p.model);
         var it = p.arrays.valueIterator();
         while (it.next()) |x| _ = mlx.mlx_array_free(x.*);
@@ -112,7 +112,7 @@ const Proof = struct {
         gpa.destroy(p);
     }
 
-    fn ld(p: *Proof) *load_mod.Loaded {
+    pub fn ld(p: *Proof) *load_mod.Loaded {
         return @ptrCast(@alignCast(p.model));
     }
 

@@ -25,7 +25,7 @@
 //!
 //! Only which buffer an array uses changes: the same kernels over the same rows, so the same words. Memory: the cache
 //! holds at most `cap` more than the engine's limit through a run, and the bill's working set counts it
-//! (`config.workingSet` adds `config.reuseCap`, the same function): at an 8192-row chunk of a 16K prompt, `cap` is the
+//! (`config.promptBytes` adds `config.reuseCap`, the same function): at an 8192-row chunk of a 16K prompt, `cap` is the
 //! test's printed figure (`hy4f pf reuse: the cap ...`). MLX's peak memory is never reset here; the pass line at a
 //! prompt forward's end prints what a run's first layer left and the most the cache held.
 //! copied_from: CommunityServe/plugins plugins/glm53f/src/pf_reuse.zig (`Schedule`, `Mlx`, the module

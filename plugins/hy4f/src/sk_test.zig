@@ -284,6 +284,40 @@ fn schedRun(p: *gt.Proof) ![]f32 {
     return rows.items;
 }
 
+// The prompt kernel's route has one owner (`sparse_sk.serves`): the bill's facts (plugin.zig `serveOf`, which the
+// working set reads) and the forward (`model.attendSparse`) take the same answer from it. At Hy4's attention geometry,
+// with the kernel's options on and off, the forward launches the kernel exactly where the bill prices its route. This
+// process's device and TF32 setting give the answer (TF32 off: neither; on, on an M5: both).
+test "hy4f gpu: sk serve: the bill's prompt-kernel route is the forward's, with the options on and off" {
+    if (gt.skip()) return error.SkipZigTest;
+    const plugin = @import("../plugin.zig");
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const p = try gt.Proof.initWith(try gt.proofJson(a, &gt.hy4_attention));
+    defer p.deinit();
+    const m = &gt.loaded(p).m;
+    defer {
+        m.sparse_sk = false;
+        gt.setSparse(p, false, 256, .none);
+    }
+    for ([_]bool{ false, true }) |sk| {
+        gt.setSparse(p, true, 4, .none);
+        m.sparse_sk = sk;
+        var c = m.cfg;
+        c.opts.attn_sparse = m.attn_sparse;
+        c.opts.sparse_sk = m.sparse_sk;
+        const sv = plugin.serveOf(&c);
+        const before = sparse_sk.launches;
+        _ = try gt.runAll(p);
+        const launched = sparse_sk.launches - before;
+        std.debug.print("hy4f gpu: sk serve: options {any}: the bill prices the kernel at the indexed layers {any}, the sliding {any}; the forward launched it {d} times (TF32 {any})\n", .{ sk, sv.sk_indexed, sv.sk_sliding, launched, sparse_sk.tf32() });
+        try testing.expectEqual(sv.sk_indexed or sv.sk_sliding, launched > 0);
+        try testing.expectEqual(sv.sk_indexed, sv.sk_sliding);
+        if (!sk) try testing.expect(!sv.sk_indexed);
+    }
+}
+
 // (b2) The real slot counts end to end (2048 indexer rows, the 512 window, the 2048-slot causal prefix) on a
 // 2,608-token run at Hy4's attention geometry and thresholds, against the sparse route. Bar where the kernel runs:
 // engaged, and a dropped sink moves chunk 1 by more than twice the option's gap there. This random-weight geometry

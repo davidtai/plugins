@@ -41,6 +41,8 @@ pub const Mode = enum(c_int) {
 
 var kernel: ?mlx.mlx_fast_metal_kernel = null;
 var engaged: [3]bool = @splat(false);
+/// The kernel's launches since the process started (tests read them).
+pub var launches: u64 = 0;
 
 /// The kernel's layouts (config.zig `SkOcc`: its UNROLL and OFF32 templates): `.{}` the base kernel, `Occ.served` the
 /// plugin's.
@@ -74,6 +76,14 @@ fn atoi(s: []const u8) i64 {
     var n: i64 = 0;
     while (i < s.len and s[i] >= '0' and s[i] <= '9') : (i += 1) n = n *% 10 +% (s[i] - '0');
     return if (neg) -n else n;
+}
+
+/// Whether the prompt kernel serves an attention layer of `heads` query heads over a `latent`-wide latent in `width`-wide
+/// key rows: the one predicate the forward (`model.attendSparse`) and the bill (plugin.zig `serveOf`) read, so the
+/// working set the bill prices is the route the forward takes. It reads no memory: the geometry (`fits`), the device
+/// and MLX's TF32 setting (`available`).
+pub fn serves(heads: c_int, latent: c_int, width: c_int) bool {
+    return fits(heads, latent, width) and available();
 }
 
 /// Whether the kernel takes this geometry: heads a multiple of 32 (two groups of 16 a threadgroup), a 512-wide latent
@@ -165,6 +175,7 @@ pub fn attendOcc(g: *Graph, q: Array, keys: Array, mode: Mode, idx: ?Array, slot
     try mlx.check(mlx.mlx_vector_array_get(&o3, ov, 0));
     const out = try g.adopt(o3);
     const mi: usize = @intCast(@intFromEnum(mode));
+    launches += 1;
     if (!engaged[mi]) {
         engaged[mi] = true;
         kit.log.info("hy4f: the {s} prompt attention core on its kernel (f32, TF32 tensor units) engaged\n", .{@tagName(mode)});

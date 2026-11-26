@@ -18,6 +18,7 @@ const dump = @import("src/dump.zig");
 const engram_hook = @import("src/engram_hook.zig");
 const pf_reuse = @import("src/pf_reuse.zig");
 const sparse_sk = @import("src/sparse_sk.zig");
+const idx_sel = @import("src/idx_sel.zig");
 pub const round_mod = @import("src/round.zig");
 pub const config = @import("config.zig");
 
@@ -40,7 +41,7 @@ pub const table = abi.ModelTable{
     .forward = &forward,
     .release_slot = &releaseSlot,
     .cache = &.{ .layout = &config.layout, .resume_prompt = &resumePrompt },
-    .weights = &.{ .keep_key = &keepKey, .resident_bytes = &residentBytes },
+    .weights = &.{ .keep_key = &keepKey, .resident_bytes_of = &residentBytesOf },
     .spec = &spec_hooks,
     .meters = &meters,
 };
@@ -101,33 +102,50 @@ const Verdict = abi.Verdict;
 const gpa = std.heap.c_allocator;
 
 /// The request's byte rates (`config.billFor`: `BillFlags.prices_request`, the engine's counts times them) for the
-/// parse's config as the load runs it (`config.configFor` of `load.streamKind`). The flags also ask the engine for two
-/// prefill options: the SSM checkpoint stride rounded up to the running chunk, and MLX's buffer pool kept between
-/// same-width prompt chunks. The resident weights are `residentBytes`.
+/// parse's config as a load of the engine's stream kind runs it (`config.configFor` of `Shape.stream_kind`). The flags
+/// also ask the engine for two prefill options: the SSM checkpoint stride rounded up to the running chunk, and MLX's
+/// buffer pool kept between same-width prompt chunks. The resident weights are `residentBytesOf`.
 fn bill(p: *const abi.Parsed, shape: *const abi.Shape, out: *abi.Bill) callconv(.c) void {
-    const c = config.configFor(config.of(p).*, load_mod.streamKind());
-    out.* = config.billFor(&c, shape, &prefillBytes);
+    const c = config.configFor(config.of(p).*, shape.stream_kind);
+    out.* = switch (shape.stream_kind) {
+        inline else => |k| config.billFor(&c, shape, &Sets(k).prompt, &Sets(k).decode),
+    };
 }
 
-/// `Bill.prefill_bytes`: one forward's working set (`config.workingSet`) for the parse's config as the load runs it, on
-/// the routes this process's forward takes (`serveOf`). The engine's own counts hold the KV and the margin; `kv_bits`
-/// (the forward keeps f32 rows) and `warm` (the engine's credit) price nothing here.
-fn prefillBytes(p: *const abi.Parsed, seq: u64, chunk: u32, kv_bits: u8, warm: u64) callconv(.c) u64 {
-    _ = .{ kv_bits, warm };
-    const c = config.configFor(config.of(p).*, load_mod.streamKind());
-    return config.workingSet(&c, serveOf(&c), seq, chunk);
+/// The working sets' hooks at stream kind `kind` (the hooks take no shape, so `bill` hands the kind's pair): one prompt
+/// forward (`Bill.prefill_bytes`, `config.promptBytes`) and one decode step or verify window (`Bill.decode_bytes`,
+/// `config.decodeBytes`) for the parse's config as a load of that kind runs it, on the routes this process's forward
+/// takes (`serveOf`). The engine's own counts hold the KV and the margin; `kv_bits` (the forward keeps f32 rows, the
+/// one width it declares) and `warm` (the engine's credit) price nothing here.
+fn Sets(comptime kind: config.StreamKind) type {
+    return struct {
+        fn prompt(p: *const abi.Parsed, seq: u64, chunk: u32, kv_bits: u8, warm: u64) callconv(.c) u64 {
+            _ = .{ kv_bits, warm };
+            const c = config.configFor(config.of(p).*, kind);
+            return config.promptBytes(&c, serveOf(&c), seq, chunk);
+        }
+        fn decode(p: *const abi.Parsed, seq: u64, rows: u32, kv_bits: u8) callconv(.c) u64 {
+            _ = kv_bits;
+            const c = config.configFor(config.of(p).*, kind);
+            return config.decodeBytes(&c, serveOf(&c), seq, rows);
+        }
+    };
 }
 
-/// The runtime facts the forward's routes read for `c` (a config as its load runs it), from the forward's own
-/// predicates: the prompt attention kernel where it runs at an indexed and a sliding layer's geometry
-/// (`model.attendSparse`: `sparse_sk.fits` and `sparse_sk.available`), and the reuse raise's row floor.
-fn serveOf(c: *const config.Config) config.Serve {
-    const on = c.opts.attn_sparse and c.opts.sparse_sk and sparse_sk.available();
+/// The runtime facts the forward's routes read for `c` (a config as its load runs it). The prompt attention kernel's
+/// route has one owner, `sparse_sk.serves`, which the forward reads too (`model.attendSparse`): here at an indexed and at
+/// a sliding layer's geometry, under the options that serve the kernel (`attn_sparse`, `sparse_sk`); the kept group keys'
+/// re-pool launch has one owner too, `idx_sel.poolServesHere`, which `idx_sel.poolLaunch` reads. It stays out of
+/// `config.configFor`, which is MLX-free; it reads no memory (memory_census.tsv). The reuse raise's row floor is
+/// `pf_reuse.min_rows`, which `pf_reuse.begin` reads.
+pub fn serveOf(c: *const config.Config) config.Serve {
+    const on = c.opts.attn_sparse and c.opts.sparse_sk;
     const lat: c_int = @intCast(c.kv_lora_rank);
     const row: c_int = @intCast(c.kv_lora_rank + c.qk_rope);
     return .{
-        .sk_indexed = on and sparse_sk.fits(@intCast(c.heads), lat, row),
-        .sk_sliding = on and sparse_sk.fits(@intCast(c.swa_heads), lat, row),
+        .sk_indexed = on and sparse_sk.serves(@intCast(c.heads), lat, row),
+        .sk_sliding = on and sparse_sk.serves(@intCast(c.swa_heads), lat, row),
+        .pool_kernel = c.idx_poolf and idx_sel.poolServesHere(@intCast(c.idx_head_dim), @intCast(c.idx_ratio), @intCast(c.qk_rope)),
         .reuse_min_rows = pf_reuse.min_rows,
     };
 }
@@ -137,10 +155,16 @@ fn keepKey(_: *const abi.Parsed, key: abi.Str) callconv(.c) bool {
     return config.keeps(key.slice());
 }
 
-/// The resident bytes of the load the engine will make (`config.residentFor` at `load.streamKind`): the shards less
-/// what the load frees, its copies, the Engram's 256 MiB LRU and held row scales, the drafter's.
-fn residentBytes(p: *const abi.Parsed, _: abi.Str, _: abi.Str, shards: u64, out: *u64) callconv(.c) Verdict {
-    out.* = config.residentFor(config.of(p), load_mod.streamKind(), shards, @as(u64, engram_hook.engram.store.default_mb) << 20);
+/// The resident bytes of the load the engine will make on a `kind` stream (`config.residentFor`) over the engine's walk
+/// of the pack's stored tensors (`tensors`, `config.storedOf`): the tensors the load keeps, its copies in place of those
+/// it frees, the Engram's 256 MiB LRU and held row scales, the drafter's.
+fn residentBytesOf(p: *const abi.Parsed, _: abi.Str, kind: abi.StreamKind, tensors: *const abi.TensorVisitor, out: *u64) callconv(.c) Verdict {
+    const c = config.of(p);
+    const s = switch (config.storedOf(c, tensors)) {
+        .ok => |x| x,
+        .refused => |v| return v,
+    };
+    out.* = config.residentFor(c, kind, &s, @as(u64, engram_hook.engram.store.default_mb) << 20);
     return .ok;
 }
 
@@ -309,5 +333,6 @@ test {
     _ = @import("src/small_gemv_test.zig");
     _ = @import("src/engram_gemv_test.zig");
     _ = @import("src/f32t_test.zig");
+    _ = @import("src/ws_attr_test.zig");
 }
 

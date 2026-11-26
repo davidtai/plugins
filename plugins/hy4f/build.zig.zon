@@ -11,5 +11,5 @@
         // checkout beside this repository.
         .turboexl3 = .{ .path = "../../../turboexl3-hy4f-publish" },
     },
-    .paths = .{ "build.zig", "build.zig.zon", "plugin.zig", "config.zig", "src", "tests", "NOTICE", "README.md" },
+    .paths = .{ "build.zig", "build.zig.zon", "plugin.zig", "config.zig", "src", "tests", "memory_census.tsv", "NOTICE", "README.md" },
 }

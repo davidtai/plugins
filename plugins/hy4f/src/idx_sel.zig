@@ -393,12 +393,19 @@ pub fn poolFresh(g: *Graph, lo: c_int, rows: Array, kv: Array, kg: Array, ape: A
     return poolLaunch(g, null, lo, rows, kv, kg, ape, key_norm, eps, theta, ratio, rope, true);
 }
 
+/// Whether the re-pool's launch serves keys of `dim` in groups of `ratio` slots with `rope` roped dims on this device
+/// (`poolServes` and `s2Device`, on a GPU stream): the one decision the launch (`poolLaunch`) and the bill
+/// (`config.Serve.pool_kernel`, plugin.zig `serveOf`) read.
+pub fn poolServesHere(dim: c_int, ratio: c_int, rope: c_int) bool {
+    return poolServes(dim, ratio, rope) and s2Device();
+}
+
 fn poolLaunch(g: *Graph, st: ?Array, lo: c_int, rows: Array, kv: Array, kg: Array, ape: Array, key_norm: Array, eps: f32, theta: f32, ratio: c_int, rope: c_int, fresh: bool) !?Array {
-    if (!mlx.streamIsGpu(g.s) or !s2Device()) return null;
+    if (!mlx.streamIsGpu(g.s)) return null;
     const rs = ops.shape(rows);
     if (rs.len != 2 or ops.dtype(rows) != .float32) return null;
     const dim = rs[1];
-    if (!poolServes(dim, ratio, rope) or @rem(rs[0], ratio) != 0 or rs[0] == 0) return null;
+    if (!poolServesHere(dim, ratio, rope) or @rem(rs[0], ratio) != 0 or rs[0] == 0) return null;
     const nf = @divTrunc(rs[0], ratio);
     if (lo > 0 and !fresh) {
         const ss = ops.shape(st orelse return null);

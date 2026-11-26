@@ -311,6 +311,69 @@ fn stateAddr(st: mlx.mlx_array) usize {
     return @intFromPtr(mlx.mlx_array_data_float32(st) orelse return 0);
 }
 
+// The written-groups record is keyed to the buffer the grow step makes, never inferred from an address. At Hy4's indexer
+// geometry: a kept buffer written by an in-place forward (1,024 groups at 4,096 tokens), freed (the slot's state dropped
+// with MLX's cache holding the buffer alone), then grown again at the same rows: MLX hands the new buffer the freed
+// one's address, and the new buffer counts as written to none, so the forward re-pools every group into it. Without
+// the grow step's own record the reused address reads as the freed buffer's 1,024 groups written.
+test "hy4f gpu: idxcache idxpooli regrow: a grown buffer at a freed buffer's address counts as written to none" {
+    if (gt.skip()) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const c = try packConfig();
+    const hd: usize = c.idx_head_dim;
+    const r: usize = c.idx_ratio;
+    var g = ops.Graph.init(gpa, stream());
+    defer g.deinit();
+    const w = try a.alloc(f32, 2 * hd * hd + r * hd + hd);
+    fill(w[0 .. 2 * hd * hd], 1, 0.15, 0);
+    fill(w[2 * hd * hd ..][0 .. r * hd], 2, 1.0, 0);
+    fill(w[2 * hd * hd + r * hd ..], 3, 0.3, 1.0);
+    const ix: model.Indexer = .{
+        .q = .{},
+        .hw = .{},
+        .tk = .{},
+        .tk_norm = .{},
+        .kv = try g.fromSlice(f32, w[0 .. hd * hd], &.{ @intCast(hd), @intCast(hd) }),
+        .kg = try g.fromSlice(f32, w[hd * hd .. 2 * hd * hd], &.{ @intCast(hd), @intCast(hd) }),
+        .ape = try g.fromSlice(f32, w[2 * hd * hd ..][0 .. r * hd], &.{ @intCast(r), @intCast(hd) }),
+        .key_norm = try g.fromSlice(f32, w[2 * hd * hd + r * hd ..], &.{@intCast(hd)}),
+    };
+    const t: u32 = 4096;
+    const rows = try a.alloc(f32, t * hd);
+    fill(rows, 11, 1.7, 0);
+    var cache: gt.Dense = .{};
+    defer cache.deinit();
+    const ops_t = &gt.DenseOps.table;
+    // grow, then an in-place forward writes every group: the record says 1,024 groups written
+    try model.growGroupKeysLayer(&c, stream(), ops_t, &cache, 0, t);
+    {
+        var gg = ops.Graph.init(gpa, stream());
+        defer gg.deinit();
+        const tks = try gg.fromSlice(f32, rows, &.{ @intCast(t), @intCast(hd) });
+        const got = try model.cachedGroupKeysInPlace(&c, &gg, &ix, ops_t, &cache, 0, tks, 0, 0, model.pool_min_groups);
+        try ops.evalMany(&.{got.keys});
+    }
+    const st0: Array = .{ .ctx = cache.ssm[0].ctx };
+    const addr0 = stateAddr(cache.ssm[0]);
+    try testing.expectEqual(@as(c_int, 1024), model.pooliWritten(&cache, 0, st0));
+    // the state dropped: its buffer, freed, is the only one in MLX's cache (the stream synchronized first, so no
+    // completed command buffer still holds it, and again after, so its release has run)
+    _ = mlx.mlx_synchronize(stream());
+    _ = mlx.mlx_clear_cache();
+    try testing.expect(ops_t.set_state(&cache, 0, .ssm, .{}).isOk());
+    _ = mlx.mlx_synchronize(stream());
+    // grown again at the same rows: MLX reuses the freed buffer
+    try model.growGroupKeysLayer(&c, stream(), ops_t, &cache, 0, t);
+    const st1: Array = .{ .ctx = cache.ssm[0].ctx };
+    const addr1 = stateAddr(cache.ssm[0]);
+    const written = model.pooliWritten(&cache, 0, st1);
+    std.debug.print("hy4f gpu: idxcache idxpooli regrow: the written buffer at 0x{x} (1,024 groups), the grown one at 0x{x} (the freed address reused: {any}): written {d}\n", .{ addr0, addr1, addr0 == addr1, written });
+    try testing.expect(addr0 != 0 and addr1 == addr0);
+    try testing.expectEqual(@as(c_int, 0), written);
+}
+
 // Bar (`Config.idx_pooli`), at Hy4's geometry over the idxcache sequence (17.5K tokens of 2048-row chunks, 40 decode steps,
 // a 5-row verify with 2 accepted, a restore at 9001 that leaves the buffer ahead, decode across group boundaries), with
 // `Config.idx_poolf` off (the re-pool by MLX ops) and on (its fresh-groups launch, TF32 on): beside the served kept state
@@ -375,6 +438,8 @@ test "hy4f gpu: idxcache idxpooli: the in-place kept keys give the served state'
                 defer gg.deinit();
                 const tks = try gg.fromSlice(f32, s.rows[0 .. t * s.hd], &.{ @intCast(t), @intCast(s.hd) });
                 try ops.eval(tks);
+                // the buffer grown in its own step before the forward's graph, as `model.slot` grows it
+                try model.growGroupKeysLayer(s.c, stream(), &gt.DenseOps.table, s.inplace, 0, t);
                 const before = s.inplace.ssm[0];
                 const cap0: c_int = if (before.ctx != null) ops.shape(.{ .ctx = before.ctx })[0] else 0;
                 const addr0 = stateAddr(before);

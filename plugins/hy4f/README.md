@@ -18,7 +18,8 @@ decline and the composed MLX ops run.
   the plugin ABI's prefill options (`BillFlags.cp_stride_on_chunk`, `BillFlags.prefill_keep_cache`) and its request
   price (`BillFlags.prices_request`). The plugin's bill asks for both prefill options, so the server needs no extra
   flags or environment words for them. It gives the request's byte rates (KV and ring rows, the slot's state at a
-  position, one forward's working set) and the engine counts the rows, positions and copies.
+  position, one prompt forward's and one decode step's working set) and the engine counts the rows, positions and
+  copies. The server hands it the stream kind it serves on and serves its f32 KV rows at every `--kv-quant`.
 - turboexl3 (davidtai/turboexl3) at the line build.zig.zon names; turboexl3_hy4f pins the same line.
 
 ## What it runs

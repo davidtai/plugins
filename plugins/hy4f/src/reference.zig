@@ -424,10 +424,11 @@ pub fn runEngram(a: std.mem.Allocator, c: *const Config, w: *const Weights, toke
 
 // ── the proof geometry ──
 
-/// The proofs' config.json: 4 layers (indexed with the dense MLP, sliding, indexed, sliding; MoE past layer 0), an
-/// indexer threshold of 12 keys (3 groups of 4), a window of 6, a routed clamp that binds, no Engram.
+/// The proofs' config.json: an f32 pack, as it says (`torch_dtype`, the activation dtype the engine reads); 4 layers
+/// (indexed with the dense MLP, sliding, indexed, sliding; MoE past layer 0), an indexer threshold of 12 keys (3 groups
+/// of 4), a window of 6, a routed clamp that binds, no Engram.
 pub const proof_config_json =
-    \\{"architectures":["HYV4FlashForConditionalGeneration"],"model_type":"hy_v4_flash","text_config":{
+    \\{"architectures":["HYV4FlashForConditionalGeneration"],"model_type":"hy_v4_flash","torch_dtype":"float32","text_config":{
     \\"vocab_size":260,"hidden_size":32,"num_hidden_layers":4,"rms_norm_eps":1e-05,"eos_token_id":256,
     \\"bos_token_id":257,"pad_token_id":258,"max_position_embeddings":4096,
     \\"layer_types":["deepseek_sparse_attention","sliding_attention","deepseek_sparse_attention","sliding_attention"],
