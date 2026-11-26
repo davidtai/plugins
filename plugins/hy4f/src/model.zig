@@ -238,7 +238,7 @@ fn kvbMatmul(m: *const Model, g: *Graph, x: Array, w: Array) !Array {
 /// on `kvb_mix`'s tile kernel, the same words) and `Config.kvb_occ` (the un-absorb's launches in that
 /// kernel's 32-bit offset variant, `tile_occ`, the same words).
 fn kvbSwitches(m: *const Model) kvb_mix.Switches {
-    return .{ .mix = m.kvb_mix, .pf = m.kvb_pf, .tile = m.cfg.kvb_tile, .tile_occ = m.cfg.kvb_occ };
+    return .{ .mix = m.kvb_mix, .pf = m.kvb_pf, .tile = m.cfg.kvb_tile, .tile_occ = m.cfg.kvb_occ, .half = m.cfg.pf_kvb_half };
 }
 
 /// The absorbed attention's query `[1, H, S, kv_lora + rope]`: the nope part through kv_b's k half beside the roped

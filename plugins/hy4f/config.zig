@@ -113,6 +113,10 @@ pub const Config = struct {
     /// fragments addressed by 32-bit element offsets in place of 64-bit strides. The absorb's query launch keeps the
     /// base tile kernel.
     kvb_occ: bool = false,
+    /// `HY4F_PF_KVB_HALF=1` (NOT EXACT, off by default; `pfFlag`; with `kvb_tile`): the prompt chunks' kv_b tile launches
+    /// (the absorb's query and the un-absorb) on fp16 operands, f32 accumulation (`kvb_mix.Switches.half`,
+    /// kernels/kvb_tile.metal's HM 1).
+    pf_kvb_half: bool = false,
     /// (With `Model.verify_idx` and `Model.pf_host`, where MLX's f32 matmuls run its NAX GEMMs; exact) a decode or
     /// verify forward's indexer logits in the score GEMM's launch with the heads' sum as its epilogue
     /// (`idx_sel.s2Logits`), then the top-k writing the clamped slots and their validity (`idx_sel.topkCv`), in place
@@ -404,6 +408,22 @@ pub fn configFor(c: Config, kind: StreamKind) Config {
     }
     r.opts = e;
     return r;
+}
+
+/// A lossy on/off option (`HY4F_PF_KVB_HALF`; NOT EXACT, off by default): unset, empty or `0` off, `1` on; any other value
+/// error.Hy4fPfFlag (the load is refused by name).
+pub fn pfFlag(v: ?[]const u8) !bool {
+    const s = v orelse return false;
+    if (s.len == 0 or std.mem.eql(u8, s, "0")) return false;
+    if (std.mem.eql(u8, s, "1")) return true;
+    return error.Hy4fPfFlag;
+}
+
+test "hy4f pf flag: HY4F_PF_KVB_HALF reads 1 (unset, empty and 0: off); anything else refuses by name" {
+    try std.testing.expect(!try pfFlag(null));
+    for ([_][]const u8{ "", "0" }) |v| try std.testing.expect(!try pfFlag(v));
+    try std.testing.expect(try pfFlag("1"));
+    for ([_][]const u8{ "2", "01", "on", "true", " 1", "1 " }) |v| try std.testing.expectError(error.Hy4fPfFlag, pfFlag(v));
 }
 
 /// The resident bytes of a load of `c` on a `kind` stream, each buffer at MLX's allocation size: the stored tensors the

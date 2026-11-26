@@ -29,9 +29,17 @@
 // (where an A offset could pass 2^32 elements, `a32` false, the base addressing). Planted fault 6 (OCC 1's red check):
 // the staged A rows read one row over.
 //
+// HM (`Config.pf_kvb_half`, HY4F_PF_KVB_HALF; NOT EXACT, the lossy profile's; 0 the served kernel): A staged as fp16
+// (each f32 activation rounded to fp16 once, in the stage) and B's fp16 weights fed as fp16, the same matmul2d calls on
+// fp16 operands with f32 accumulators. TF32's operands keep 10 mantissa bits as fp16's do, so a product's operand
+// rounding is the same size; fp16 also bounds the range (|a| < 65504).
+//
 // copied_from: kvb_nax.metal (this tree) for the GEMM's operands, fragments and stores; the loop and the tiling are new.
 
-template <int K, int N, int H, int BM, int SN, int KS, int PE, int FAULT, int OCC>
+template <int HM>
+using kvb_at = metal::conditional_t<HM != 0, half, float>;
+
+template <int K, int N, int H, int BM, int SN, int KS, int PE, int FAULT, int OCC, int HM = 0>
 METAL_FUNC void kvb_tile(
     const device float* A,
     const constant int* xshape,
@@ -40,7 +48,7 @@ METAL_FUNC void kvb_tile(
     const device float* pe,
     const constant int64_t* ps,
     device float* D,
-    threadgroup float* As,
+    threadgroup kvb_at<HM>* As,
     uint simd_group_id,
     uint simd_lane,
     uint3 tid,
@@ -126,7 +134,7 @@ METAL_FUNC void kvb_tile(
           v = sk == 1 ? float4(p[0], p[1], p[2], p[3]) : float4(p[0], p[sk], p[2 * sk], p[3 * sk]);
         }
       }
-      *(threadgroup float4*)(As + r * AS_LD + c) = v;
+      *(threadgroup vec<kvb_at<HM>, 4>*)(As + r * AS_LD + c) = vec<kvb_at<HM>, 4>(v);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -135,12 +143,12 @@ METAL_FUNC void kvb_tile(
     STEEL_PRAGMA_NO_UNROLL
     for (short kk1 = 0; kk1 < KS; kk1 += 32) {
       // A: rows tm .. tm + 32 (fragments mm = 0, 1), K kk1 .. kk1 + 32 (fragments kk = 0, 1)
-      NAXTile<float, 2, 2> At;
-      At.template load<float, AS_LD, 1>(As + tm * AS_LD + kk1);
+      NAXTile<kvb_at<HM>, 2, 2> At;
+      At.template load<kvb_at<HM>, AS_LD, 1>(As + tm * AS_LD + kk1);
       STEEL_PRAGMA_UNROLL
       for (short nn = 0; nn < TN; nn += 2) {
         // B: K kk1 .. kk1 + 32 (fragments kk), columns tn + 16 nn .. + 32 (one pair)
-        NAXTile<float, 2, 2> Bt;
+        NAXTile<kvb_at<HM>, 2, 2> Bt;
         Bt.load(Bk + size_t(kk1) * N + nn * 16, N);
         STEEL_PRAGMA_UNROLL
         for (short mm = 0; mm < 2; ++mm) {
@@ -166,12 +174,12 @@ METAL_FUNC void kvb_tile(
     // OCC 1: the same K steps, fragments and mma calls in the same order
     auto kstep = [&](short kk1) {
       // A: rows tm .. tm + 32 (fragments mm = 0, 1), K kk1 .. kk1 + 32 (fragments kk = 0, 1)
-      NAXTile<float, 2, 2> At;
-      At.template load<float, AS_LD, 1>(As + tm * AS_LD + kk1);
+      NAXTile<kvb_at<HM>, 2, 2> At;
+      At.template load<kvb_at<HM>, AS_LD, 1>(As + tm * AS_LD + kk1);
       STEEL_PRAGMA_UNROLL
       for (short nn = 0; nn < TN; nn += 2) {
         // B: K kk1 .. kk1 + 32 (fragments kk), columns tn + 16 nn .. + 32 (one pair), by 32-bit offsets from `Bh`
-        NAXTile<float, 2, 2> Bt;
+        NAXTile<kvb_at<HM>, 2, 2> Bt;
         Bt.load(Bh + (uint(k0 + kk1) * uint(N) + uint(tn + nn * 16)), N);
         STEEL_PRAGMA_UNROLL
         for (short mm = 0; mm < 2; ++mm) {

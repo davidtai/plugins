@@ -42,7 +42,9 @@ const gpa = std.heap.c_allocator;
 /// (`Model.kvb_pf`) the rows past them (prompt chunks), `tile` (`Config.kvb_tile`) the tile kernel there.
 /// `tile_occ` (kernels/kvb_tile.metal's OCC 1): the un-absorb's tile launches in the kernel's 32-bit element
 /// offsets (`Config.kvb_occ`), else the base kernel; the same words.
-pub const Switches = struct { mix: bool = false, pf: bool = false, tile: bool = false, tile_occ: bool = false };
+/// `half` (`Config.pf_kvb_half`, HY4F_PF_KVB_HALF; NOT EXACT): the tile kernel's launches on fp16 operands
+/// (kernels/kvb_tile.metal's HM 1), f32 accumulation.
+pub const Switches = struct { mix: bool = false, pf: bool = false, tile: bool = false, tile_occ: bool = false, half: bool = false };
 
 /// The most rows a decode or verify window has (glm5_next's HC_PRE_MAX_ROWS; the verify widths 1..16).
 pub const verify_max_rows: c_int = 16;
@@ -72,6 +74,9 @@ pub var tile_runs: u64 = 0;
 pub var tile_cat_runs: u64 = 0;
 /// The tile kernel's launches in its 32-bit offset form (`Switches.tile_occ`).
 pub var tile_occ_runs: u64 = 0;
+/// The tile kernel's launches on fp16 operands (`Switches.half`).
+pub var tile_half_runs: u64 = 0;
+var said_half = false;
 
 pub const Route = enum { gemv, nax, mlx };
 
@@ -166,8 +171,8 @@ const TILE_SOURCE = kernelSource("kvb_tile.metal");
 const gemv_body = "kvb_gemv<NK, NN, BN, SM, FMA, FAULT>(x, x_strides, w, out, threadgroup_position_in_grid, simdgroup_index_in_threadgroup, thread_index_in_simdgroup);\n";
 const nax_body = "kvb_nax<NK, NN, NH, BM, BN, BK, WM, WN, SW, AM != 0, 0, FAULT>(x, x_shape, x_strides, w, (const device float*)nullptr, out, simdgroup_index_in_threadgroup, thread_index_in_simdgroup, threadgroup_position_in_grid);\n";
 const cat_body = "kvb_nax<NK, NN, NH, BM, BN, BK, WM, WN, SW, AM != 0, PE, FAULT>(x, x_shape, x_strides, w, pe, out, simdgroup_index_in_threadgroup, thread_index_in_simdgroup, threadgroup_position_in_grid);\n";
-const tile_body = "threadgroup float kvb_as[BM * (KS + 4)];\nkvb_tile<NK, NN, NH, BM, SN, KS, 0, FAULT, OCC>(x, x_shape, x_strides, w, (const device float*)nullptr, (const constant int64_t*)nullptr, out, kvb_as, simdgroup_index_in_threadgroup, thread_index_in_simdgroup, threadgroup_position_in_grid, thread_index_in_threadgroup);\n";
-const tile_cat_body = "threadgroup float kvb_as[BM * (KS + 4)];\nkvb_tile<NK, NN, NH, BM, SN, KS, PE, FAULT, OCC>(x, x_shape, x_strides, w, pe, pe_strides, out, kvb_as, simdgroup_index_in_threadgroup, thread_index_in_simdgroup, threadgroup_position_in_grid, thread_index_in_threadgroup);\n";
+const tile_body = "threadgroup kvb_at<HM> kvb_as[BM * (KS + 4)];\nkvb_tile<NK, NN, NH, BM, SN, KS, 0, FAULT, OCC, HM>(x, x_shape, x_strides, w, (const device float*)nullptr, (const constant int64_t*)nullptr, out, kvb_as, simdgroup_index_in_threadgroup, thread_index_in_simdgroup, threadgroup_position_in_grid, thread_index_in_threadgroup);\n";
+const tile_cat_body = "threadgroup kvb_at<HM> kvb_as[BM * (KS + 4)];\nkvb_tile<NK, NN, NH, BM, SN, KS, PE, FAULT, OCC, HM>(x, x_shape, x_strides, w, pe, pe_strides, out, kvb_as, simdgroup_index_in_threadgroup, thread_index_in_simdgroup, threadgroup_position_in_grid, thread_index_in_threadgroup);\n";
 
 var gemv_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var nax_kernel: ?mlx.mlx_fast_metal_kernel = null;
@@ -229,7 +234,7 @@ pub fn matmulRows(g: *Graph, x: Array, w: Array, sw: Switches) !?Array {
     const tf = device.tf32Matmul();
     const r = route(d.rows, d.h, tf, sw);
     if (r == .mlx) return null;
-    const out = if (tileServes(d.rows, d.h, d.k, d.n, tf, sw)) try launchTile(g, x, w, null, d, sw.tile_occ) else try launch(g, r, x, w, null, d);
+    const out = if (tileServes(d.rows, d.h, d.k, d.n, tf, sw)) try launchTile(g, x, w, null, d, sw.tile_occ, sw.half) else try launch(g, r, x, w, null, d);
     return try g.reshape(out, &.{ 1, d.rows, d.h, d.n });
 }
 
@@ -274,7 +279,7 @@ pub fn absorbCat(g: *Graph, x: Array, w: Array, pe: Array, sw: Switches) !?Array
     if (d.rows <= verify_max_rows or route(d.rows, d.h, tf, sw) != .nax) return null;
     const ps = ops.shape(pe);
     if (ps.len != 4 or ps[0] != 1 or ps[1] != d.h or ps[2] != d.rows or @rem(ps[3], 4) != 0 or ops.dtype(pe) != .float32) return null;
-    if (tileServes(d.rows, d.h, d.k, d.n, tf, sw)) return try launchTile(g, x, w, pe, d, false);
+    if (tileServes(d.rows, d.h, d.k, d.n, tf, sw)) return try launchTile(g, x, w, pe, d, false, sw.half);
     return try launch(g, .nax, x, w, try g.contiguous(pe), d);
 }
 
@@ -374,9 +379,16 @@ fn launch(g: *Graph, r: Route, x: Array, w: Array, pe: ?Array, d: Dims) !Array {
 /// The tile kernel's launch (`kernels/kvb_tile.metal`, at `tileShape`): the output `[rows, H, N]`, or with `pe` (read
 /// at its strides) `[1, H, rows, N + P]`; `occ` the kernel's 32-bit offset form (OCC 1). The shapes (K, N, heads, P) and the tiling
 /// are template constants.
-fn launchTile(g: *Graph, x: Array, w: Array, pe: ?Array, d: Dims, occ: bool) !Array {
+fn launchTile(g: *Graph, x: Array, w: Array, pe: ?Array, d: Dims, occ: bool, half: bool) !Array {
     const p = tileShape(d.k, d.n) orelse return error.KvbTileShape;
     if (occ) tile_occ_runs += 1;
+    if (half) {
+        tile_half_runs += 1;
+        if (!said_half) {
+            said_half = true;
+            kit.log.info("hy4f: HY4F_PF_KVB_HALF: a prompt chunk's kv_b tile launches on fp16 operands, f32 accumulation (NOT EXACT; {d} rows, {d} heads, {d} x {d})\n", .{ d.rows, d.h, d.k, d.n });
+        }
+    }
     const wc = try g.contiguous(w);
     const cfg = mlx.mlx_fast_metal_kernel_config_new();
     defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
@@ -389,7 +401,7 @@ fn launchTile(g: *Graph, x: Array, w: Array, pe: ?Array, d: Dims, occ: bool) !Ar
     const nt = tileThreads(p, d.n);
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, nt, @divTrunc(d.rows + p.bm - 1, p.bm), d.h));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, nt, 1, 1));
-    inline for (.{ .{ "NK", d.k }, .{ "NN", d.n }, .{ "NH", d.h }, .{ "BM", p.bm }, .{ "SN", p.sn }, .{ "KS", p.ks }, .{ "FAULT", @intFromEnum(fault) }, .{ "OCC", @as(c_int, @intFromBool(occ)) } }) |kv| {
+    inline for (.{ .{ "NK", d.k }, .{ "NN", d.n }, .{ "NH", d.h }, .{ "BM", p.bm }, .{ "SN", p.sn }, .{ "KS", p.ks }, .{ "FAULT", @intFromEnum(fault) }, .{ "OCC", @as(c_int, @intFromBool(occ)) }, .{ "HM", @as(c_int, @intFromBool(half)) } }) |kv| {
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, kv[0], kv[1]));
     }
     if (pe != null) try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "PE", pw));
