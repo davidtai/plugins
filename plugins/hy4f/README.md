@@ -44,6 +44,14 @@ The Engram store's keep-warm read (`src/engram/store.zig`, on by default; `HY4F_
 diagnosis): while forwards run, one table row is read into the store's own buffer whenever no read has ended for 20 ms,
 so the SSD does not idle between a decode's rounds. It moves no value the forward reads.
 
+## Lossy options (not exact, off by default)
+
+The served default is exact. An option trades exactness for prefill speed; it is read at load, and any value other
+than those below refuses the load by name. It prints a line at load.
+
+- `HY4F_PF_KVB_HALF=1`: kv_b's absorb and un-absorb at prompt rows (the tile kernel) take fp16 operands instead of
+  TF32-rounded f32, with f32 accumulation (`Hy4fPfFlag`). Needs the tile kernel (on by default).
+
 ## Tests
 
 - `zig build mlx-free-test` (plugin.json's `test_step`): the parse, the cache layout, the bill, the float64 reference's
