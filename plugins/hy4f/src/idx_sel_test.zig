@@ -15,9 +15,9 @@
 //!    the option's picks the served clamped idx and valid bytes; through the plugin's forward at Hy4's attention
 //!    geometry the option-on logits equal it off. Its red checks: the heads reversed, a K step dropped, an unused slot
 //!    clamped to row 1.
-//! 5. `Config.idx_qbf16` (idxqbf16): at Hy4's shapes for 2 to 8 rows the projection from the stored bf16 weight gives
-//!    the served f32-copy matmul's words; through the forward the option-on logits equal it off. Red: the next row, a
-//!    K step.
+//! 5. `Config.idx_qbf16` (idxqbf16): at Hy4's shapes for 2 to 8 rows the projection from the stored bf16 or fp16
+//!    weight gives the served f32-copy matmul's words; through the forward the option-on logits equal it off. Red: the
+//!    next row, a K step, (fp16) the weight widened as bf16.
 //! 6. `Config.idx_poolf` (idxpoolf): at Hy4's geometry the one-launch re-pool gives `groupKeysAt` and the concat's
 //!    words (verify re-pools, first pools, odd counts); through the forward the option-on logits equal it off. Red: the
 //!    slot sum reversed, the rope late, the prefix row.
@@ -907,15 +907,18 @@ test "hy4f gpu: idxsel idxs2: idx_s2 through the model gives the option-off logi
     } else try testing.expectEqual(@as(u64, 0), runs);
 }
 
-// ── idx_qbf16 (idxqbf16): the verify forward's q projection from the stored bf16 weight ──
+// ── idx_qbf16 (idxqbf16): the verify forward's q projection from the stored bf16 or fp16 weight ──
 
-// Bar (idx_qbf16, TF32 on where MLX's f32 matmuls run its NAX GEMMs): at Hy4's indexer shapes (q_lora 1024 to
-// 16 x 128) for verify windows of 2 to 8 rows, `idx_sel.qProj` on the stored bf16 weight `[2048, 1024]` gives the words
-// of the served projection (MLX's f32 matmul on the load's f32 copy, `load.f32TOf` of that weight). One row is MLX's f32
-// gemv: declined (asserted), as with TF32 off. Red checks, each must move words: each staged column from the next output
-// row, the last K step left out.
-test "hy4f gpu: idxsel idxqbf16: idx_qbf16's projection from the stored bf16 weight gives the served f32-copy matmul's words at Hy4's shapes, 2 to 8 rows; red: the next row, a K step dropped" {
-    if (gt.skip()) return error.SkipZigTest;
+/// `idx_sel.qProj`'s launches on a weight stored as `dt` so far.
+fn qRuns(dt: ops.Dtype) u64 {
+    return if (dt == .float16) idx_sel.qf16_runs else idx_sel.qbf16_runs;
+}
+
+/// The projection bar at the weight's stored dtype `dt` (bf16: our packs; fp16: the turboderp repack's decoded
+/// weight): `idx_sel.qProj` on the stored weight `[2048, 1024]` against the served projection, MLX's f32 matmul on the
+/// load's f32 copy (`load.f32TOf` of that weight; exact for either dtype), at 1 to 8 rows. Red checks, each must move
+/// words: each staged column from the next output row, the last K step left out, and (fp16) the weight widened as bf16.
+fn qbf16Case(dt: ops.Dtype) !void {
     const mode = try tf32();
     var g = Graph.init(gpa, stream());
     defer g.deinit();
@@ -926,16 +929,18 @@ test "hy4f gpu: idxsel idxqbf16: idx_qbf16's projection from the stored bf16 wei
     const nq: usize = 2048;
     const wv = try a.alloc(f32, nq * ql);
     fill(wv, 31, 1.7 / 32.0);
-    const stored = try g.astype(try g.fromSlice(f32, wv, &.{ @intCast(nq), @intCast(ql) }), .bfloat16);
+    const stored = try g.astype(try g.fromSlice(f32, wv, &.{ @intCast(nq), @intCast(ql) }), dt);
     try ops.eval(stored);
     const copy = try load.f32TOf(&g, stored);
     try ops.eval(copy);
     const taken = idx_sel.s2Device();
-    const r0 = idx_sel.qbf16_runs;
+    const r0 = qRuns(dt);
+    const other0 = qRuns(if (dt == .float16) .bfloat16 else .float16);
     var words: usize = 0;
     var bad: usize = 0;
     var red_row: usize = 0;
     var red_k: usize = 0;
+    var red_w: usize = 0;
     for (1..9) |n| {
         var t = g.scope();
         defer t.deinit();
@@ -953,21 +958,42 @@ test "hy4f gpu: idxsel idxqbf16: idx_qbf16's projection from the stored bf16 wei
         bad += try pf_test.bitDiff(want, gw);
         red_row += try pf_test.bitDiff(want, try readF32(a, &t, (try idx_sel.qProj(&t, x, stored, .next_row)).?));
         red_k += try pf_test.bitDiff(want, try readF32(a, &t, (try idx_sel.qProj(&t, x, stored, .k_step)).?));
+        if (dt == .float16) red_w += try pf_test.bitDiff(want, try readF32(a, &t, (try idx_sel.qProj(&t, x, stored, .bf16_widen)).?));
     }
-    const runs = idx_sel.qbf16_runs - r0;
-    std.debug.print("hy4f gpu: idxsel idxqbf16 (TF32 {s}, launch taken {any}): {d} of {d} words differ from MLX's matmul on the f32 copy (red: next row {d}, K step dropped {d}); {d} launches\n", .{ mode, taken, bad, words, red_row, red_k, runs });
+    const runs = qRuns(dt) - r0;
+    std.debug.print("hy4f gpu: idxsel idxqbf16 {s} (TF32 {s}, launch taken {any}): {d} of {d} words differ from MLX's matmul on the f32 copy (red: next row {d}, K step dropped {d}, fp16 widened as bf16 {d}); {d} launches\n", .{ @tagName(dt), mode, taken, bad, words, red_row, red_k, red_w, runs });
     try testing.expectEqual(@as(usize, 0), bad);
+    // the other dtype's form never ran
+    try testing.expectEqual(other0, qRuns(if (dt == .float16) .bfloat16 else .float16));
     if (taken) {
         try testing.expect(words > 0 and red_row > 0 and red_k > 0);
+        if (dt == .float16) try testing.expect(red_w > 0);
     } else try testing.expectEqual(@as(u64, 0), runs);
 }
 
-// Through the model (idx_qbf16): the six-layer pack at Hy4's attention geometry with q_lora 64, its indexer q
-// weights rounded to bf16 (the pack's dtype: both arms read the same values) and kept as stored, with the served
-// selection's options: the forward's logits with the option on equal them off word for word, the launch taken at the
-// verify rows (TF32 on); red: the next row moves them. TF32 off: not taken (asserted), the same logits.
-test "hy4f gpu: idxsel idxqbf16: idx_qbf16 through the model gives the option-off logits word for word (six-layer pack at Hy4's attention geometry, q_lora 64, the served selection options); red: the next row" {
+// Bar (idx_qbf16, TF32 on where MLX's f32 matmuls run its NAX GEMMs): at Hy4's indexer shapes (q_lora 1024 to
+// 16 x 128) for verify windows of 2 to 8 rows, `idx_sel.qProj` on the stored bf16 weight `[2048, 1024]` gives the words
+// of the served projection (MLX's f32 matmul on the load's f32 copy, `load.f32TOf` of that weight). One row is MLX's f32
+// gemv: declined (asserted), as with TF32 off. Red checks, each must move words: each staged column from the next output
+// row, the last K step left out.
+test "hy4f gpu: idxsel idxqbf16: idx_qbf16's projection from the stored bf16 weight gives the served f32-copy matmul's words at Hy4's shapes, 2 to 8 rows; red: the next row, a K step dropped" {
     if (gt.skip()) return error.SkipZigTest;
+    try qbf16Case(.bfloat16);
+}
+
+// The same bar on the weight stored fp16 (the turboderp repack decodes its EXL3 query projection to fp16, EXL3's output
+// dtype): its words the served f32-copy matmul's at 2 to 8 rows, one row declined; red as in bf16 and the fp16 weight
+// widened as bf16.
+test "hy4f gpu: idxsel idxqbf16 f16: idx_qbf16's projection from the stored fp16 weight gives the served f32-copy matmul's words at Hy4's shapes, 2 to 8 rows; red: the next row, a K step dropped, fp16 widened as bf16" {
+    if (gt.skip()) return error.SkipZigTest;
+    try qbf16Case(.float16);
+}
+
+/// Through the model at the weight's stored dtype `dt`: the six-layer pack at Hy4's attention geometry with q_lora 64,
+/// its indexer q weights rounded to `dt` (both arms read the same values) and kept as stored, with the served selection's
+/// options: the forward's logits with the option on equal them off word for word, the launch taken at the verify rows
+/// (TF32 on); red: the next row moves them. TF32 off: not taken (asserted), the same logits.
+fn qbf16Forward(dt: ops.Dtype) !void {
     const mode = try tf32();
     var ja = std.heap.ArenaAllocator.init(gpa);
     defer ja.deinit();
@@ -978,7 +1004,7 @@ test "hy4f gpu: idxsel idxqbf16: idx_qbf16 through the model gives the option-of
     var keep = Graph.init(gpa, stream());
     defer keep.deinit();
     for (m.layers) |*ly| if (ly.attn.indexer) |*ix| {
-        const r16 = try keep.astype(ix.q, .bfloat16);
+        const r16 = try keep.astype(ix.q, dt);
         ix.q = try keep.contiguous(try keep.astype(r16, .float32));
         ix.q16 = try keep.contiguous(try keep.transpose(r16, &.{ 1, 0 }));
         try ops.evalMany(&.{ ix.q, ix.q16 });
@@ -996,22 +1022,34 @@ test "hy4f gpu: idxsel idxqbf16: idx_qbf16 through the model gives the option-of
     m.cfg.idx_qbf16 = false;
     const off = try schedule(p);
     defer gpa.free(off);
-    const r0 = idx_sel.qbf16_runs;
+    const r0 = qRuns(dt);
     m.cfg.idx_qbf16 = true;
     const on = try schedule(p);
     defer gpa.free(on);
-    const runs = idx_sel.qbf16_runs - r0;
+    const runs = qRuns(dt) - r0;
     m.qbf16_fault = .next_row;
     const red = try schedule(p);
     defer gpa.free(red);
     m.qbf16_fault = .none;
     const d = bitsDiffer(off, on);
     const dr = bitsDiffer(off, red);
-    std.debug.print("hy4f gpu: idxsel idxqbf16 forward (TF32 {s}): {d} of {d} logits differ with idx_qbf16 ({d} launches); red, next row: {d} differ\n", .{ mode, d, off.len, runs, dr });
+    std.debug.print("hy4f gpu: idxsel idxqbf16 forward {s} (TF32 {s}): {d} of {d} logits differ with idx_qbf16 ({d} launches); red, next row: {d} differ\n", .{ @tagName(dt), mode, d, off.len, runs, dr });
     try testing.expectEqual(@as(usize, 0), d);
     if (idx_sel.s2Device()) {
         try testing.expect(runs > 0 and dr > 0);
     } else try testing.expectEqual(@as(u64, 0), runs);
+}
+
+// Through the model (idx_qbf16): `qbf16Forward` with the indexer q weights bf16 (the pack's dtype).
+test "hy4f gpu: idxsel idxqbf16: idx_qbf16 through the model gives the option-off logits word for word (six-layer pack at Hy4's attention geometry, q_lora 64, the served selection options); red: the next row" {
+    if (gt.skip()) return error.SkipZigTest;
+    try qbf16Forward(.bfloat16);
+}
+
+// Through the model with the indexer q weights fp16 (the turboderp repack's): the same bar.
+test "hy4f gpu: idxsel idxqbf16 f16: idx_qbf16 through the model on fp16 query weights gives the option-off logits word for word (six-layer pack at Hy4's attention geometry, q_lora 64, the served selection options); red: the next row" {
+    if (gt.skip()) return error.SkipZigTest;
+    try qbf16Forward(.float16);
 }
 
 // ── idx_poolf (idxpoolf): the kept group keys' re-pool and the prefix in one launch ──

@@ -88,7 +88,8 @@ pub const Indexer = struct {
     kg: Array,
     ape: Array, // [ratio, idx_dim]
     key_norm: Array,
-    /// The query projection as stored, bf16 `[idx_heads x idx_dim, q_lora]`, kept under `Config.idx_qbf16` (else empty).
+    /// The query projection as stored, bf16 or fp16 `[idx_heads x idx_dim, q_lora]`, kept under `Config.idx_qbf16` (else
+    /// empty).
     q16: Array = .{},
 };
 
@@ -697,7 +698,7 @@ pub fn headSumLogits(c: *const Config, g: *Graph, iq: IdxQuery, keys: Array) !?A
 }
 
 /// A decode or verify forward's indexer q projection `q_resid @ Wq`: under `Config.idx_qbf16` from
-/// the stored bf16 weight where `idx_sel.qProj` serves (2 to 8 rows; the same words), else MLX's matmul on the f32 copy.
+/// the stored bf16 or fp16 weight where `idx_sel.qProj` serves (2 to 8 rows; the same words), else MLX's matmul on the f32 copy.
 fn idxQm(m: *const Model, g: *Graph, ix: *const Indexer, q_resid: Array) !Array {
     if (m.cfg.idx_qbf16) if (try idx_sel.qProj(g, q_resid, ix.q16, m.qbf16_fault)) |y| return y;
     return g.matmul(q_resid, ix.q);

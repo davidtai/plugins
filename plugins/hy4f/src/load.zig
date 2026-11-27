@@ -198,6 +198,11 @@ pub fn load(ctx: *const abi.LoadCtx) !*Loaded {
     // `Config.router_nax`: the MoE layers and those whose router kept the f32 copy (not fp16, or not 16-byte aligned)
     var nax_layers: u32 = 0;
     var nax_kept: u32 = 0;
+    // `Config.idx_qbf16`: the indexed layers' query projections by stored dtype (`idx_sel.qStoredTakes`)
+    var q_bf16: u32 = 0;
+    var q_f16: u32 = 0;
+    var q_other: ?ops.Dtype = null;
+    var q_n: u32 = 0;
     for (layers, 0..) |*ly, li| {
         const i: u32 = @intCast(li);
         const P = "model.layers.{d}.";
@@ -231,6 +236,14 @@ pub fn load(ctx: *const abi.LoadCtx) !*Loaded {
                 .key_norm = try l.f32Of(try l.name(X ++ "key_norm.weight", .{i})),
                 .q16 = if (c.idx_qbf16) try l.g.keep(try l.need(try l.name(X ++ "query_projection.weight", .{i}))) else .{},
             };
+            if (c.idx_qbf16) {
+                q_n += 1;
+                switch (ops.dtype(attn.indexer.?.q16)) {
+                    .bfloat16 => q_bf16 += 1,
+                    .float16 => q_f16 += 1,
+                    else => |t| q_other = t,
+                }
+            }
         }
         const mlp: model.Mlp = if (c.dense_mlp[i]) .{ .dense = .{
             .gate = try l.linear(try l.name(P ++ "mlp.gate_proj", .{i}), hs),
@@ -289,6 +302,14 @@ pub fn load(ctx: *const abi.LoadCtx) !*Loaded {
             .attn = attn,
             .mlp = mlp,
         };
+    }
+    if (c.idx_qbf16) {
+        if (!(mlx.streamIsGpu(s) and idx_sel.s2Device()))
+            kit.log.info("hy4f: idx_qbf16: this device runs no NAX GEMM with TF32 (or no Metal): the indexer query projections keep MLX's matmul on the f32 copy\n", .{})
+        else if (q_other) |t|
+            kit.log.warn("hy4f: idx_qbf16: {d} of {d} indexer query projections stored {s} keep MLX's matmul on the f32 copy at every row count (the kernel takes bf16 and fp16 as stored); {d} bf16, {d} fp16 on it at verify rows\n", .{ q_n - q_bf16 - q_f16, q_n, @tagName(t), q_bf16, q_f16 })
+        else
+            kit.log.info("hy4f: idx_qbf16: all {d} indexer query projections kept as stored for the verify rows ({d} bf16, {d} fp16)\n", .{ q_n, q_bf16, q_f16 });
     }
     if (c.router_nax) kit.log.info("hy4f: {d} of {d} MoE routers fp16 as stored (no f32 copy), their logits in MLX's kernels reading the fp16, bit for bit; {d} kept the f32 copy (not fp16 or not 16-byte aligned)\n", .{ nax_layers - nax_kept, nax_layers, nax_kept });
     try evalStore(g);
