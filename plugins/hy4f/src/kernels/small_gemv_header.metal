@@ -1,5 +1,5 @@
-// The helpers of the small-M GEMV (small_gemv.metal, src/small_gemv.zig). EB is the element's bytes: 2 (bf16); a
-// 16-byte chunk holds E = 16 / EB elements.
+// The helpers of the small-M GEMV (small_gemv.metal, src/small_gemv.zig). EB is the element's bytes: 2 (bf16 or fp16);
+// a 16-byte chunk holds E = 16 / EB elements.
 #define SGEMV_UNROLL _Pragma("clang loop unroll(full)")
 
 // The 16 bytes of a row from element E * c. A row whose length N is a multiple of E starts 16-byte aligned, so this is
@@ -17,17 +17,21 @@ inline uint4 sgemv_load16(const device uchar* row, uint c) {
     return uint4(e[0] | (e[1] << 16), e[2] | (e[3] << 16), e[4] | (e[5] << 16), e[6] | (e[7] << 16));
 }
 
-// The E f32 of a 16-byte chunk of bf16, in element order (exact: a bf16 is the high half of its f32).
-template <uint EB>
+// The E f32 of a 16-byte chunk of bf16 (F16 0) or fp16 (F16 1), in element order (exact: a bf16 is the high half of its
+// f32; an fp16 widens to f32 exactly, its subnormals f32 normals).
+template <int F16>
 inline void sgemv_unpack(uint4 q, thread float* f) {
-    f[0] = as_type<float>(q.x << 16);
-    f[1] = as_type<float>(q.x & 0xffff0000u);
-    f[2] = as_type<float>(q.y << 16);
-    f[3] = as_type<float>(q.y & 0xffff0000u);
-    f[4] = as_type<float>(q.z << 16);
-    f[5] = as_type<float>(q.z & 0xffff0000u);
-    f[6] = as_type<float>(q.w << 16);
-    f[7] = as_type<float>(q.w & 0xffff0000u);
+    const uint u[4] = {q.x, q.y, q.z, q.w};
+    SGEMV_UNROLL for (uint i = 0; i < 4u; ++i) {
+        if (F16 == 1) {
+            const float2 h = float2(as_type<half2>(u[i]));
+            f[2 * i] = h.x;
+            f[2 * i + 1] = h.y;
+        } else {
+            f[2 * i] = as_type<float>(u[i] << 16);
+            f[2 * i + 1] = as_type<float>(u[i] & 0xffff0000u);
+        }
+    }
 }
 
 // v rounded to bf16 (to nearest, ties to even, as MLX's f32 -> bf16 cast; a NaN stays a quiet NaN) and widened back.
@@ -36,4 +40,10 @@ inline float sgemv_bf16(float v) {
     if ((u & 0x7fffffffu) > 0x7f800000u) return as_type<float>((u | 0x00400000u) & 0xffff0000u);
     u += 0x7fffu + ((u >> 16) & 1u);
     return as_type<float>(u & 0xffff0000u);
+}
+
+// v rounded to fp16 (to nearest, ties to even, as MLX's f32 -> fp16 cast: Metal's float -> half conversion; past fp16's
+// range an infinity, a NaN a NaN) and widened back.
+inline float sgemv_f16(float v) {
+    return float(half(v));
 }
