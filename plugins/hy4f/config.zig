@@ -83,8 +83,8 @@ pub const Config = struct {
     /// At a prompt's rows the shared expert's and the dense MLP's SwiGLU, its gate and up turboexl3_hy4f EXL3 linears,
     /// runs in up's finish, the down linear reading h (`swiglu_fused.run`); the chain's words.
     swiglu_fused: bool = false,
-    /// The drafter's bf16 linears on the plugin's small-M GEMV (`src/small_gemv.zig`) in place of MLX's matmul (the sum
-    /// reordered, the output MLX's bf16 class); off, MLX's.
+    /// The drafter's bf16 or fp16 linears (as stored) on the plugin's small-M GEMV (`src/small_gemv.zig`) in place of
+    /// MLX's matmul (the sum reordered, the output MLX's class in that dtype); off, MLX's.
     dfly_gemv: bool = false,
     /// At a prompt's rows an attention layer's q_b, a turboexl3_hy4f EXL3 linear, runs MLX's rope of each head's rope
     /// dims in its own finish, q in f32 (`qb_rope.run`); the chain's words.
@@ -111,8 +111,8 @@ pub const Config = struct {
     /// of the score matmul, `idx_sel.headSum`, the top-k, `maximum` and `greater_equal`.
     idx_s2: bool = false,
     /// (Where MLX's f32 matmuls run its NAX GEMMs; exact) a verify forward's (2 to 8 rows) indexer q projection from the
-    /// stored bf16 weight (`idx_sel.qProj`, the weight kept beside its f32 copy, which the prompt's and one-row forwards
-    /// still read) in place of MLX's matmul on the f32 copy.
+    /// stored bf16 or fp16 weight (`idx_sel.qProj`, the weight kept beside its f32 copy, which the prompt's and one-row
+    /// forwards still read) in place of MLX's matmul on the f32 copy.
     idx_qbf16: bool = false,
     /// (With `idx_cache`, where MLX's f32 matmuls run its NAX GEMMs; exact) where a group completes, the kept group
     /// keys' re-pool (`model.groupKeysAt`'s ops) and the concat with the kept prefix in one launch
@@ -457,9 +457,10 @@ pub const Dfly = struct {
     /// the input cast to bf16 once. The load keeps the fused copies and the f32 halves in place of the parts they come
     /// from: the same resident bytes as off (`dflyHeld`).
     lean: bool = false,
-    /// (Exact) the drafter's kv_b matmuls on its halves as stored (bf16) in MLX's NAX GEMM with the weight tiles
-    /// widened in registers (`kvb_mix.matmulBf16`, where MLX's f32 matmuls run that GEMM: TF32 on), in place of the f32
-    /// copies; with `lean` the load keeps the bf16 halves and not the f32 ones (`dflyHeld`). Elsewhere the
+    /// (Exact) the drafter's kv_b matmuls on its halves as stored (bf16, or fp16 in the turboderp repack) in MLX's NAX
+    /// GEMM with the weight tiles widened in registers (`kvb_mix.matmulStored`, where MLX's f32 matmuls run that GEMM:
+    /// TF32 on), in place of the f32 copies; with `lean` the load keeps the stored halves and not the f32 ones
+    /// (`dflyHeld`). Elsewhere the
     /// forward widens them a call, as without `lean`.
     kvb16: bool = false,
     /// (Exact) each draft layer's selected history rows in one launch (`src/dfly_rows.zig`) in place of MLX's
@@ -1765,6 +1766,13 @@ fn headerOnly(a: std.mem.Allocator, json: []const u8) ![]u8 {
 /// shard's header and its index; with `dfly`, that `dfly.safetensors` header beside them. The tensors kept as stored
 /// (the quant plugin's, the embedding, the norms) are left out: these tests read the copies.
 fn publishedFiles(a: std.mem.Allocator, c: *const Config, dfly: ?[]const u8) ![]fixture.File {
+    return publishedFilesAt(a, c, dfly, "BF16");
+}
+
+/// `publishedFiles` with the indexer's query, head-weight and token-key projections stored `idx` ("BF16" in our packs;
+/// "F16" in the turboderp repack, which decodes the query projection to fp16 and keeps turboderp's fp16 head-weight and
+/// token-key projections where the round trip to bf16 is not exact).
+fn publishedFilesAt(a: std.mem.Allocator, c: *const Config, dfly: ?[]const u8, idx: []const u8) ![]fixture.File {
     const shard = "model-00001-of-00001.safetensors";
     var entries: std.ArrayList([]const u8) = .empty;
     var names: std.ArrayList([]const u8) = .empty;
@@ -1780,9 +1788,9 @@ fn publishedFiles(a: std.mem.Allocator, c: *const Config, dfly: ?[]const u8) ![]
         if (c.indexed[l]) {
             const X = try std.mem.concat(a, u8, &.{ P, "self_attn.compressed_indexer." });
             for ([_]T{
-                .{ .name = "query_projection.weight", .dt = "BF16", .elem = 2, .n = @as(u64, c.idx_heads) * hd * c.q_lora_rank },
-                .{ .name = "head_weight_projection.weight", .dt = "BF16", .elem = 2, .n = @as(u64, c.idx_heads) * h },
-                .{ .name = "token_key_projection.weight", .dt = "BF16", .elem = 2, .n = hd * h },
+                .{ .name = "query_projection.weight", .dt = idx, .elem = 2, .n = @as(u64, c.idx_heads) * hd * c.q_lora_rank },
+                .{ .name = "head_weight_projection.weight", .dt = idx, .elem = 2, .n = @as(u64, c.idx_heads) * h },
+                .{ .name = "token_key_projection.weight", .dt = idx, .elem = 2, .n = hd * h },
                 .{ .name = "key_value_projection.weight", .dt = "F32", .elem = 4, .n = hd * hd },
                 .{ .name = "key_gate_projection.weight", .dt = "F32", .elem = 4, .n = hd * hd },
                 .{ .name = "intra_group_ape", .dt = "F32", .elem = 4, .n = @as(u64, c.idx_ratio) * hd },
@@ -2454,6 +2462,71 @@ test "hy4f config: the drafter is read from the pack against its dfly.safetensor
     try testing.expect(of(&q).dfly == null);
     try testing.expectEqual(@as(u32, 0), q.spec.native_stages);
     try testing.expectEqual(@as(u64, 0), dflyRoundBytes(of(&q), .{}, 17500));
+}
+
+/// A `dfly.safetensors` header for `c`'s drafter (`dflyTensors`, offsets consecutive) with every matrix stored `mat`, the
+/// sinks and the fusion gate `sink`, every other vector BF16, and the confidence head (`mat`): our packs' dtypes at
+/// ("BF16", "BF16"), the turboderp repack's at ("F16", "F32").
+fn dflyHeaderAt(a: std.mem.Allocator, c: *const Config, d: *const Dfly, mat: []const u8, sink: []const u8) ![]const u8 {
+    var parts: std.ArrayList([]const u8) = .empty;
+    try parts.append(a, "\"__metadata__\":{\"format\":\"pt\"}");
+    var at: u64 = 0;
+    const T = struct { name: []const u8, dt: []const u8, shape: []const u64 };
+    var list: std.ArrayList(T) = .empty;
+    for (try dflyTensors(a, c, d)) |w| {
+        const is_sink = std.mem.endsWith(u8, w.name, "sink_param") or std.mem.eql(u8, w.name, "mtp_fusion.gate");
+        const dt = if (w.rank == 2) mat else if (is_sink) sink else "BF16";
+        try list.append(a, .{ .name = w.name, .dt = dt, .shape = try a.dupe(u64, w.shape[0..w.rank]) });
+    }
+    try list.append(a, .{ .name = "confidence_head.proj.weight", .dt = mat, .shape = try a.dupe(u64, &.{ 1, c.hidden_size }) });
+    try list.append(a, .{ .name = "confidence_head.proj.bias", .dt = mat, .shape = try a.dupe(u64, &.{1}) });
+    for (list.items) |t| {
+        var n: u64 = 1;
+        for (t.shape) |x| n *= x;
+        const bytes = n * (dtypeBytes(t.dt) orelse return error.NoSuchDtype);
+        const shape = if (t.shape.len == 1) try std.fmt.allocPrint(a, "{d}", .{t.shape[0]}) else try std.fmt.allocPrint(a, "{d},{d}", .{ t.shape[0], t.shape[1] });
+        try parts.append(a, try std.fmt.allocPrint(a, "\"{s}{s}\":{{\"dtype\":\"{s}\",\"shape\":[{s}],\"data_offsets\":[{d},{d}]}}", .{ dfly_prefix, t.name, t.dt, shape, at, at + bytes }));
+        at += bytes;
+    }
+    return std.mem.concat(a, u8, &.{ "{", try std.mem.join(a, ",", parts.items), "}" });
+}
+
+// The bill at the turboderp repack's stored dtypes (td-port/MAP.md: the indexer's query, head-weight and token-key
+// projections fp16; the drafter's matrices fp16, its sinks and fusion gate f32; the embedding fp16, kept as stored, not in
+// these files): the engine's walk of those headers gives the resident bytes of our packs' dtypes (bf16 there, every
+// drafter tensor bf16), on the GPU and off it, with the served options and with every option off but the drafter.
+// Why they are equal: an fp16 tensor holds a bf16 one's bytes, and an f32 tensor the load reads as f32 (`f32Of`) is
+// held once in place of the bf16 one's f32 copy. The walk saw the dtypes (the drafter's sinks' stored bytes doubled).
+test "hy4f config: the resident bytes at the turboderp repack's stored dtypes (fp16 indexer projections and drafter matrices, f32 sinks and fusion gate) are those at our packs' dtypes" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const lru: u64 = 256 << 20;
+    for ([_]Options{ Options.served, .{ .dfly = true } }) |o| {
+        var p: abi.Parsed = .{};
+        try testing.expect((try dflyParseWith(a, pack_config, dfly_header, o, &p)).isOk());
+        defer freeParsed(&p);
+        const c = of(&p);
+        const d = c.dfly.?;
+        var hdr: [2][]const u8 = undefined;
+        var st: [2]Stored = undefined;
+        for ([_][2][]const u8{ .{ "BF16", "BF16" }, .{ "F16", "F32" } }, 0..) |dts, i| {
+            hdr[i] = try dflyHeaderAt(a, c, &d, dts[0], dts[1]);
+            // the parse takes the generated header as the published one
+            var q: abi.Parsed = .{};
+            try testing.expect((try dflyParseWith(a, pack_config, hdr[i], o, &q)).isOk());
+            freeParsed(&q);
+            st[i] = try mustWalk(try publishedFilesAt(a, c, hdr[i], if (i == 0) "BF16" else "F16"), &p);
+        }
+        try testing.expect(st[1].dfly.widened.bytes > st[0].dfly.widened.bytes);
+        try testing.expectEqual(st[0].dfly.all.elems, st[1].dfly.all.elems);
+        for ([_]StreamKind{ .gpu, .cpu }) |kind| {
+            const ours = residentFor(c, kind, &st[0], lru);
+            const td = residentFor(c, kind, &st[1], lru);
+            std.debug.print("hy4f config: td dtypes: {s} options, {s}: resident {d} B at our dtypes, {d} B at the repack's\n", .{ if (o.dfly_gemv) "served" else "drafter-only", @tagName(kind), ours, td });
+            try testing.expectEqual(ours, td);
+        }
+    }
 }
 
 test "hy4f config: the parse refuses a drafter the config or the header does not match, by name" {
