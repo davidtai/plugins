@@ -221,7 +221,7 @@ pub const Engram = struct {
         try outs.append(gpa, e.lut);
         // Materialized now, so they hold no reference into the source's tensors.
         try ops.evalMany(outs.items);
-        const mask: store_mod.MaskIds = .{ .pad = c.pad_id, .image = c.image_token_id, .video = c.video_token_id };
+        const mask: store_mod.MaskIds = .{ .pad = c.pad_id };
         e.store = try store_mod.Store.initWith(gpa, h, tm, mask, tables, lru_bytes, pool);
         tmap = null;
         return e;

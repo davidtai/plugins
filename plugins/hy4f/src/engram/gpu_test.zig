@@ -36,6 +36,7 @@ const H = 4;
 const LAYER = 1; // decoder index; config id 2
 const VOCAB = 10;
 const PAD = 9;
+/// An image placeholder id: exllamav3 dev masks only the pad in a text forward, so it takes the update.
 const IMAGE = 8;
 const lookup_table = [VOCAB]i32{ 0, 1, 2, 2, 3, 4, 5, 6, 8, 7 };
 
@@ -303,7 +304,7 @@ fn Geo(comptime spec: Spec) type {
             s.hash.rows(comp[0..hn], comp[hn .. hn + T], rows[0 .. T * N]);
             const want = try a.alloc([H][D]f64, T);
             for (want, 0..) |*o, t| {
-                const keep = ids[t] != PAD and ids[t] != IMAGE;
+                const keep = ids[t] != PAD;
                 o.* = reference(&st.w, rows[t * N ..][0..N].*, keep, &in.xs[t], fault);
             }
             return want;
@@ -369,7 +370,7 @@ test "hy4f gpu: engram red checks, each planted reference fault is far from the 
     }
 }
 
-test "hy4f gpu: engram masked positions are left unchanged, gemv off and on" {
+test "hy4f gpu: engram masked positions (the pad) are left unchanged and an image placeholder is not masked, gemv off and on" {
     for ([_]bool{ false, true }) |gemv| {
         const st = try Tiny.Setup.init(if (gemv) "gpumask1" else "gpumask0", .{ .gemv = gemv });
         defer st.deinit();
@@ -387,7 +388,10 @@ test "hy4f gpu: engram masked positions are left unchanged, gemv off and on" {
         // under the switch the 3 rows took the three launches
         try testing.expectEqual(@as(u64, if (gemv) 3 else 0), Calls.now().since(before).total());
         const got = mlx.mlx_array_data_float32(out) orelse return error.NoData;
-        try testing.expectEqualSlices(f32, &xf, got[0..xf.len]);
+        const row = H * Tiny.D;
+        try testing.expectEqualSlices(f32, xf[0..row], got[0..row]);
+        try testing.expectEqualSlices(f32, xf[2 * row ..], got[2 * row .. 3 * row]);
+        try testing.expect(!std.mem.eql(f32, xf[row .. 2 * row], got[row .. 2 * row]));
         try testing.expectError(error.EngramLayer, st.e.apply(&g, b, 2, streams));
     }
 }

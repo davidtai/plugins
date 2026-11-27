@@ -101,14 +101,13 @@ pub const Segment = struct {
     history: []const u32,
 };
 
-/// The mask: positions holding these tokens get no Engram update (`build_engram_inputs`).
+/// The mask: positions holding the pad token (`engram_pad_id`, the raw id) get no Engram update (exllamav3 dev
+/// `PLELayer.forward`'s `off_token_id`; its image gate covers only multimodal alias ids, which a text forward never holds).
 pub const MaskIds = struct {
     pad: u32,
-    image: ?u32,
-    video: ?u32,
 
     pub fn keeps(m: MaskIds, t: u32) bool {
-        return t != m.pad and (m.image == null or t != m.image.?) and (m.video == null or t != m.video.?);
+        return t != m.pad;
     }
 };
 
@@ -1019,13 +1018,12 @@ const Small = struct {
         const m = [_][]const u64{ &moduli[0], &moduli[1] };
         var tm = try TokenMap.init(testing.allocator, &.{ 0, 1, 2, 2, 3, 4, 5, 6, 8, 7 }, 9);
         errdefer tm.deinit(testing.allocator);
-        var h = try Hash.init(&.{ 2, 12 }, &m, 3, 2, 0, tm.compressed_vocab, tm.pad());
-        h.segment_at_pad = true;
+        const h = try Hash.init(&.{ 2, 12 }, &m, 3, 2, 0, tm.compressed_vocab, tm.pad());
         const fx = try Fixture.write(testing.allocator, tag, &layers, h.table_rows[0..2], hd);
         errdefer fx.remove();
         var t = try Tables.open(testing.allocator, fx.path(), &layers, h.table_rows[0..2], hd);
         errdefer t.close();
-        const s = try Store.initWith(testing.allocator, h, tm, .{ .pad = 9, .image = 8, .video = null }, t, lru_bytes, opts);
+        const s = try Store.initWith(testing.allocator, h, tm, .{ .pad = 9 }, t, lru_bytes, opts);
         s.log_lines = false;
         return .{ .fx = fx, .s = s };
     }

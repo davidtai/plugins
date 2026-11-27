@@ -32,10 +32,10 @@
 //! Numerics (exllamav3 `HyV4Engram.forward_streams`, the parity oracle): rows = bf16(fp8 code * f32 row scale);
 //! per-head RMSNorm, then fp32 throughout with every RMSNorm eps = fp32 epsilon (torch's `nn.RMSNorm(eps=None)` on
 //! bf16 uses the opmath epsilon); projections in fp32 from the bf16 checkpoint; gate = sigmoid(signed sqrt(max(|g|,
-//! 1e-6)) of key . query / sqrt(3072)); delta = (gate + unified_per_hc_scales[h]) * main; masked positions (pad 120002,
-//! image 120120, video 120124) get no delta. The transformers reference runs the same in bf16 and writes
-//! `gate * main + scale * main`; its hash differs from exllamav3's only in the 3-gram right after a literal pad
-//! token (`hash.Hash.segment_at_pad`).
+//! 1e-6)) of key . query / sqrt(3072)); delta = (gate + unified_per_hc_scales[h]) * main; positions holding the pad
+//! token (120002) get no delta (exllamav3 dev's `off_token_id`; a literal image or video placeholder takes the update).
+//! The transformers reference runs the same in bf16 and writes `gate * main + scale * main`; the hash is exllamav3
+//! dev's and transformers' (no segment at a literal pad: hash.zig).
 //!
 //! Files: hash.zig (NumPy PCG64 multipliers, the hash, the token map), table.zig (the SSD tables, pread),
 //! lru.zig (the row cache), store.zig (read-ahead, pool, counters, log line), layer.zig (weights and the GPU ops),
@@ -78,8 +78,6 @@ pub const Config = struct {
     seed: u32,
     hidden: u32,
     hc_mult: u32,
-    image_token_id: ?u32 = null,
-    video_token_id: ?u32 = null,
 
     pub fn cols(c: *const Config) u32 {
         return (c.max_ngram - 1) * c.heads_per_ngram;
@@ -126,8 +124,6 @@ pub const Config = struct {
             .seed = try int(tc, "engram_seed", 0),
             .hidden = try int(tc, "hidden_size", null),
             .hc_mult = try int(tc, "hc_mult", 4),
-            .image_token_id = try optInt(root.object, tc, "image_token_id"),
-            .video_token_id = try optInt(root.object, tc, "video_token_id"),
         };
         if (c.max_ngram < 2 or c.max_ngram > hash.MAX_NGRAM or c.heads_per_ngram == 0 or c.heads_per_ngram > hash.MAX_HEADS) return error.EngramConfig;
         if (c.embed_per_ngram % c.heads_per_ngram != 0 or c.hidden == 0 or c.hc_mult == 0) return error.EngramConfig;
@@ -160,13 +156,6 @@ fn int(o: std.json.ObjectMap, name: []const u8, default: ?u32) !u32 {
     return @intCast(v.integer);
 }
 
-fn optInt(top: std.json.ObjectMap, text: std.json.ObjectMap, name: []const u8) !?u32 {
-    const v = top.get(name) orelse text.get(name) orelse return null;
-    if (v == .null) return null;
-    if (v != .integer or v.integer < 0 or v.integer > std.math.maxInt(u32)) return error.EngramConfig;
-    return @intCast(v.integer);
-}
-
 test {
     _ = hash;
     _ = table;
@@ -193,7 +182,6 @@ test "hy4f engram config: parses the pack's Engram fields" {
     try testing.expectEqual(@as(u32, 96), c.headDim());
     try testing.expectEqual(@as(u32, 384), c.engramSize());
     try testing.expectEqual(@as(u32, 0), c.seed);
-    try testing.expectEqual(@as(?u32, 120124), c.video_token_id);
     try testing.expect((try Config.parse(testing.allocator, "{\"text_config\": {\"hidden_size\": 8}}")) == null);
     // a wrong-shaped size table and an unrounded table are refused
     try testing.expectError(error.EngramConfig, Config.parse(testing.allocator, "{\"hidden_size\": 8, \"engram_layer_ids\": [2], \"engram_n_head_per_ngram\": 2, \"engram_layer_head_vocab_sizes\": {\"2\": [[11, 13]]}}"));

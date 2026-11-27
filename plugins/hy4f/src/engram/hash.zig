@@ -1,10 +1,11 @@
 //! Hy4-flash Engram hash: token ids to the 16 table rows per token (2-grams and 3-grams, 8 heads each).
 //! Reference: transformers `HYV4FlashEngramLayer.draw_hash_multipliers`, `hash_ngrams` and
-//! `HYV4FlashTextModel.build_ngram_tokens`; exllamav3 `engram_multipliers` and `NGramEmbedding.compute_ngram_ids`.
+//! `HYV4FlashTextModel.build_ngram_tokens`; exllamav3 dev 2d79ab55 `engram_multipliers` and `ngram_hash_cpu` (the
+//! parity oracle; Hy4 builds its tables with `ngram_segment = False`: the boundary id is -1, which no token carries, so an
+//! n-gram spans a literal pad token as transformers' does; positions before the sequence read the pad's compressed id).
 //! copied_from: src/plugins/deepseek_v41/engram.zig@c60de411 (NumpyRng 26-112 unchanged; Hash 116-190)
 //! Edits to Hash: the prime moduli come from the config (`engram_layer_head_vocab_sizes`), not a prime search; the
-//! multipliers are drawn with `seed + 10007 * layer_id` (one-based id); no DEAD image block; the pad's compressed id
-//! ends an n-gram segment as exllamav3's `_shift_right_ignore_eos` does (`segment_at_pad`, see `rows`).
+//! multipliers are drawn with `seed + 10007 * layer_id` (one-based id); no DEAD image block.
 
 const std = @import("std");
 
@@ -110,10 +111,6 @@ pub const Hash = struct {
     heads: u32,
     /// The pad token's compressed id: what positions before the sequence start read.
     pad: u32,
-    /// exllamav3's rule (the parity oracle): a token whose compressed id is the pad's ends an n-gram, so a lookback
-    /// across it reads the pad. transformers' `build_ngram_tokens` stops only at the sequence start. The two differ
-    /// only in the 3-gram right after a literal pad token (no other token shares its compressed id in Hy4's map).
-    segment_at_pad: bool = true,
     mult: [MAX_LAYERS][MAX_NGRAM]u64 = @splat(@splat(0)),
     moduli: [MAX_LAYERS][MAX_COLS]u64 = @splat(@splat(0)),
     offsets: [MAX_LAYERS][MAX_COLS]u64 = @splat(@splat(0)),
@@ -175,12 +172,8 @@ pub const Hash = struct {
     fn window(self: *const Hash, hist: []const u32, ids: []const u32, i: usize) [MAX_NGRAM]u64 {
         const pos = hist.len + i;
         var toks: [MAX_NGRAM]u64 = undefined;
-        var blocked = false;
         for (0..self.max_ngram) |s| {
-            const t: u32 = if (pos < s) self.pad else if (pos - s >= hist.len) ids[pos - s - hist.len] else hist[pos - s];
-            toks[s] = if (blocked) self.pad else t;
-            // A pad at lookback s >= 1 blocks every farther lookback (exllamav3); the current token never does.
-            if (self.segment_at_pad and s >= 1 and t == self.pad) blocked = true;
+            toks[s] = if (pos < s) self.pad else if (pos - s >= hist.len) ids[pos - s - hist.len] else hist[pos - s];
         }
         return toks;
     }
@@ -238,7 +231,8 @@ pub const TokenMap = struct {
 
 // ── tests ──
 // The vectors (testdata/hash_vectors.json) come from testdata/gen_hash_vectors.py: NumPy running the
-// transformers rule (hf_*) and exllamav3's (exl3_*) on the 2.25bpw pack's own lookup_table, multipliers and moduli.
+// transformers rule (hf_*, exllamav3 dev's: no segment at the pad) and our earlier exllamav3 fork's (exl3_*: the pad
+// ends a segment) on the 2.25bpw pack's own lookup_table, multipliers and moduli.
 
 const testing = std.testing;
 
@@ -270,11 +264,9 @@ fn u32sOf(a: std.mem.Allocator, v: std.json.Value) ![]u32 {
 }
 
 /// The hash of layer ids 2 and 32 (Hy4's first and last Engram layers) with the pack's moduli.
-fn hashOf(a: std.mem.Allocator, v: Vectors, seed: u32, segment_at_pad: bool) !Hash {
+fn hashOf(a: std.mem.Allocator, v: Vectors, seed: u32) !Hash {
     const m = [_][]const u64{ try u64sOf(a, v.moduli.object.get("2").?), try u64sOf(a, v.moduli.object.get("32").?) };
-    var h = try Hash.init(&.{ 2, 32 }, &m, 3, 8, seed, v.cvs, v.pad_c);
-    h.segment_at_pad = segment_at_pad;
-    return h;
+    return Hash.init(&.{ 2, 32 }, &m, 3, 8, seed, v.cvs, v.pad_c);
 }
 
 /// `got` equals the vector rows `want` (`[len][16]`) of layer `l` (0: id 2, 1: id 32).
@@ -308,7 +300,7 @@ test "hy4f engram hash: multipliers equal numpy default_rng integers()" {
     try testing.expect(!std.mem.eql(u64, try u64sOf(a, v.mults.object.get("2").?), &bad));
 }
 
-test "hy4f engram hash: rows equal the numpy vectors (exllamav3 and transformers rules)" {
+test "hy4f engram hash: rows equal the numpy vectors (exllamav3 dev's rule, transformers'); the earlier fork's segment at the pad is not ours" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -317,32 +309,27 @@ test "hy4f engram hash: rows equal the numpy vectors (exllamav3 and transformers
     var n: usize = 0;
     while (it.next()) |e| {
         const comp = try u32sOf(a, e.value_ptr.object.get("comp").?);
-        for ([_]bool{ true, false }) |exl3| {
-            const h = try hashOf(a, v, v.seed, exl3);
-            const out = try a.alloc(u32, comp.len * 2 * 16);
-            h.rows(&.{}, comp, out);
-            const key2 = if (exl3) "exl3_2" else "hf_2";
-            const key32 = if (exl3) "exl3_32" else "hf_32";
-            try testing.expect(rowsMatch(out, e.value_ptr.object.get(key2).?, 0));
-            try testing.expect(rowsMatch(out, e.value_ptr.object.get(key32).?, 1));
-            // A chunk split anywhere hashes the same as the whole sequence (the history carries the lookback).
-            for (1..comp.len) |cut| {
-                const part = try a.alloc(u32, (comp.len - cut) * 2 * 16);
-                h.rows(comp[0..cut], comp[cut..], part);
-                try testing.expectEqualSlices(u32, out[cut * 2 * 16 ..], part);
-            }
-            n += 1;
-        }
-    }
-    try testing.expectEqual(@as(usize, 6), n);
-    // The two rules differ right after the pad (pad_mid position 3), as the vectors show.
-    const pm = v.vectors.object.get("pad_mid").?.object;
-    try testing.expect(!rowsMatch(blk: {
-        const comp = try u32sOf(a, pm.get("comp").?);
+        const h = try hashOf(a, v, v.seed);
         const out = try a.alloc(u32, comp.len * 2 * 16);
-        (try hashOf(a, v, v.seed, true)).rows(&.{}, comp, out);
-        break :blk out;
-    }, pm.get("hf_2").?, 0));
+        h.rows(&.{}, comp, out);
+        try testing.expect(rowsMatch(out, e.value_ptr.object.get("hf_2").?, 0));
+        try testing.expect(rowsMatch(out, e.value_ptr.object.get("hf_32").?, 1));
+        // A chunk split anywhere hashes the same as the whole sequence (the history carries the lookback).
+        for (1..comp.len) |cut| {
+            const part = try a.alloc(u32, (comp.len - cut) * 2 * 16);
+            h.rows(comp[0..cut], comp[cut..], part);
+            try testing.expectEqualSlices(u32, out[cut * 2 * 16 ..], part);
+        }
+        n += 1;
+    }
+    try testing.expectEqual(@as(usize, 3), n);
+    // red: the earlier fork's rule (the pad ends a segment) differs right after the pad (pad_mid position 3)
+    const pm = v.vectors.object.get("pad_mid").?.object;
+    const pm_comp = try u32sOf(a, pm.get("comp").?);
+    const pm_out = try a.alloc(u32, pm_comp.len * 2 * 16);
+    (try hashOf(a, v, v.seed)).rows(&.{}, pm_comp, pm_out);
+    try testing.expect(rowsMatch(pm_out, pm.get("hf_2").?, 0));
+    try testing.expect(!rowsMatch(pm_out, pm.get("exl3_2").?, 0));
 }
 
 test "hy4f engram hash: red checks (wrong multiplier, off-by-one offset) miss the vectors" {
@@ -353,22 +340,22 @@ test "hy4f engram hash: red checks (wrong multiplier, off-by-one offset) miss th
     const e = v.vectors.object.get("plain").?.object;
     const comp = try u32sOf(a, e.get("comp").?);
     const out = try a.alloc(u32, comp.len * 2 * 16);
-    var h = try hashOf(a, v, v.seed, true);
+    var h = try hashOf(a, v, v.seed);
     h.rows(&.{}, comp, out);
-    try testing.expect(rowsMatch(out, e.get("exl3_2").?, 0));
+    try testing.expect(rowsMatch(out, e.get("hf_2").?, 0));
     var wrong_mult = h;
     wrong_mult.mult[0][1] += 2;
     wrong_mult.rows(&.{}, comp, out);
-    try testing.expect(!rowsMatch(out, e.get("exl3_2").?, 0));
+    try testing.expect(!rowsMatch(out, e.get("hf_2").?, 0));
     var wrong_off = h;
     for (wrong_off.offsets[0][1..]) |*o| o.* += 1;
     wrong_off.rows(&.{}, comp, out);
-    try testing.expect(!rowsMatch(out, e.get("exl3_2").?, 0));
+    try testing.expect(!rowsMatch(out, e.get("hf_2").?, 0));
     // the zero-based layer id (the decoder index) as the seed term
     const m = [_][]const u64{ try u64sOf(a, v.moduli.object.get("2").?), try u64sOf(a, v.moduli.object.get("32").?) };
     const zero_based = try Hash.init(&.{ 1, 31 }, &m, 3, 8, v.seed, v.cvs, v.pad_c);
     zero_based.rows(&.{}, comp, out);
-    try testing.expect(!rowsMatch(out, e.get("exl3_2").?, 0));
+    try testing.expect(!rowsMatch(out, e.get("hf_2").?, 0));
 }
 
 test "hy4f engram hash: token map reads ids past it, and negatives, as the pad" {
@@ -419,11 +406,7 @@ test "hy4f engram hash: a hand-computed 2-gram and 3-gram" {
     h.rows(&.{}, &.{ 4, 6, 2 }, &out);
     // t0: toks 4,0,0: 2-gram 12^0 = 12; 3-gram 12. t1: 6,4,0: 18^20 = 6; 6^0 = 6. t2: 2,6,4: 6^30 = 24; 24^36 = 60.
     try testing.expectEqualSlices(u32, &.{ 12 % 7, 7 + 12 % 11, 18 + 12 % 13, 31 + 12 % 17, 6 % 7, 7 + 6 % 11, 18 + 6 % 13, 31 + 6 % 17, 24 % 7, 7 + 24 % 11, 18 + 60 % 13, 31 + 60 % 17 }, &out);
-    // exllamav3's segment rule: with t1 = pad, t2's 3-gram reads the pad (0) for t0: 6 ^ 0 ^ 0 = 6.
+    // a literal pad mid-sequence: t2's 3-gram still reads t0 (exllamav3 dev, transformers): 6 ^ 0 ^ 36 = 34
     h.rows(&.{}, &.{ 4, 0, 2 }, &out);
-    try testing.expectEqual(@as(u32, 18 + 6 % 13), out[8 + 2]);
-    h.segment_at_pad = false;
-    h.rows(&.{}, &.{ 4, 0, 2 }, &out);
-    // transformers: t2's 3-gram is 6 ^ 0 ^ 36 = 34.
     try testing.expectEqual(@as(u32, 18 + 34 % 13), out[8 + 2]);
 }
