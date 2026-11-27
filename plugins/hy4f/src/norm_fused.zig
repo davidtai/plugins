@@ -18,7 +18,7 @@
 //! prepared rows (`t3.hy4f_qrope.preparedPg2`; elsewhere q_b's rope finish on pg2 serves and the q norm runs the
 //! chain), and the prepared rows continue by `linear`'s own prefill tail with pg2 (`t3.linearOnPrepared`).
 //! Each runs the linear's inner product by turboexl3 `linear`'s own launches at these rows (the quant plugin's `matmul` is
-//! `t3.linear` at mcg) and one finish launch; every word the chain's, at either `act`. Decode rows (<= 16), a linear that
+//! `t3.linear` at the pack's codebook, `gate_fused.dec`) and one finish launch; every word the chain's, at either `act`. Decode rows (<= 16), a linear that
 //! is not a turboexl3_hy4f EXL3 linear without a bias and a call turboexl3 declines run the chain.
 //! The weights stay the quant plugin's, read where they lie (gate_fused.zig's `projOf`).
 
@@ -76,11 +76,11 @@ fn rowsOf(x: Array) usize {
 /// branch's y as its linear gives it: src x [1, S, in] in `act`, or rows prepared for `lin` at `act`. Counted on `c`;
 /// null where the chain runs (nothing launched).
 pub fn rms(g: *Graph, c: *Count, lin: *const Linear, src: Src, act: ops.Dtype, add: Array, w: Array, eps: f32) !?Array {
-    const p = gate_fused.projOf(lin) orelse return null;
+    const pl = gate_fused.projOf(lin) orelse return null;
     const a = switch (src) {
         .x, .xp => |v| v,
     };
-    const y = t3.linearRms(g.s, src, act, p, add, w, eps, .mcg) catch |e| return decline(Array, c, e);
+    const y = t3.linearRms(g.s, src, act, pl.p, add, w, eps, pl.dec) catch |e| return decline(Array, c, e);
     const out = try g.adopt(y);
     const sh = ops.shape(out);
     engaged(c, rowsOf(a), sh[sh.len - 1]);
@@ -96,8 +96,8 @@ pub fn qnorm(g: *Graph, q_a: *const Linear, x: Array, w: Array, eps: f32, q_b: *
     const pa = gate_fused.projOf(q_a) orelse return null;
     const pb = gate_fused.projOf(q_b) orelse return null;
     // only where q_b keeps pg2's launch from the prepared rows (else the chain, and q_b's rope finish on pg2)
-    if (!(try t3.hy4f_qrope.preparedPg2(pb, rowsOf(x), act, .mcg))) return decline(Q, &qnorm_count, error.Exl3EngineNotImplemented);
-    const r = t3.linearRmsPrep(g.s, .{ .x = x }, act, pa, w, eps, pb, act, want_q, .mcg) catch |e| return decline(Q, &qnorm_count, e);
+    if (!(try t3.hy4f_qrope.preparedPg2(pb.p, rowsOf(x), act, pb.dec))) return decline(Q, &qnorm_count, error.Exl3EngineNotImplemented);
+    const r = t3.linearRmsPrep(g.s, .{ .x = x }, act, pa.p, w, eps, pb.p, act, want_q, pa.dec) catch |e| return decline(Q, &qnorm_count, e);
     const xp = try g.adopt(r.xp);
     const q = if (r.q) |v| try g.adopt(v) else null;
     engaged(&qnorm_count, rowsOf(x), ops.shape(xp)[1]);
@@ -108,8 +108,8 @@ pub fn qnorm(g: *Graph, q_a: *const Linear, x: Array, w: Array, eps: f32, q_b: *
 /// turboexl3 `linear`'s own prefill tail from there (`t3.linearOnPrepared`: pg2's launch and split K where this plugin's
 /// pg2 tables the shape), `linear`'s words. The producer checked that `lin` reads them, so a refusal here is an error.
 pub fn prepared(g: *Graph, lin: *const Linear, xp: Array, act: ops.Dtype) !Array {
-    const p = gate_fused.projOf(lin) orelse return error.PreparedNotExl3;
-    const y = try g.adopt(try t3.linearOnPrepared(g.s, xp, p, .mcg, act));
+    const pl = gate_fused.projOf(lin) orelse return error.PreparedNotExl3;
+    const y = try g.adopt(try t3.linearOnPrepared(g.s, xp, pl.p, pl.dec, act));
     const sh = ops.shape(y);
     const yf = if (ops.dtype(y) == .float32) y else try g.astype(y, .float32);
     return g.reshape(yf, &.{ 1, -1, sh[sh.len - 1] });
@@ -122,8 +122,8 @@ pub const Kv = struct { c_kv: Array, k_pe: Array };
 /// f32(kv_a(x))[..., lat : lat + rope] at the rows' positions from `pos` (base `theta`, scale 1), for x [1, S, hidden] in
 /// `act`; null where the chain runs (nothing launched).
 pub fn kvnorm(g: *Graph, kv_a: *const Linear, x: Array, w: Array, eps: f32, lat: u32, rope: u32, theta: f32, pos: u32, act: ops.Dtype) !?Kv {
-    const p = gate_fused.projOf(kv_a) orelse return null;
-    const r = t3.linearKv(g.s, .{ .x = x }, act, p, w, eps, lat, rope, theta, @intCast(pos), .mcg) catch |e| return decline(Kv, &kvnorm_count, e);
+    const pk = gate_fused.projOf(kv_a) orelse return null;
+    const r = t3.linearKv(g.s, .{ .x = x }, act, pk.p, w, eps, lat, rope, theta, @intCast(pos), pk.dec) catch |e| return decline(Kv, &kvnorm_count, e);
     const c_kv = try g.adopt(r.c_kv);
     const k_pe = try g.adopt(r.k_pe);
     engaged(&kvnorm_count, rowsOf(x), @intCast(lat + rope));
@@ -137,7 +137,7 @@ pub fn downPrep(g: *Graph, gate: *const Linear, up: *const Linear, down: *const 
     if (gate_fused.projOf(gate) == null) return null;
     const pu = gate_fused.projOf(up) orelse return null;
     const pd = gate_fused.projOf(down) orelse return null;
-    const xp = t3.linearSwigluPrep(g.s, x, pu, gate_y, pd, .mcg, act) catch |e| return decline(Array, &down_prep, e);
+    const xp = t3.linearSwigluPrep(g.s, x, pu.p, gate_y, pd.p, pu.dec, act) catch |e| return decline(Array, &down_prep, e);
     const out = try g.adopt(xp);
     engaged(&down_prep, rowsOf(x), ops.shape(out)[1]);
     return out;
@@ -147,12 +147,12 @@ pub fn downPrep(g: *Graph, gate: *const Linear, up: *const Linear, down: *const 
 /// `run`: `act`(o * sigmoid(gate(x)))), owned by `g`, for x [1, S, hidden] (in `act`) and o as `run` takes it; o_proj
 /// continues from them (`prepared`). Null where the chain runs (nothing launched; the gate and o_proj EXL3 linears).
 pub fn gatePrep(g: *Graph, gate: *const Linear, x: Array, o: Array, o_rows: ?Array, o_lin: *const Linear, act: ops.Dtype) !?Array {
-    const p = gate_fused.projOf(gate) orelse return null;
+    const pg = gate_fused.projOf(gate) orelse return null;
     const po = gate_fused.projOf(o_lin) orelse return null;
     const src = o_rows orelse o;
     if (ops.dtype(src) != .float32) return null;
     const layout: t3.GateOLayout = if (o_rows != null) .flat else .heads;
-    const xp = t3.linearGateMulPrep(g.s, x, p, src, layout, po, .mcg, act) catch |e| return decline(Array, &gate_prep, e);
+    const xp = t3.linearGateMulPrep(g.s, x, pg.p, src, layout, po.p, pg.dec, act) catch |e| return decline(Array, &gate_prep, e);
     const out = try g.adopt(xp);
     engaged(&gate_prep, rowsOf(x), ops.shape(out)[1]);
     return out;

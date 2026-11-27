@@ -3,7 +3,7 @@
 //! The chain it replaces (model.zig `mlp`, `swigluOut` at limit 0): the gate's and up's linears in `act`, their f32
 //! copies, MLX's sigmoid, the two f32 multiplies and the cast to `act` before the down linear. The gate's linear runs as
 //! in the chain (its y in `act`); the fused call runs up's inner product by turboexl3 `linear`'s own launches at these
-//! rows (the quant plugin's `matmul` is `t3.linear` at mcg), then a finish that writes `act`((g * sigmoid(g)) * u) from
+//! rows (the quant plugin's `matmul` is `t3.linear` at the pack's codebook), then a finish that writes `act`((g * sigmoid(g)) * u) from
 //! the gate's y and up's value, which the down linear reads as it is: every word the chain's, at either `act`. Decode
 //! rows (<= 16), a gate or up that is not a turboexl3_hy4f EXL3 linear without a bias and a call turboexl3 declines run
 //! the chain, on the same gate y.
@@ -29,8 +29,8 @@ var said = false;
 /// gate's y `gate_y` (its `forward` of x, in `act`); null where the chain runs (nothing launched).
 pub fn run(g: *Graph, gate: *const Linear, up: *const Linear, x: Array, gate_y: Array, act: ops.Dtype) !?Array {
     if (gate_fused.projOf(gate) == null) return null;
-    const p = gate_fused.projOf(up) orelse return null;
-    const h = t3.linearSwigluMul(g.s, x, p, gate_y, .mcg, act) catch |e| {
+    const pu = gate_fused.projOf(up) orelse return null;
+    const h = t3.linearSwigluMul(g.s, x, pu.p, gate_y, pu.dec, act) catch |e| {
         if (e == error.Exl3EngineNotImplemented) {
             declined += 1;
             return null;

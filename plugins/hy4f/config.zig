@@ -16,6 +16,10 @@ pub const max_layers = 128;
 /// The streams the hyper-connections keep (`hc_mult`); the forward is written for 4.
 pub const hc_streams = 4;
 
+/// The EXL3 codebooks of the packs the fused finishes read (exllamav3's `quantization_config.codebook`): mcg
+/// (OpensourceWTF/Hy4-flash-exl3's packs) and mul1 (turboderp/Hy4-flash-exl3's), the codebooks turboexl3_hy4f serves
+pub const Codebook = enum { mcg, mul1 };
+
 pub const Config = struct {
     vocab_size: u32,
     hidden_size: u32,
@@ -64,6 +68,10 @@ pub const Config = struct {
     /// The pack's DFly2 drafter, served where its config names one (`Options.dfly`); null = no drafter (the engine's
     /// PLD runs).
     dfly: ?Dfly = null,
+    /// The pack's EXL3 codebook (`exl3Codebook`: an exllamav3 `quantization_config`'s `codebook`); null for a pack
+    /// without one (a dense pack). The load hands it to the fused finishes (gate_fused.zig `useCodebook`): every
+    /// turboexl3 call of theirs decodes with it, the codebook turboexl3_hy4f's linears hold.
+    codebook: ?Codebook = null,
     /// The options the parse took (`parseWith`); `configFor` derives a load's from them.
     opts: Options = .{},
     /// The pack's activation dtype (`kit.json.actDtype`: the config's `torch_dtype` or `dtype`, bf16 when it names
@@ -697,6 +705,17 @@ fn strIs(o: Obj, k: []const u8, want: []const u8) bool {
     return v == .string and std.mem.eql(u8, v.string, want);
 }
 
+/// The codebook of `root`'s exllamav3 `quantization_config` (`quant_method` exl3): mcg or mul1; null without an exllamav3
+/// one; error.Hy4CodebookUnsupported for an exllamav3 block naming no codebook or another.
+fn exl3Codebook(root: Obj) error{Hy4CodebookUnsupported}!?Codebook {
+    const q = field(root, "quantization_config") orelse return null;
+    if (q != .object or !strIs(q.object, "quant_method", "exl3") or field(q.object, "quant_method") == null) return null;
+    const cb = field(q.object, "codebook") orelse return error.Hy4CodebookUnsupported;
+    if (cb != .string) return error.Hy4CodebookUnsupported;
+    for ([_]Codebook{ .mcg, .mul1 }) |k| if (std.mem.eql(u8, cb.string, @tagName(k))) return k;
+    return error.Hy4CodebookUnsupported;
+}
+
 /// `rope_parameters[t].rope_theta` (default type only), else `dflt`; null for another rope type.
 fn theta(t: Obj, layer_type: []const u8, dflt: f32) ?f32 {
     const rp = field(t, "rope_parameters") orelse return dflt;
@@ -759,6 +778,7 @@ pub fn parseWith(dir: *const abi.PackDir, config_json: abi.Str, settings_json: a
         .pad = int(field(t, "pad_token_id")) orelse 0,
     };
     c.routed_hidden = if (field(t, "routed_expert_hidden_size")) |v| int(v) orelse return unsupported("routed_expert_hidden_size") else c.hidden_size;
+    c.codebook = exl3Codebook(root) catch return unsupported("an exllamav3 quantization_config whose codebook is not mcg or mul1");
 
     // The forward's fixed choices (exllamav3's HyV4FlashConfig asserts the same).
     inline for (.{ .{ "use_mla", true }, .{ "gated_mla", true }, .{ "learnable_sink", true }, .{ "sandwich_norm", true }, .{ "enable_ihc", true }, .{ "use_compressed_indexer", true }, .{ "compressed_indexer_skip_fine_select", true }, .{ "moe_router_use_sigmoid", true }, .{ "moe_router_enable_expert_bias", true }, .{ "norm_topk_prob", true }, .{ "attention_bias", false }, .{ "tie_word_embeddings", false } }) |b| {
@@ -1892,6 +1912,45 @@ test "hy4f config: the 2.25bpw pack's geometry, 12 indexed layers, one dense lay
     const eg: u64 = 4 * 5 * (1536 * 3072 + 3072) * 4;
     const st = try publishedStored(&p, null);
     try testing.expect(derivedBytes(c, &st) > eg and derivedBytes(c, &st) < eg + (2 << 30));
+    try testing.expectEqual(@as(?Codebook, .mcg), c.codebook);
+}
+
+test "hy4f config: the pack's codebook: mcg (the 2.25bpw pack) and mul1 (turboderp's sc_2.00bpw quantization_config) read, none without an exllamav3 quantization_config, another or none named refused" {
+    const a = testing.allocator;
+    const key = "\"quantization_config\": ";
+    const at = std.mem.indexOf(u8, pack_config, key) orelse return error.TestUnexpectedResult;
+    // the block's end: its closing brace (it holds the calibration object)
+    var end = at + key.len;
+    var depth: usize = 0;
+    while (end < pack_config.len) : (end += 1) {
+        if (pack_config[end] == '{') depth += 1;
+        if (pack_config[end] == '}') {
+            depth -= 1;
+            if (depth == 0) break;
+        }
+    }
+    end += 1;
+    const Case = struct { block: []const u8, want: ?Codebook, ok: bool = true };
+    for ([_]Case{
+        .{ .block = pack_config[at + key.len .. end], .want = .mcg },
+        .{ .block = "{\"quant_method\": \"exl3\", \"version\": \"1.6.7\", \"bits\": 2.14, \"head_bits\": 4, \"calibration\": {\"rows\": 384, \"cols\": 4096}, \"out_scales\": \"auto\", \"codebook\": \"mul1\", \"vision_bits\": 6, \"mtp_bits\": 2}", .want = .mul1 },
+        .{ .block = "{\"quant_method\": \"fp8\", \"codebook\": \"mul1\"}", .want = null },
+        .{ .block = "null", .want = null },
+        .{ .block = "{\"quant_method\": \"exl3\", \"codebook\": \"mul2\"}", .want = null, .ok = false },
+        .{ .block = "{\"quant_method\": \"exl3\"}", .want = null, .ok = false },
+    }) |cs| {
+        const json = try std.mem.concat(a, u8, &.{ pack_config[0 .. at + key.len], cs.block, pack_config[end..] });
+        defer a.free(json);
+        var p: abi.Parsed = .{};
+        const v = parseJson(json, &p);
+        try testing.expectEqual(cs.ok, v.isOk());
+        if (!cs.ok) {
+            try testing.expect(std.mem.indexOf(u8, v.why.slice(), "codebook") != null);
+            continue;
+        }
+        defer freeParsed(&p);
+        try testing.expectEqual(cs.want, of(&p).codebook);
+    }
 }
 
 // The resident bytes against what the load holds at the 2.08 pack's shapes and stored dtypes (`publishedFiles`, walked
