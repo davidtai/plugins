@@ -9,7 +9,7 @@
         // Hy4's tiles, over the turboexl3_hy4f quant plugin's EXL3 weights; the quant plugin pins the same line.
         // TODO: pin by URL and hash, like turboexl3_qwen38, once turboexl3's Hy4-flash branch is merged; until then the
         // checkout beside this repository.
-        .turboexl3 = .{ .path = "../../../turboexl3-hy4f-publish" },
+        .turboexl3 = .{ .path = "../../../turboexl3-hy4f-td" },
     },
     .paths = .{ "build.zig", "build.zig.zon", "plugin.zig", "config.zig", "src", "tests", "memory_census.tsv", "NOTICE", "README.md" },
 }
