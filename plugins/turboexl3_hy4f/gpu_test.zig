@@ -1,14 +1,15 @@
 //! The GPU tests (`zig build gpu-test -Dmlx-lib=<dir>`, a Metal run): the plugin's table over a synthetic EXL3 pack in a
-//! test source, as exllamav3 stores it (trellis I16, suh and svh f16, the I32 `.mcg` marker), against turboexl3's host
-//! reference (`t3.ref`), MCG:
+//! test source, as exllamav3 stores it (trellis I16, suh and svh f16, the I32 codebook marker), against turboexl3's host
+//! reference (`t3.ref`), once per codebook (MCG, then MUL1: the pack's codebook as `open` reads it, `plugin.codebook`):
 //! - a linear at kv_a_proj_with_mqa's stored shape (3072 -> 640, K6): `load_tensor` + `matmul` equals `ref.Linear.row`
-//!   at rows 1, 4 (decode GEMV) and 32 (prompt GEMM), 640 columns. Red: the reference decoded as MUL1 misses. A linear
-//!   without its marker is refused by name.
+//!   at rows 1, 4 (decode GEMV) and 32 (prompt GEMM), 640 columns. Red: the reference decoded under the other codebook
+//!   misses. A linear without its marker, and one with the other codebook's, are refused by name.
 //! - routed experts at Hy4's width (1536 x 1536, top-16; 32 experts: turboexl3's hy4f test runs 512), K2: `load_bank`
 //!   of gate, up and down, then `swiglu` at `limit_out` 10, equals `ref.moeRowClampedAt` (`silu_out`) on every row of
 //!   decode calls of 1 and 8 rows and both ends of a 40-row prompt call, at least 1% of the SiLUs and ups clamped; the
-//!   source drops every stacked expert and the bank holds the stored bytes. Red: the unclamped reference misses. A layer
-//!   whose down projection has another K, and a clamp before the SiLU, are refused by name.
+//!   source drops every stacked expert and the bank holds the stored bytes. Red: the unclamped reference and the other
+//!   codebook's miss. A layer whose down projection has another K, a layer whose experts carry the other codebook's
+//!   marker, and a clamp before the SiLU, are refused by name.
 //! Lines: hy4f quant linear, hy4f quant moe (_RED for the planted faults).
 
 const std = @import("std");
@@ -46,13 +47,14 @@ const Src = struct {
         try s.map.put(gpa, try gpa.dupe(u8, name), a);
     }
 
-    /// `base`'s EXL3 linear: trellis I16 [in/16, out/16, n], suh f16 [in], svh f16 [out], and the mcg marker if `marked`.
-    fn linear(s: *Src, base: []const u8, trellis: []const u16, suh: []const u16, svh: []const u16, in: usize, out: usize, n: usize, marked: bool) !void {
+    /// `base`'s EXL3 linear: trellis I16 [in/16, out/16, n], suh f16 [in], svh f16 [out], and `marker`'s codebook marker
+    /// (`<base>.mcg`, `<base>.mul1`) if given.
+    fn linear(s: *Src, base: []const u8, trellis: []const u16, suh: []const u16, svh: []const u16, in: usize, out: usize, n: usize, marker: ?p.config.Codebook) !void {
         var buf: [160]u8 = undefined;
         try s.put(try std.fmt.bufPrint(&buf, "{s}.trellis", .{base}), std.mem.sliceAsBytes(trellis), &.{ ci(in / 16), ci(out / 16), ci(n) }, .int16);
         try s.put(try std.fmt.bufPrint(&buf, "{s}.suh", .{base}), std.mem.sliceAsBytes(suh), &.{ci(in)}, .float16);
         try s.put(try std.fmt.bufPrint(&buf, "{s}.svh", .{base}), std.mem.sliceAsBytes(svh), &.{ci(out)}, .float16);
-        if (marked) try s.put(try std.fmt.bufPrint(&buf, "{s}.mcg", .{base}), &.{}, &.{}, .int32);
+        if (marker) |cb| try s.put(try std.fmt.bufPrint(&buf, "{s}.{s}", .{ base, @tagName(cb) }), &.{}, &.{}, .int32);
     }
 
     fn get(ctx: ?*anyopaque, name: abi.Str) callconv(.c) abi.Array {
@@ -85,8 +87,18 @@ const Src = struct {
     }
 };
 
-fn loadCtx(src: *const abi.Source, s: mlx.mlx_stream) abi.LoadCtx {
-    return .{ .block_json = .of(p.config.fixture_block), .config_json = .of(p.config.fixture_config), .source = src, .stream = .{ .ctx = s.ctx } };
+/// The codebooks the tests run, and the other one of each (the red checks')
+const codebooks = [_]p.config.Codebook{ .mcg, .mul1 };
+
+fn otherOf(cb: p.config.Codebook) p.config.Codebook {
+    return if (cb == .mcg) .mul1 else .mcg;
+}
+
+/// A load of `cb`'s fixture pack, as `open` leaves it (`plugin.codebook`)
+fn loadCtx(src: *const abi.Source, s: mlx.mlx_stream, cb: p.config.Codebook) abi.LoadCtx {
+    const fx = p.config.fixtureOf(cb);
+    p.codebook = cb;
+    return .{ .block_json = .of(fx.block), .config_json = .of(fx.config), .source = src, .stream = .{ .ctx = s.ctx } };
 }
 
 fn array(bytes: []const u8, shape: []const c_int, dt: mlx.mlx_dtype) !A {
@@ -114,9 +126,17 @@ fn worst(got: []const f32, want: []const f32, rows: []const u32, w: usize) f64 {
     return m;
 }
 
-test "turboexl3_hy4f gpu linear: load_tensor + matmul at kv_a's stored shape (3072 -> 640, MCG K6) equal turboexl3's reference, all 640 columns; a MUL1 reference misses; a linear without its mcg marker is refused" {
+test "turboexl3_hy4f gpu linear: load_tensor + matmul at kv_a's stored shape (3072 -> 640, K6, MCG and MUL1) equal turboexl3's reference, all 640 columns; the other codebook's reference misses; a linear without its marker or with the other codebook's is refused" {
     const s = mlx.mlx_default_gpu_stream_new();
     if (!mlx.streamIsGpu(s)) return error.SkipZigTest;
+    defer t3.releaseEngines();
+    defer p.codebook = null;
+    var failed = false;
+    for (codebooks) |cb| failed = (try linearCase(s, cb)) or failed;
+    try testing.expect(!failed);
+}
+
+fn linearCase(s: mlx.mlx_stream, cb: p.config.Codebook) !bool {
     defer t3.releaseEngines();
     const a = gpa;
     const in: u32 = 3072;
@@ -124,27 +144,31 @@ test "turboexl3_hy4f gpu linear: load_tensor + matmul at kv_a's stored shape (30
     const rate = format.Rate.fromK(6);
     var prng = std.Random.DefaultPrng.init(0x4F4F01);
     const rnd = prng.random();
-    var lin = try ref.synthLinear(a, rnd, 1, in, out, rate, .mcg);
+    var lin = try ref.synthLinear(a, rnd, 1, in, out, rate, p.decOf(cb));
     defer lin.deinit(a);
     var src: Src = .{};
     defer src.deinit();
     const base = "model.layers.1.self_attn.kv_a_proj_with_mqa";
-    try src.linear(base, lin.trellis, lin.suh, lin.svh, in, out, rate.n, true);
-    try src.linear("model.layers.1.self_attn.q_a_proj", lin.trellis, lin.suh, lin.svh, in, out, rate.n, false);
+    try src.linear(base, lin.trellis, lin.suh, lin.svh, in, out, rate.n, cb);
+    try src.linear("model.layers.1.self_attn.q_a_proj", lin.trellis, lin.suh, lin.svh, in, out, rate.n, null);
+    try src.linear("model.layers.1.self_attn.o_proj", lin.trellis, lin.suh, lin.svh, in, out, rate.n, otherOf(cb));
     const source: abi.Source = .{ .ctx = &src, .get = &Src.get, .release = &Src.release };
-    const ctx = loadCtx(&source, s);
+    const ctx = loadCtx(&source, s, cb);
     var w: abi.Weight = .{};
     try testing.expect(p.table.load_tensor(&ctx, .of(base), in, &w).isOk());
     defer p.table.release(&w);
     var nw: abi.Weight = .{};
     const unmarked = p.table.load_tensor(&ctx, .of("model.layers.1.self_attn.q_a_proj"), in, &nw);
     try testing.expect(std.mem.indexOf(u8, unmarked.why.slice(), "Exl3CodebookUnsupported") != null);
+    const mismarked = p.table.load_tensor(&ctx, .of("model.layers.1.self_attn.o_proj"), in, &nw);
+    try testing.expect(std.mem.indexOf(u8, mismarked.why.slice(), "Exl3CodebookMarkerMismatch") != null);
     try testing.expectEqualStrings("MissingWeight", p.table.load_tensor(&ctx, .of("model.layers.1.self_attn.kv_b_proj"), 512, &nw).why.slice());
+    std.debug.print("hy4f quant linear {s} markers: unmarked=\"{s}\" other=\"{s}\"\n", .{ @tagName(cb), unmarked.why.slice(), mismarked.why.slice() });
 
-    var mul1 = lin;
-    mul1.w = try a.alloc(u16, in * out);
-    defer a.free(mul1.w);
-    format.reconstructInner(lin.trellis, in, out, rate, .{ .codebook = .mul1 }, mul1.w);
+    var other = lin;
+    other.w = try a.alloc(u16, in * out);
+    defer a.free(other.w);
+    format.reconstructInner(lin.trellis, in, out, rate, p.decOf(otherOf(cb)), other.w);
     const transformed = try a.alloc(f32, in);
     defer a.free(transformed);
     const inner = try a.alloc(f32, out);
@@ -169,16 +193,16 @@ test "turboexl3_hy4f gpu linear: load_tensor + matmul at kv_a's stored shape (30
         try hostF32(.{ .ctx = y.ctx }, s, got);
         const e = worst(got, want, all[0..rows], out);
         const ok = e <= bar;
-        std.debug.print("hy4f quant linear 3072->640 K6 mcg rows={d} ratio={e:.3} bar={e:.1} {s}\n", .{ rows, e, bar, if (ok) "PASS" else "FAIL" });
+        std.debug.print("hy4f quant linear 3072->640 K6 {s} rows={d} ratio={e:.3} bar={e:.1} {s}\n", .{ @tagName(cb), rows, e, bar, if (ok) "PASS" else "FAIL" });
         if (!ok) failed = true;
         if (rows == 4) {
-            for (0..rows) |r| mul1.row(0, x[r * in ..][0..in], transformed, inner, want[r * out ..][0..out]);
+            for (0..rows) |r| other.row(0, x[r * in ..][0..in], transformed, inner, want[r * out ..][0..out]);
             const red = worst(got, want, all[0..rows], out);
-            std.debug.print("hy4f quant linear red rows=4 vs_mul1_reference={e:.3} bar={e:.1} {s}\n", .{ red, bar, if (red > bar) "PASS" else "FAIL" });
+            std.debug.print("hy4f quant linear red {s} rows=4 vs_{s}_reference={e:.3} bar={e:.1} {s}\n", .{ @tagName(cb), @tagName(otherOf(cb)), red, bar, if (red > bar) "PASS" else "FAIL" });
             if (red <= bar) failed = true;
         }
     }
-    try testing.expect(!failed);
+    return failed;
 }
 
 const width: u32 = 1536;
@@ -186,17 +210,17 @@ const n_experts: u32 = 32;
 const top_k: u32 = 16;
 
 /// Expert e of `b`'s three projections into `src` under `<prefix>.<e>.{gate,up,down}_proj`, the down projection's
-/// trellis width `down_n` (b's own when equal).
-fn putExperts(src: *Src, prefix: []const u8, b: *const ref.Bank, down_t: []const u16, down_n: usize) !void {
+/// trellis width `down_n` (b's own when equal), each with `marker`'s codebook marker.
+fn putExperts(src: *Src, prefix: []const u8, b: *const ref.Bank, down_t: []const u16, down_n: usize, marker: p.config.Codebook) !void {
     const st = b.guStride();
     const dst = (b.inter / 16) * (b.hidden / 16) * down_n;
     for (0..b.experts) |e| {
         var buf: [160]u8 = undefined;
         const h = b.hidden;
         const i = b.inter;
-        try src.linear(try std.fmt.bufPrint(&buf, "{s}.{d}.gate_proj", .{ prefix, e }), b.gate_t[e * st ..][0..st], b.gate_suh[e * h ..][0..h], b.gate_svh[e * i ..][0..i], h, i, b.rate.n, true);
-        try src.linear(try std.fmt.bufPrint(&buf, "{s}.{d}.up_proj", .{ prefix, e }), b.up_t[e * st ..][0..st], b.up_suh[e * h ..][0..h], b.up_svh[e * i ..][0..i], h, i, b.rate.n, true);
-        try src.linear(try std.fmt.bufPrint(&buf, "{s}.{d}.down_proj", .{ prefix, e }), down_t[e * dst ..][0..dst], b.down_suh[e * i ..][0..i], b.down_svh[e * h ..][0..h], i, h, down_n, true);
+        try src.linear(try std.fmt.bufPrint(&buf, "{s}.{d}.gate_proj", .{ prefix, e }), b.gate_t[e * st ..][0..st], b.gate_suh[e * h ..][0..h], b.gate_svh[e * i ..][0..i], h, i, b.rate.n, marker);
+        try src.linear(try std.fmt.bufPrint(&buf, "{s}.{d}.up_proj", .{ prefix, e }), b.up_t[e * st ..][0..st], b.up_suh[e * h ..][0..h], b.up_svh[e * i ..][0..i], h, i, b.rate.n, marker);
+        try src.linear(try std.fmt.bufPrint(&buf, "{s}.{d}.down_proj", .{ prefix, e }), down_t[e * dst ..][0..dst], b.down_suh[e * i ..][0..i], b.down_svh[e * h ..][0..h], i, h, down_n, marker);
     }
     var buf: [160]u8 = undefined;
     const router: [n_experts * 16]f32 = @splat(0);
@@ -209,25 +233,36 @@ fn bankBytes(w: *const abi.Weight) usize {
     return n;
 }
 
-test "turboexl3_hy4f gpu experts: load_bank + swiglu at limit_out 10 (1536 x 1536, top-16, MCG K2) equal turboexl3's clamped reference at decode and prompt rows; the unclamped reference misses; mixed K and a pre-SiLU clamp are refused" {
+test "turboexl3_hy4f gpu experts: load_bank + swiglu at limit_out 10 (1536 x 1536, top-16, K2, MCG and MUL1) equal turboexl3's clamped reference at decode and prompt rows; the unclamped and the other codebook's references miss; mixed K, the other codebook's markers and a pre-SiLU clamp are refused" {
     const s = mlx.mlx_default_gpu_stream_new();
     if (!mlx.streamIsGpu(s)) return error.SkipZigTest;
     defer t3.releaseEngines();
+    defer p.codebook = null;
+    var failed = false;
+    for (codebooks) |cb| failed = (try expertsCase(s, cb)) or failed;
+    try testing.expect(!failed);
+}
+
+fn expertsCase(s: mlx.mlx_stream, cb: p.config.Codebook) !bool {
+    defer t3.releaseEngines();
     const a = gpa;
+    const dec = p.decOf(cb);
     var prng = std.Random.DefaultPrng.init(0x4F4F02);
     const rnd = prng.random();
     var bank = try ref.synthBank(a, rnd, n_experts, width, width, format.Rate.fromK(2));
     defer bank.deinit(a);
     var src: Src = .{};
     defer src.deinit();
-    try putExperts(&src, "model.layers.1.mlp.experts", &bank, bank.down_t, bank.rate.n);
+    try putExperts(&src, "model.layers.1.mlp.experts", &bank, bank.down_t, bank.rate.n, cb);
     // layer 2: the same gate and up, a down projection at K3
     const down3 = try a.alloc(u16, n_experts * (width / 16) * (width / 16) * 48);
     defer a.free(down3);
     for (down3) |*v| v.* = rnd.int(u16);
-    try putExperts(&src, "model.layers.2.mlp.experts", &bank, down3, 48);
+    try putExperts(&src, "model.layers.2.mlp.experts", &bank, down3, 48, cb);
+    // layer 3: the experts marked with the other codebook
+    try putExperts(&src, "model.layers.3.mlp.experts", &bank, bank.down_t, bank.rate.n, otherOf(cb));
     const source: abi.Source = .{ .ctx = &src, .get = &Src.get, .release = &Src.release };
-    const ctx = loadCtx(&source, s);
+    const ctx = loadCtx(&source, s, cb);
     var ws: [3]abi.Weight = @splat(.{});
     defer for (&ws) |*w| p.table.release(w);
     for (&ws, [_][]const u8{ "gate_proj", "up_proj", "down_proj" }) |*w, proj| {
@@ -241,6 +276,8 @@ test "turboexl3_hy4f gpu experts: load_bank + swiglu at limit_out 10 (1536 x 153
     defer for (&w2) |*w| p.table.release(w);
     try testing.expect(p.table.load_bank(&ctx, .of("model.layers.2.mlp.experts.gate_proj"), width, &w2[0]).isOk());
     try testing.expect(std.mem.indexOf(u8, p.table.load_bank(&ctx, .of("model.layers.2.mlp.experts.down_proj"), width, &w2[1]).why.slice(), "Hy4LayerRatesDiffer") != null);
+    var w3: abi.Weight = .{};
+    try testing.expect(std.mem.indexOf(u8, p.table.load_bank(&ctx, .of("model.layers.3.mlp.experts.gate_proj"), width, &w3).why.slice(), "Exl3CodebookMarkerMismatch") != null);
 
     p.routed_limit = 10;
     const rows_n: u32 = 40;
@@ -268,12 +305,15 @@ test "turboexl3_hy4f gpu experts: load_bank + swiglu at limit_out 10 (1536 x 153
     defer a.free(want);
     var hits: ref.Hits = .{};
     for (sample, 0..) |r, i| {
-        const h = try ref.moeRowClampedAt(a, &bank, .mcg, 10, .silu_out, x[r * width ..][0..width], slots[r * top_k ..][0..top_k], scores[r * top_k ..][0..top_k], want[i * width ..][0..width]);
+        const h = try ref.moeRowClampedAt(a, &bank, dec, 10, .silu_out, x[r * width ..][0..width], slots[r * top_k ..][0..top_k], scores[r * top_k ..][0..top_k], want[i * width ..][0..width]);
         hits = .{ .gate = hits.gate + h.gate, .up = hits.up + h.up, .total = hits.total + h.total };
     }
     const plain0 = try a.alloc(f32, width);
     defer a.free(plain0);
-    _ = try ref.moeRowClampedAt(a, &bank, .mcg, 0, .silu_out, x[0..width], slots[0..top_k], scores[0..top_k], plain0);
+    _ = try ref.moeRowClampedAt(a, &bank, dec, 0, .silu_out, x[0..width], slots[0..top_k], scores[0..top_k], plain0);
+    const other0 = try a.alloc(f32, width);
+    defer a.free(other0);
+    _ = try ref.moeRowClampedAt(a, &bank, p.decOf(otherOf(cb)), 10, .silu_out, x[0..width], slots[0..top_k], scores[0..top_k], other0);
     const hit = hits.gate * 100 >= hits.total and hits.up * 100 >= hits.total;
     const got = try a.alloc(f32, rows_n * width);
     defer a.free(got);
@@ -302,12 +342,14 @@ test "turboexl3_hy4f gpu experts: load_bank + swiglu at limit_out 10 (1536 x 153
         var bad: usize = 0;
         for (got[0 .. rows * width]) |g| bad += @intFromBool(!std.math.isFinite(g));
         const ok = hit and bad == 0 and e <= bar;
-        std.debug.print("hy4f quant moe rows={d} path={s} out=bf16 worst_vs_ref={e:.3} bar={e:.1} nonfinite={d} silu_clamped={d}/{d} ups_clamped={d}/{d} {s}\n", .{ rows, if (rows <= 16) "decode" else "prefill", e, bar, bad, hits.gate, hits.total, hits.up, hits.total, if (ok) "PASS" else "FAIL" });
+        std.debug.print("hy4f quant moe {s} K2 rows={d} path={s} out=bf16 worst_vs_ref={e:.3} bar={e:.1} nonfinite={d} silu_clamped={d}/{d} ups_clamped={d}/{d} {s}\n", .{ @tagName(cb), rows, if (rows <= 16) "decode" else "prefill", e, bar, bad, hits.gate, hits.total, hits.up, hits.total, if (ok) "PASS" else "FAIL" });
         if (!ok) failed = true;
         if (rows == 8) {
             const red = ref.compareRounded(got[0..width], plain0, 0x1p-8).max_ratio;
-            std.debug.print("hy4f quant moe red rows=8 row=0 vs_unclamped={e:.3} bar={e:.1} {s}\n", .{ red, bar, if (red > bar) "PASS" else "FAIL" });
-            if (red <= bar) failed = true;
+            const red_cb = ref.compareRounded(got[0..width], other0, 0x1p-8).max_ratio;
+            const red_ok = red > bar and red_cb > bar;
+            std.debug.print("hy4f quant moe red {s} rows=8 row=0 vs_unclamped={e:.3} vs_{s}_reference={e:.3} bar={e:.1} {s}\n", .{ @tagName(cb), red, @tagName(otherOf(cb)), red_cb, bar, if (red_ok) "PASS" else "FAIL" });
+            if (!red_ok) failed = true;
         }
     }
     // the HF reference's form (clamp before the SiLU) and another limit are refused by name
@@ -315,5 +357,5 @@ test "turboexl3_hy4f gpu experts: load_bank + swiglu at limit_out 10 (1536 x 153
     const none: abi.Array = .{ .ctx = ws[0].w.ctx };
     try testing.expect(std.mem.indexOf(u8, p.table.swiglu.?(&ws[0], &ws[1], &ws[2], none, none, none, &.{ .limit = 10 }, .{ .ctx = s.ctx }, &y).why.slice(), "Hy4RoutedClampForm") != null);
     try testing.expect(std.mem.indexOf(u8, p.table.swiglu.?(&ws[0], &ws[1], &ws[2], none, none, none, &.{ .limit_out = 7 }, .{ .ctx = s.ctx }, &y).why.slice(), "Hy4RoutedClamp") != null);
-    try testing.expect(!failed);
+    return failed;
 }

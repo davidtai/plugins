@@ -1,7 +1,8 @@
 //! The plugin's claim, validation and bill, MLX-free. It claims exllamav3's `quantization_config` (`quant_method` exl3,
-//! `codebook` mcg) on a Hy4-flash pack (`model_type` hy_v4_flash); the model plugin `hy4f` runs the forward and reads the
-//! pack's EXL3 linears and resident routed experts through this plugin. The routed SwiGLU's clamp (exllamav3's form,
-//! after the SiLU) comes from `text_config.swiglu_limit`.
+//! `codebook` mcg or mul1) on a Hy4-flash pack (`model_type` hy_v4_flash); the model plugin `hy4f` runs the forward and
+//! reads the pack's EXL3 linears and resident routed experts through this plugin. The codebook is the pack's: every
+//! linear decodes with it and must carry its marker. The routed SwiGLU's clamp (exllamav3's form, after the SiLU) comes
+//! from `text_config.swiglu_limit`.
 
 const std = @import("std");
 const abi = @import("mlx_serve").abi.quant;
@@ -10,13 +11,19 @@ const abi = @import("mlx_serve").abi.quant;
 pub const max_layers = 256;
 pub const max_experts = 4096;
 
-/// Whether the block is exllamav3's (`quant_method` exl3) with the mcg codebook (the Hy4-flash packs' `-cb mcg`).
-pub fn isMcg(block_json: []const u8) bool {
+/// The EXL3 codebooks the plugin serves, by exllamav3's names (`-cb`): mcg (OpensourceWTF/Hy4-flash-exl3's packs) and
+/// mul1 (turboderp/Hy4-flash-exl3's). Each linear of a pack carries its codebook's marker `<base>.<name>` (I32 []).
+pub const Codebook = enum { mcg, mul1 };
+
+/// The codebook of an exllamav3 block (`quant_method` exl3) that names one the plugin serves; null for any other block.
+pub fn codebookOf(block_json: []const u8) ?Codebook {
     const Block = struct { quant_method: []const u8 = "", codebook: []const u8 = "" };
     var buf: [4096]u8 = undefined;
     var fba = std.heap.FixedBufferAllocator.init(&buf);
-    const b = std.json.parseFromSliceLeaky(Block, fba.allocator(), block_json, .{ .ignore_unknown_fields = true }) catch return false;
-    return std.mem.eql(u8, b.quant_method, "exl3") and std.mem.eql(u8, b.codebook, "mcg");
+    const b = std.json.parseFromSliceLeaky(Block, fba.allocator(), block_json, .{ .ignore_unknown_fields = true }) catch return null;
+    if (!std.mem.eql(u8, b.quant_method, "exl3")) return null;
+    for ([_]Codebook{ .mcg, .mul1 }) |cb| if (std.mem.eql(u8, b.codebook, @tagName(cb))) return cb;
+    return null;
 }
 
 /// What the plugin reads from the pack's `text_config`: the routed MoE's geometry (the experts run at the latent width
@@ -85,10 +92,10 @@ pub fn layerRate(widths: [3]u64) ?u32 {
     return @intCast(n / 16);
 }
 
-/// By marker: an mcg exllamav3 block on a Hy4-flash config. The rest of the config is `validate`'s, so a pack this
-/// plugin cannot serve is refused by name, not left to another arch.
+/// By marker: an mcg or mul1 exllamav3 block on a Hy4-flash config. The rest of the config is `validate`'s, so a pack
+/// this plugin cannot serve is refused by name, not left to another arch.
 pub fn claims(block_json: abi.Str, config_json: abi.Str) callconv(.c) abi.Claim {
-    if (!isMcg(block_json.slice())) return .no;
+    if (codebookOf(block_json.slice()) == null) return .no;
     if (hy4Of(config_json.slice())) |_| {} else |e| switch (e) {
         error.Hy4ConfigField, error.Hy4SwigluLimit => {},
         error.Hy4ConfigUnreadable, error.Hy4NotHy4 => return .no,
@@ -98,10 +105,13 @@ pub fn claims(block_json: abi.Str, config_json: abi.Str) callconv(.c) abi.Claim 
 
 pub const PackError = error{Exl3CodebookUnsupported} || ParseError;
 
-/// The pack against what the plugin serves: the mcg codebook, the config's routed geometry and clamp.
-pub fn checkPack(block_json: []const u8, config_json: []const u8) PackError!Hy4 {
-    if (!isMcg(block_json)) return error.Exl3CodebookUnsupported;
-    return hy4Of(config_json);
+/// What `checkPack` reads: the pack's codebook and its config's routed geometry and clamp.
+pub const Pack = struct { codebook: Codebook, hy4: Hy4 };
+
+/// The pack against what the plugin serves: an mcg or mul1 codebook, the config's routed geometry and clamp.
+pub fn checkPack(block_json: []const u8, config_json: []const u8) PackError!Pack {
+    const cb = codebookOf(block_json) orelse return error.Exl3CodebookUnsupported;
+    return .{ .codebook = cb, .hy4 = try hy4Of(config_json) };
 }
 
 pub fn validate(block_json: abi.Str, config_json: abi.Str, dir: *const abi.PackDir) callconv(.c) abi.Verdict {
@@ -134,14 +144,38 @@ pub const fixture_config =
 ;
 pub const fixture_block = "{\"quant_method\": \"exl3\", \"version\": \"1.6.7\", \"bits\": 2.24, \"head_bits\": 6, \"codebook\": \"mcg\"}";
 
-test "turboexl3_hy4f config: claims an mcg exllamav3 block on a Hy4-flash pack by marker and reads its routed geometry; declines every other block or model" {
-    try testing.expectEqual(abi.Claim.by_marker, claims(.of(fixture_block), .of(fixture_config)));
-    try testing.expectEqual(Hy4{ .layers = 42, .routed_hidden = 1536, .inter = 1536, .experts = 512, .top_k = 16, .swiglu_limit = 10 }, try hy4Of(fixture_config));
-    const mul1 = "{\"quant_method\": \"exl3\", \"codebook\": \"mul1\"}";
+/// turboderp/Hy4-flash-exl3's sc_2.00bpw config.json (dc1f8bf9), cut the same way: its quantization_config as published.
+pub const fixture_config_mul1 =
+    \\{"model_type": "hy_v4_flash", "text_config": {"num_hidden_layers": 42, "hidden_size": 3072,
+    \\ "routed_expert_hidden_size": 1536, "moe_intermediate_size": 1536, "n_routed_experts": 512,
+    \\ "num_experts_per_tok": 16, "swiglu_limit": 10.0},
+    \\ "quantization_config": {"quant_method": "exl3", "version": "1.6.7", "bits": 2.14, "head_bits": 4, "calibration": {"rows": 384, "cols": 4096}, "out_scales": "auto", "codebook": "mul1", "vision_bits": 6, "mtp_bits": 2}}
+;
+pub const fixture_block_mul1 = "{\"quant_method\": \"exl3\", \"version\": \"1.6.7\", \"bits\": 2.14, \"head_bits\": 4, \"calibration\": {\"rows\": 384, \"cols\": 4096}, \"out_scales\": \"auto\", \"codebook\": \"mul1\", \"vision_bits\": 6, \"mtp_bits\": 2}";
+
+/// A fixture's config and block by codebook
+pub fn fixtureOf(cb: Codebook) struct { config: []const u8, block: []const u8 } {
+    return switch (cb) {
+        .mcg => .{ .config = fixture_config, .block = fixture_block },
+        .mul1 => .{ .config = fixture_config_mul1, .block = fixture_block_mul1 },
+    };
+}
+
+test "turboexl3_hy4f config: claims an mcg or mul1 exllamav3 block on a Hy4-flash pack by marker and reads its codebook and routed geometry; declines every other block or model" {
+    const hy4: Hy4 = .{ .layers = 42, .routed_hidden = 1536, .inter = 1536, .experts = 512, .top_k = 16, .swiglu_limit = 10 };
+    for ([_]Codebook{ .mcg, .mul1 }) |cb| {
+        const fx = fixtureOf(cb);
+        try testing.expectEqual(abi.Claim.by_marker, claims(.of(fx.block), .of(fx.config)));
+        try testing.expectEqual(Pack{ .codebook = cb, .hy4 = hy4 }, try checkPack(fx.block, fx.config));
+    }
+    try testing.expectEqual(@as(?Codebook, .mul1), codebookOf("{\"quant_method\": \"exl3\", \"codebook\": \"mul1\"}"));
+    const mul2 = "{\"quant_method\": \"exl3\", \"codebook\": \"mul2\"}";
     const other = "{\"model_type\": \"inkling2\", \"text_config\": {}}";
     for ([_][2][]const u8{
-        .{ mul1, fixture_config },
+        .{ mul2, fixture_config },
+        .{ "{\"quant_method\": \"exl3\"}", fixture_config },
         .{ "{\"quant_method\": \"fp8\", \"codebook\": \"mcg\"}", fixture_config },
+        .{ "{\"quant_method\": \"fp8\", \"codebook\": \"mul1\"}", fixture_config_mul1 },
         .{ "{", fixture_config },
         .{ fixture_block, other },
         .{ fixture_block, "{" },
@@ -161,7 +195,8 @@ test "turboexl3_hy4f config: a claimed pack it cannot serve is refused by name; 
     try testing.expectEqualStrings("turboexl3_hy4f: Hy4SwigluLimit", validate(.of(fixture_block), .of(frac), &nd).why.slice());
     const lim = "{\"model_type\": \"hy_v4_flash\", \"text_config\": {\"swiglu_limit\": 10}}";
     try testing.expectEqualStrings("turboexl3_hy4f: Hy4ConfigField", validate(.of(fixture_block), .of(lim), &nd).why.slice());
-    try testing.expectEqualStrings("turboexl3_hy4f: Exl3CodebookUnsupported", validate(.of("{\"quant_method\": \"exl3\", \"codebook\": \"mul1\"}"), .of(fixture_config), &nd).why.slice());
+    try testing.expect(validate(.of(fixture_block_mul1), .of(fixture_config_mul1), &nd).isOk());
+    try testing.expectEqualStrings("turboexl3_hy4f: Exl3CodebookUnsupported", validate(.of("{\"quant_method\": \"exl3\", \"codebook\": \"mul2\"}"), .of(fixture_config), &nd).why.slice());
     try testing.expectEqual(@as(?u32, 1), layerRate(.{ 16, 16, 16 }));
     try testing.expectEqual(@as(?u32, 4), layerRate(.{ 64, 64, 64 }));
     try testing.expectEqual(@as(?u32, null), layerRate(.{ 32, 32, 48 }));

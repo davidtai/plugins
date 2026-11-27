@@ -1,8 +1,10 @@
-//! turboexl3_hy4f: OpensourceWTF/Hy4-flash-exl3's exllamav3 (EXL3, mcg codebook) packs, as a quant plugin. The model
-//! plugin `hy4f` runs the forward (iHC, attention, the indexer, Engram, the router, the shared expert, the head's norm);
-//! this plugin loads the pack's trellis linears and runs them on turboexl3's Metal kernels (`load_tensor`, `matmul`), and
-//! runs the routed experts, resident, with exllamav3's clamped SwiGLU (`load_bank`, `swiglu`: min(silu(g), L) *
-//! clamp(u, -L, L), turboexl3's `silu_out`). No expert streams.
+//! turboexl3_hy4f: Hy4-flash's exllamav3 (EXL3) packs, as a quant plugin: OpensourceWTF/Hy4-flash-exl3's (mcg codebook)
+//! and turboderp/Hy4-flash-exl3's (mul1). The model plugin `hy4f` runs the forward (iHC, attention, the indexer, Engram,
+//! the router, the shared expert, the head's norm); this plugin loads the pack's trellis linears and runs them on
+//! turboexl3's Metal kernels (`load_tensor`, `matmul`), and runs the routed experts, resident, with exllamav3's clamped
+//! SwiGLU (`load_bank`, `swiglu`: min(silu(g), L) * clamp(u, -L, L), turboexl3's `silu_out`). No expert streams. The
+//! pack's codebook (`quantization_config.codebook`) is read once at `open`; every linear must carry its marker, and every
+//! call decodes with it.
 
 const std = @import("std");
 const kit = @import("mlx_serve");
@@ -42,8 +44,17 @@ pub const table = abi.QuantTable{
 const Verdict = abi.Verdict;
 const A = mlx.mlx_array;
 const gpa = std.heap.c_allocator;
-/// The one codebook `validate` admits.
-const dec: t3.format.Decode = .mcg;
+/// The pack's codebook (`config.checkPack` at `open`; the process's one loaded pack): the marker every linear must carry
+/// and the decode of every call. Null before `open`: no linear loads.
+pub var codebook: ?config.Codebook = null;
+
+/// turboexl3's decode of `cb` (the 16-bit window: exllamav3's packs)
+pub fn decOf(cb: config.Codebook) t3.format.Decode {
+    return switch (cb) {
+        .mcg => .mcg,
+        .mul1 => .mul1,
+    };
+}
 const missing = Verdict.refuse(.failed, "MissingWeight");
 const oom = Verdict.refuse(.failed, "turboexl3_hy4f: out of memory");
 const too_long = Verdict.refuse(.failed, "turboexl3_hy4f: a name too long");
@@ -57,7 +68,9 @@ pub var routed_limit: ?u32 = null;
 fn open(ctx: *abi.LoadCtx) callconv(.c) Verdict {
     const h = kit.host.Host.of(ctx.host) catch |e| return Verdict.named(.unsupported, @errorName(e));
     // The pack again (validate's process may not be this one): the codebook, the geometry, the clamp.
-    const c = config.checkPack(ctx.block_json.slice(), ctx.config_json.slice()) catch |e| return Verdict.named(.unsupported, @errorName(e));
+    const pk = config.checkPack(ctx.block_json.slice(), ctx.config_json.slice()) catch |e| return Verdict.named(.unsupported, @errorName(e));
+    const c = pk.hy4;
+    codebook = pk.codebook;
     routed_limit = c.swiglu_limit;
     rates = .{};
     // Kernels from the server's cache, launched through its launcher; MLX's matrix units only where its NAX gate holds.
@@ -77,29 +90,32 @@ fn open(ctx: *abi.LoadCtx) callconv(.c) Verdict {
     cfg.pf_occ = 1;
     t3.configure(cfg) catch |e| return Verdict.named(.failed, @errorName(e));
     t3.hy4f_pg2.serve(true);
-    log.info("[turboexl3_hy4f] resident routed experts: {d} x {d} -> {d}, top-{d}, SwiGLU clamped after the SiLU at {d}\n", .{ c.experts, c.routed_hidden, c.inter, c.top_k, c.swiglu_limit });
+    log.info("[turboexl3_hy4f] codebook {s}; resident routed experts: {d} x {d} -> {d}, top-{d}, SwiGLU clamped after the SiLU at {d}\n", .{ @tagName(pk.codebook), c.experts, c.routed_hidden, c.inter, c.top_k, c.swiglu_limit });
     return .ok;
 }
 
 fn close(_: *abi.LoadCtx) callconv(.c) void {}
 
-/// `<base>.trellis` (I16 [in/16, out/16, 16 K]) beside `<base>.suh` (f16 [in]), `<base>.svh` (f16 [out]) and the mcg
-/// codebook's marker `<base>.mcg` (I32), as exllamav3 stores a linear: every trunk linear (self_attn q_a, q_b,
+/// `<base>.trellis` (I16 [in/16, out/16, 16 K]) beside `<base>.suh` (f16 [in]), `<base>.svh` (f16 [out]) and the pack
+/// codebook's marker (`<base>.mcg` or `<base>.mul1`, I32), as exllamav3 stores a linear: every trunk linear (self_attn q_a, q_b,
 /// kv_a_proj_with_mqa, linear_gate, o_proj; layer 0's mlp gate/up/down; mlp routed_expert_down_proj and
 /// routed_expert_up_proj; mlp shared_experts gate/up/down) and the head `lm_head`. Stored widths, unchanged:
 /// kv_a_proj_with_mqa's output is 640 wide (exllamav3 pads 576 to a multiple of 128; the first 576 are the projection,
 /// `trim_padded_out`), so its `matmul` gives 640 columns and the model keeps [..., 0..576]. A name without the three
-/// arrays is `MissingWeight` (the model then reads a dense one); one without its marker is refused by name.
+/// arrays is `MissingWeight` (the model then reads a dense one); one whose marker is not the pack's is refused by name
+/// (`markerVerdict`).
 fn loadTensor(ctx: *const abi.LoadCtx, name: abi.Str, in_dim: u32, out: *abi.Weight) callconv(.c) Verdict {
     const p = (partsOf(ctx, name.slice()) catch return too_long) orelse return missing;
     if (!shaped(p, in_dim)) return not_shaped;
-    if (!hasMcg(ctx, name.slice())) return not_mcg;
+    if (markerVerdict(ctx, name.slice())) |v| return v;
     out.* = .{ .w = share(p[0]), .scales = share(p[1]), .biases = share(p[2]) };
     return .ok;
 }
 
 const not_shaped = Verdict.refuse(.unsupported, "turboexl3_hy4f: not an EXL3 linear of the expected input width (trellis [in/16, out/16, n], suh f16 [in], svh f16 [out])");
-const not_mcg = Verdict.refuse(.unsupported, "turboexl3_hy4f: Exl3CodebookUnsupported (a linear without its mcg marker)");
+const no_marker = Verdict.refuse(.unsupported, "turboexl3_hy4f: Exl3CodebookUnsupported (a linear without a codebook marker this plugin serves)");
+const marker_mismatch = Verdict.refuse(.unsupported, "turboexl3_hy4f: Exl3CodebookMarkerMismatch (a linear's codebook marker is not the config's quantization_config.codebook)");
+const before_open = Verdict.refuse(.failed, "turboexl3_hy4f: Exl3CodebookUnread (a linear loaded before open read the pack's codebook)");
 const rates_differ = Verdict.refuse(.unsupported, "turboexl3_hy4f: Hy4LayerRatesDiffer (the layer's gate, up and down projections are not at one whole K)");
 
 /// `p` (trellis, suh, svh) as exllamav3 stores a linear of `in_dim` inputs (0: any).
@@ -112,11 +128,20 @@ fn shaped(p: [3]A, in_dim: u32) bool {
     return mlx.mlx_array_dtype(p[1]) == .float16 and mlx.mlx_array_dtype(p[2]) == .float16;
 }
 
-/// Whether the source holds `<base>.mcg` (exllamav3's marker of the mcg codebook; a mul1 linear holds `<base>.mul1`).
-fn hasMcg(ctx: *const abi.LoadCtx, base: []const u8) bool {
+/// Whether the source holds `<base>.<cb>` (exllamav3's marker of codebook `cb`: `<base>.mcg`, `<base>.mul1`).
+fn hasMarker(ctx: *const abi.LoadCtx, base: []const u8, cb: config.Codebook) bool {
     var buf: [192]u8 = undefined;
-    const n = std.fmt.bufPrint(&buf, "{s}.mcg", .{base}) catch return false;
+    const n = std.fmt.bufPrint(&buf, "{s}.{s}", .{ base, @tagName(cb) }) catch return false;
     return ctx.source.tensor(n).ctx != null;
+}
+
+/// `base`'s codebook marker against the pack's (`codebook`, read at `open`): null where the linear carries the pack's
+/// marker alone; refused by name where it carries another served codebook's (`Exl3CodebookMarkerMismatch`, both
+/// markers included) or none (`Exl3CodebookUnsupported`), or before `open`.
+fn markerVerdict(ctx: *const abi.LoadCtx, base: []const u8) ?Verdict {
+    const cb = codebook orelse return before_open;
+    for ([_]config.Codebook{ .mcg, .mul1 }) |o| if (o != cb and hasMarker(ctx, base, o)) return marker_mismatch;
+    return if (hasMarker(ctx, base, cb)) null else no_marker;
 }
 
 /// Each layer's routed rate as its first `load_bank` found it (by the experts' prefix), so the layer's other two
@@ -142,7 +167,7 @@ var rates: Rates = .{};
 /// The routed experts `<prefix>.<proj>` (the model asks `model.layers.L.mlp.experts.{gate,up,down}_proj` through
 /// `outside_model.Load.experts`) as one resident bank: the pack's per-expert linears `<prefix>.<e>.<proj>`, e = 0 until
 /// the first missing one, stacked on a new first axis, the trellis viewed as u16 (the same bits). Every expert must carry
-/// its mcg marker, the count must be the experts the layer's router scores (`<layer>.mlp.gate.weight` [E, hidden]), and
+/// the pack's codebook marker, the count must be the experts the layer's router scores (`<layer>.mlp.gate.weight` [E, hidden]), and
 /// the layer's three projections must share one whole K (turboexl3 runs a bank at one rate). Each expert's arrays are
 /// dropped from the source once stacked, so the experts are resident once.
 fn loadBank(ctx: *const abi.LoadCtx, name: abi.Str, in_dim: u32, out: *abi.Weight) callconv(.c) Verdict {
@@ -157,7 +182,7 @@ fn loadBank(ctx: *const abi.LoadCtx, name: abi.Str, in_dim: u32, out: *abi.Weigh
         const each = std.fmt.bufPrint(&buf, "{s}.{d}{s}", .{ prefix, count, suffix }) catch return too_long;
         const p = (partsOf(ctx, each) catch return too_long) orelse break;
         if (!shaped(p, in_dim)) return not_shaped;
-        if (!hasMcg(ctx, each)) return not_mcg;
+        if (markerVerdict(ctx, each)) |v| return v;
         const n: u32 = @intCast(mlx.getShape(p[0])[2]);
         if (count == 0) n0 = n;
         if (n != n0) return rates_differ;
@@ -265,7 +290,8 @@ fn projOf(w: *const abi.Weight) t3.Proj {
 /// y [..., out] in x's dtype at the stored output width.
 fn matmul(w: *const abi.Weight, x: abi.Array, s: abi.Stream, out: *abi.Array) callconv(.c) Verdict {
     const st: mlx.mlx_stream = .{ .ctx = s.ctx };
-    const y = t3.linear(st, arr(x), arr(w.w), arr(w.scales), arr(w.biases), dec) catch |e| return Verdict.named(.failed, @errorName(e));
+    const cb = codebook orelse return before_open;
+    const y = t3.linear(st, arr(x), arr(w.w), arr(w.scales), arr(w.biases), decOf(cb)) catch |e| return Verdict.named(.failed, @errorName(e));
     out.* = .{ .ctx = y.ctx };
     return .ok;
 }
@@ -284,10 +310,11 @@ fn swiglu(gate: *const abi.Weight, up: *const abi.Weight, down: *const abi.Weigh
     if (inds.ctx == null) return Verdict.refuse(.unsupported, "turboexl3_hy4f: a dense SwiGLU runs the caller's chain");
     if (opts.limit != 0) return Verdict.refuse(.unsupported, "turboexl3_hy4f: Hy4RoutedClampForm (Hy4's routed SwiGLU clamps after the SiLU: Swiglu.limit_out, not Swiglu.limit)");
     const lim = routed_limit orelse return Verdict.refuse(.failed, "turboexl3_hy4f: Hy4SwigluLimit (swiglu before open read the pack's swiglu_limit)");
+    const cb = codebook orelse return before_open;
     if (limitOut(opts) != @as(f32, @floatFromInt(lim))) return Verdict.refuse(.unsupported, "turboexl3_hy4f: Hy4RoutedClamp (the call's post-SiLU limit is not the pack's swiglu_limit)");
     const bank: t3.Bank = .{ .gate = projOf(gate), .up = projOf(up), .down = projOf(down) };
     const st: mlx.mlx_stream = .{ .ctx = s.ctx };
-    const y = t3.moeSwiglu(st, arr(x), bank, arr(inds), arr(scores), dec, lim, .silu_out) catch |e| return Verdict.named(.failed, @errorName(e));
+    const y = t3.moeSwiglu(st, arr(x), bank, arr(inds), arr(scores), decOf(cb), lim, .silu_out) catch |e| return Verdict.named(.failed, @errorName(e));
     out.* = .{ .ctx = y.ctx };
     return .ok;
 }
@@ -297,11 +324,12 @@ fn limitOut(opts: *const abi.Swiglu) f32 {
     return if (opts.size >= @offsetOf(abi.Swiglu, "limit_out") + @sizeOf(f32)) opts.limit_out else 0;
 }
 
-/// The kit's conformance run: the 2.25bpw pack's config, cut to the fields this plugin reads, claimed and validated.
+/// The kit's conformance run: turboderp's sc_2.00bpw pack's config (mul1), cut to the fields this plugin reads, claimed
+/// and validated (the mcg packs' are the MLX-free tests' and the GPU tests').
 pub fn conformanceFixture(a: std.mem.Allocator) !kit.sdk.fixture.Fixture {
     _ = a;
     return .{
-        .files = &.{.{ .name = "config.json", .bytes = config.fixture_config }},
-        .block = config.fixture_block,
+        .files = &.{.{ .name = "config.json", .bytes = config.fixture_config_mul1 }},
+        .block = config.fixture_block_mul1,
     };
 }
