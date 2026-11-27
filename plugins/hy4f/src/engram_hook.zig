@@ -102,8 +102,8 @@ pub fn setHistory(cops: *const abi.CacheOps, cache: abi.Handle, prev: []const u3
 
 /// The Engram of the pack at `ctx`, or null when its config has no Engram layers. `opts`: the update's kernels
 /// (`layer.Engram.open`); `ahead`: the next chunk's read-ahead (`Config.engram_ahead`), which `adopt` (the read-ahead
-/// built on the helper thread) needs, left off without it; `scales0`: the first Engram layer's row scales held in RAM.
-pub fn open(ctx: *const abi.LoadCtx, s: ops.Stream, opts: engram.Opts, ahead: bool, adopt: bool, scales0: bool) !?*engram.Engram {
+/// built on the helper thread) needs, left off without it.
+pub fn open(ctx: *const abi.LoadCtx, s: ops.Stream, opts: engram.Opts, ahead: bool, adopt: bool) !?*engram.Engram {
     const gpa = std.heap.c_allocator;
     const buf = try gpa.alloc(u8, 1 << 20);
     defer gpa.free(buf);
@@ -111,6 +111,6 @@ pub fn open(ctx: *const abi.LoadCtx, s: ops.Stream, opts: engram.Opts, ahead: bo
     const json = ctx.dir.readFile("config.json", buf, &why) orelse return error.Hy4fConfigUnreadable;
     const cfg = (try engram.Config.parse(gpa, json)) orelse return null;
     const src = ctx.weights orelse return error.UnsupportedWeightSource;
-    const pool: engram.store.Options = .{ .adopt = adopt and ahead, .scales0 = scales0 };
+    const pool: engram.store.Options = .{ .adopt = adopt and ahead };
     return try engram.Engram.open(gpa, ctx.model_dir.slice(), &cfg, src, s, opts, pool);
 }

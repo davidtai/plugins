@@ -157,7 +157,7 @@ fn keepKey(_: *const abi.Parsed, key: abi.Str) callconv(.c) bool {
 
 /// The resident bytes of the load the engine will make on a `kind` stream (`config.residentFor`) over the engine's walk
 /// of the pack's stored tensors (`tensors`, `config.storedOf`): the tensors the load keeps, its copies in place of those
-/// it frees, the Engram's 256 MiB LRU and held row scales, the drafter's.
+/// it frees, the Engram's 256 MiB LRU, the drafter's.
 fn residentBytesOf(p: *const abi.Parsed, _: abi.Str, kind: abi.StreamKind, tensors: *const abi.TensorVisitor, out: *u64) callconv(.c) Verdict {
     const c = config.of(p);
     const s = switch (config.storedOf(c, tensors)) {

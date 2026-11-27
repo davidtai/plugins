@@ -1,9 +1,9 @@
-//! The Engram row cache: a fixed number of slots of one row each (its fp8 codes and its f32 scale), found by key
+//! The Engram row cache: a fixed number of slots of one row each (its 98 bytes: trellis.zig), found by key
 //! (table index << 32 | row) through chained buckets and ordered by use in a list (head: the most recent). A full
 //! cache evicts its least recently used row. Not thread-safe: `store.zig` holds its mutex around every call.
 //! copied_from: src/plugins/deepseek_v41/decode/engram_decode.zig@c60de411 (Lru 81-225)
-//! Edits: a row is `wlen` code bytes and one f32 scale (no biases); the arrays come from the caller's allocator; `put`
-//! returns whether it evicted; `get` copies out the codes and returns the scale; `contains` (no touch) for the tests.
+//! Edits: a row is `row` bytes (no biases); the arrays come from the caller's allocator; `put` returns whether it
+//! evicted; `get` copies out the row; `contains` (no touch) for the tests.
 
 const std = @import("std");
 
@@ -11,8 +11,7 @@ const nil: u32 = std.math.maxInt(u32);
 
 pub const Lru = struct {
     gpa: std.mem.Allocator,
-    wlen: usize,
-    /// Bytes a slot's data holds: the codes then the scale's 4 bytes.
+    /// Bytes a slot's data holds: one row.
     row: usize,
     cap: u32,
     used: u32 = 0,
@@ -29,11 +28,10 @@ pub const Lru = struct {
     /// Bytes one slot costs beside its row: key 8, chain 4, list 8, and up to 8 of buckets.
     pub const overhead = 28;
 
-    /// As many slots of `wlen + 4` B as fit `budget` B with their index; refuses a budget under two rows.
-    pub fn init(gpa: std.mem.Allocator, budget: u64, wlen: usize) !Lru {
-        const row = wlen + 4;
+    /// As many slots of `row` B as fit `budget` B with their index; refuses a budget under two rows.
+    pub fn init(gpa: std.mem.Allocator, budget: u64, row: usize) !Lru {
         const n64 = budget / (row + overhead);
-        if (wlen == 0 or n64 < 2) return error.EngramLruSetting;
+        if (row == 0 or n64 < 2) return error.EngramLruSetting;
         const n: u32 = @intCast(@min(n64, nil - 1));
         var nb: u64 = 2;
         var bits: u6 = 1;
@@ -55,7 +53,6 @@ pub const Lru = struct {
         @memset(buckets, nil);
         return .{
             .gpa = gpa,
-            .wlen = wlen,
             .row = row,
             .cap = n,
             .keys = keys,
@@ -125,7 +122,7 @@ pub const Lru = struct {
 
     /// Row `key` in: a key already held is only made the most recent (its bytes are the table's either way), a new one
     /// takes a free slot or the least recently used one's. True when a row was evicted for it.
-    pub fn put(l: *Lru, key: u64, w: []const u8, scale: f32) bool {
+    pub fn put(l: *Lru, key: u64, w: []const u8) bool {
         if (l.find(key)) |x| {
             l.touch(x);
             return false;
@@ -146,27 +143,23 @@ pub const Lru = struct {
         l.hnext[x] = l.buckets[bk];
         l.buckets[bk] = x;
         l.pushFront(x);
-        const d = l.data[@as(usize, x) * l.row ..][0..l.row];
-        @memcpy(d[0..l.wlen], w);
-        std.mem.writeInt(u32, d[l.wlen..][0..4], @bitCast(scale), .little);
+        @memcpy(l.data[@as(usize, x) * l.row ..][0..l.row], w);
         return evicted;
     }
 
-    /// Row `key`'s codes copied into `w` and its scale, when held (it becomes the most recent).
-    pub fn get(l: *Lru, key: u64, w: []u8) ?f32 {
-        const x = l.find(key) orelse return null;
+    /// Row `key` copied into `w`, when held (it becomes the most recent). Whether it was held.
+    pub fn get(l: *Lru, key: u64, w: []u8) bool {
+        const x = l.find(key) orelse return false;
         l.touch(x);
-        const d = l.data[@as(usize, x) * l.row ..][0..l.row];
-        @memcpy(w, d[0..l.wlen]);
-        return @bitCast(std.mem.readInt(u32, d[l.wlen..][0..4], .little));
+        @memcpy(w, l.data[@as(usize, x) * l.row ..][0..l.row]);
+        return true;
     }
 
-    /// `get` without the touch: row `key`'s codes into `w` and its scale, when held; the order of use is unchanged.
-    pub fn peek(l: *const Lru, key: u64, w: []u8) ?f32 {
-        const x = l.find(key) orelse return null;
-        const d = l.data[@as(usize, x) * l.row ..][0..l.row];
-        @memcpy(w, d[0..l.wlen]);
-        return @bitCast(std.mem.readInt(u32, d[l.wlen..][0..4], .little));
+    /// `get` without the touch: row `key` into `w`, when held; the order of use is unchanged.
+    pub fn peek(l: *const Lru, key: u64, w: []u8) bool {
+        const x = l.find(key) orelse return false;
+        @memcpy(w, l.data[@as(usize, x) * l.row ..][0..l.row]);
+        return true;
     }
 
     /// `get`'s touch alone: row `key`, when held, becomes the most recent. Whether it was held.
@@ -226,7 +219,7 @@ fn rowBytes(k: u64, w: []u8) void {
 test "hy4f engram lru: eviction order, hits and bytes follow an LRU model over random use" {
     const wlen = 12;
     // 5 slots: budget for exactly 5 rows with their index.
-    var l = try Lru.init(testing.allocator, 5 * (wlen + 4 + Lru.overhead), wlen);
+    var l = try Lru.init(testing.allocator, 5 * (wlen + Lru.overhead), wlen);
     defer l.deinit();
     try testing.expectEqual(@as(u32, 5), l.cap);
     var m: Model = .{ .cap = 5 };
@@ -245,15 +238,14 @@ test "hy4f engram lru: eviction order, hits and bytes follow an LRU model over r
             const got = l.get(k, &w);
             const held = m.touch(k);
             fifo_differs = fifo_differs or (fifo.touch(k) != held);
-            try testing.expectEqual(held, got != null);
-            if (got) |s| {
+            try testing.expectEqual(held, got);
+            if (got) {
                 rowBytes(k, &want);
                 try testing.expectEqualSlices(u8, &want, &w);
-                try testing.expectEqual(@as(f32, @floatFromInt(k % 1000)), s);
             }
         } else {
             rowBytes(k, &w);
-            const ev = l.put(k, &w, @floatFromInt(k % 1000));
+            const ev = l.put(k, &w);
             try testing.expectEqual(m.put(k), ev);
             fifo_differs = fifo_differs or (fifo.put(k) != ev);
             if (ev) evictions += 1;
@@ -266,40 +258,41 @@ test "hy4f engram lru: eviction order, hits and bytes follow an LRU model over r
 }
 
 test "hy4f engram lru: touching a row saves it from the next eviction" {
-    var l = try Lru.init(testing.allocator, 3 * (4 + 4 + Lru.overhead), 4);
+    var l = try Lru.init(testing.allocator, 3 * (4 + Lru.overhead), 4);
     defer l.deinit();
     const w = [_]u8{ 1, 2, 3, 4 };
     var o: [4]u8 = undefined;
-    try testing.expect(!l.put(1, &w, 1));
-    try testing.expect(!l.put(2, &w, 2));
-    try testing.expect(!l.put(3, &w, 3));
-    try testing.expect(l.get(1, &o) != null); // 1 most recent: order 1, 3, 2
-    try testing.expect(l.put(4, &w, 4)); // evicts 2
+    try testing.expect(!l.put(1, &w));
+    try testing.expect(!l.put(2, &w));
+    try testing.expect(!l.put(3, &w));
+    try testing.expect(l.get(1, &o)); // 1 most recent: order 1, 3, 2
+    try testing.expect(l.put(4, &w)); // evicts 2
     try testing.expect(!l.contains(2));
     try testing.expect(l.contains(1) and l.contains(3) and l.contains(4));
-    try testing.expect(!l.put(3, &w, 3)); // held: no eviction; order 3, 4, 1
-    try testing.expect(l.put(5, &w, 5)); // evicts 1
+    try testing.expect(!l.put(3, &w)); // held: no eviction; order 3, 4, 1
+    try testing.expect(l.put(5, &w)); // evicts 1
     try testing.expect(!l.contains(1));
     try testing.expectError(error.EngramLruSetting, Lru.init(testing.allocator, 10, 4));
 }
 
 test "hy4f engram lru: peek copies a held row and leaves the order of use; touchKey is get's touch" {
-    var l = try Lru.init(testing.allocator, 3 * (4 + 4 + Lru.overhead), 4);
+    var l = try Lru.init(testing.allocator, 3 * (4 + Lru.overhead), 4);
     defer l.deinit();
     const w = [_]u8{ 1, 2, 3, 4 };
+    const w1 = [_]u8{ 9, 8, 7, 6 };
     var o: [4]u8 = undefined;
-    try testing.expect(!l.put(1, &w, 1.5));
-    try testing.expect(!l.put(2, &w, 2));
-    try testing.expect(!l.put(3, &w, 3));
-    try testing.expectEqual(@as(?f32, 1.5), l.peek(1, &o));
-    try testing.expectEqualSlices(u8, &w, &o);
-    try testing.expect(l.peek(9, &o) == null);
+    try testing.expect(!l.put(1, &w1));
+    try testing.expect(!l.put(2, &w));
+    try testing.expect(!l.put(3, &w));
+    try testing.expect(l.peek(1, &o));
+    try testing.expectEqualSlices(u8, &w1, &o);
+    try testing.expect(!l.peek(9, &o));
     // 1 is still the least recent: the next put evicts it
-    try testing.expect(l.put(4, &w, 4));
+    try testing.expect(l.put(4, &w));
     try testing.expect(!l.contains(1));
     // touchKey makes 2 the most recent: the next put evicts 3
     try testing.expect(l.touchKey(2));
     try testing.expect(!l.touchKey(1));
-    try testing.expect(l.put(5, &w, 5));
+    try testing.expect(l.put(5, &w));
     try testing.expect(!l.contains(3) and l.contains(2));
 }

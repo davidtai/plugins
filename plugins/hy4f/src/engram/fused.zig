@@ -1,12 +1,13 @@
-//! An Engram layer's update on the plugin's kernels, in place of `layer.applyRows`' MLX op chain (about 51 launches),
-//! bit for bit that chain's output on the served path:
+//! An Engram layer's update on the plugin's kernels, in place of `layer.applyRows`' op chain (the prologue, then about
+//! 45 MLX launches), bit for bit that chain's output on the served path:
 //! - `update` (`Opts.gemv`, decode and verify rows: 1 ..= 6 tokens): three launches;
 //! - `prompt` (`Opts.pf`, prompt rows: 7 tokens and more): the prologue, MLX's own two matmuls (its
 //!   `linear`'s, on the f32 copies or on the joined bf16 weight's slices widened in the call) and the epilogue.
 //! The launches:
-//! - the prologue (kernels/engram_pro.metal): the rows' fp8 decode, scale and bf16 round trip, the gather by slot and
-//!   the per-head RMSNorm * n_head, its sum of squares MLX's own row sum in MLX's order, to the lookup's embedding
-//!   `[T, E]` f32;
+//! - the prologue (kernels/engram_pro.metal; every path's, the op chain's too, `embedding`): the gather by slot, each
+//!   row's trellis decode in registers (trellis.zig: the mul1 codebook, the row scale and its hash head's bias, fp16 as
+//!   exllamav3's `ngram_dequant`) and the per-head RMSNorm * n_head, its sum of squares MLX's own row sum in MLX's order,
+//!   to the lookup's embedding `[T, E]` f32;
 //! - `update`'s projections, the H key projections and the value projection as one bf16 weight `[(H + 1) D, E]` as
 //!   stored, on the kernel MLX's f32 matmul takes for that shape with only the weight load changed (each bf16 widened
 //!   in the fragment or row load to the f32 MLX's f32 copy holds): at 1 row MLX's f32 gemv (kernels/engram_gemv1.metal),
@@ -16,9 +17,11 @@
 //!   update of the streams, each sum MLX's row sum in MLX's order, each elementwise step MLX's op.
 //! Each sum's order is MLX's at any row count (its row kernels at fewer and at 32 rows and more keep one per-row order),
 //! so the prologue and epilogue serve both. The proofs (engram/gpu_test.zig, src/engram_gemv_test.zig) hold 0 differing
-//! words against both switches off at Hy4's geometry and the proof pack's, with TF32 off and on (gpu-test-tf32). Casts
-//! left on the path: `update`'s none (the bf16 weights widen in registers; the rows' bf16 round trip is the model's);
-//! `prompt`'s the joined weight's widening under `Opts.gemv` (MLX's f32 matmul reads f32), none on the copies.
+//! words against both switches off at Hy4's geometry and the proof pack's, with TF32 off and on (gpu-test-tf32); the
+//! prologue's decode is held against the host decode (trellis.zig) and exllamav3's CUDA output, and its head norm
+//! against MLX's ops on the decoded rows (`decoded`). Standalone dequant, requant or casts left on the path: none for
+//! the rows (decoded in the prologue's registers); `update`'s none (the bf16 weights widen in registers); `prompt`'s
+//! the joined weight's widening under `Opts.gemv` (MLX's f32 matmul reads f32), none on the copies.
 
 const std = @import("std");
 const kit = @import("mlx_serve");
@@ -27,6 +30,7 @@ const ops = kit.mlx_ops;
 const hc = @import("../hc.zig");
 const kernelSource = @import("../kernels.zig").source;
 const store_mod = @import("store.zig");
+const trellis = @import("trellis.zig");
 
 const Array = ops.Array;
 const Graph = ops.Graph;
@@ -35,11 +39,12 @@ const Graph = ops.Graph;
 pub const max_rows: u32 = 6;
 
 /// The planted defects the tests must catch: each moves words off MLX's. A sum in another order (the prologue's head
-/// norms, the epilogue's row sums, the gemv's products: four reads added last to first), the NAX GEMM's K in two halves
-/// accumulated apart, the epilogue's 128-bit stream load with two lanes swapped (`epi_vec`: only rows of more than 64
-/// take that load); and the load seeing every joined weight as not 16-byte aligned (`layer.Engram.openWith`'s
-/// fallback). Never set outside the tests.
-pub const Fault = enum { none, pro_order, epi_order, epi_vec, gemv_order, nax_k_split, misaligned };
+/// norms, the epilogue's row sums, the gemv's products: four reads added last to first), the prologue's decode without
+/// the tail bite (`pro_wrap`: element 0's previous symbol read as 0) or with the next head's bias (`pro_head`), the NAX
+/// GEMM's K in two halves accumulated apart, the epilogue's 128-bit stream load with two lanes swapped (`epi_vec`: only
+/// rows of more than 64 take that load); and the load seeing every joined weight as not 16-byte aligned
+/// (`layer.Engram.openWith`'s fallback). Never set outside the tests.
+pub const Fault = enum { none, pro_order, pro_wrap, pro_head, epi_order, epi_vec, gemv_order, nax_k_split, misaligned };
 pub var fault: Fault = .none;
 
 /// Kernel launches so far (the prologue, the projections, the epilogue); the tests count them.
@@ -60,8 +65,8 @@ pub const Proj = union(enum) {
 };
 
 /// The small tensors the prologue and epilogue read, f32 as the load keeps them: `n_head` `[N, hd]`, `n_key`,
-/// `n_query`, `scales` `[H, D]`, `gamma` `[D]`, `lut` `[256]` (the e4m3 code values).
-pub const Small = struct { n_head: Array, n_key: Array, n_query: Array, scales: Array, gamma: Array, lut: Array };
+/// `n_query`, `scales` `[H, D]`, `gamma` `[D]`; and `bias` `[N, hd]` f16, the table's head biases as stored.
+pub const Small = struct { n_head: Array, bias: Array, n_key: Array, n_query: Array, scales: Array, gamma: Array };
 
 /// The geometry: N heads of `hd`, H streams of D.
 pub const Geo = struct { n: c_int, hd: c_int, d: c_int, h: c_int };
@@ -183,10 +188,10 @@ var epi_kernel: ?hc.Kernel = null;
 var nax_kernel: ?hc.Kernel = null;
 var gemv1_kernel: ?hc.Kernel = null;
 
-/// Whether the kernels take `streams` (`[..., T, H, D]` of f32, bf16 or f16) of `geo`: the prologue's head dim at most
-/// 512 and both grids within an int.
+/// Whether the kernels take `streams` (`[..., T, H, D]` of f32, bf16 or f16) of `geo`: the table's rows of 96 (the
+/// prologue's one width) and both grids within an int.
 fn takesShape(tokens: u32, streams: Array, geo: Geo) bool {
-    if (tokens == 0 or geo.hd > 512) return false;
+    if (tokens == 0 or geo.hd != trellis.row_dim) return false;
     const t: u64 = tokens;
     if (t * @as(u64, @intCast(geo.n)) * 32 > std.math.maxInt(c_int)) return false;
     if (t * @as(u64, @intCast(geo.h)) * @as(u64, @intCast(epiThreads(geo.d))) > std.math.maxInt(c_int)) return false;
@@ -266,30 +271,61 @@ fn mlxProject(c: *Graph, emb: Array, w_k: Array, w_v: Array, geo: Geo) !Y {
     return .{ .k = yk, .v = yv, .k_ld = geo.h * geo.d, .v_ld = geo.d, .v_off = 0 };
 }
 
-/// The batch's rows of the layer and the kernels' constants as arrays in `c`.
-const Rows = struct { codes: Array, scales: Array, slot: Array, keep: Array, consts: Array };
+/// The batch's rows of the layer and the kernels' constants as arrays in `c`: `rows` uint16 `[U, 49]` as the table
+/// holds them, `heads` uint8 `[U]`, `slot` uint32 `[T N]`, `keep` f32 `[T]`.
+const Rows = struct { rows: Array, heads: Array, slot: Array, keep: Array, consts: Array };
 
 fn rowsOf(c: *Graph, geo: Geo, eps: f32, gate_floor: f32, T: c_int, lr: *const store_mod.LayerRows, keep: []const f32) !Rows {
     const U: c_int = @intCast(lr.uniq.len);
     const cv = consts(geo.hd, geo.d, eps, gate_floor);
     return .{
-        .codes = try c.adopt(mlx.mlx_array_new_data(lr.codes.ptr, &[_]c_int{ U, geo.hd }, 2, .uint8)),
-        .scales = try c.adopt(mlx.mlx_array_new_data(lr.scales.ptr, &[_]c_int{U}, 1, .float32)),
+        .rows = try c.adopt(mlx.mlx_array_new_data(lr.rows.ptr, &[_]c_int{ U, trellis.words }, 2, .uint16)),
+        .heads = try c.adopt(mlx.mlx_array_new_data(lr.heads.ptr, &[_]c_int{U}, 1, .uint8)),
         .slot = try c.adopt(mlx.mlx_array_new_data(lr.slot.ptr, &[_]c_int{T * geo.n}, 1, .uint32)),
         .keep = try c.adopt(mlx.mlx_array_new_data(keep.ptr, &[_]c_int{T}, 1, .float32)),
         .consts = try c.fromSlice(f32, &cv, &.{cv.len}),
     };
 }
 
-/// The prologue: the lookup's embedding `[T, E]` f32.
-fn prologue(c: *Graph, r: Rows, sm: Small, geo: Geo, T: c_int) !Array {
-    const pk = try hc.kernel(&pro_kernel, "hy4_engram_pro", &.{ "codes", "scales", "slot", "lut", "n_head", "consts" }, &.{"emb"}, PRO_SOURCE, HEADER);
+/// The prologue's two outputs: the lookup's embedding (`.emb`, f32 `[T, E]`), or the decoded rows themselves (`.rows`,
+/// f16 `[T N, hd]`: the tests' view of the decode).
+const ProMode = enum(c_int) { emb = 0, rows = 1 };
+
+fn prologue(c: *Graph, r: Rows, sm: Small, geo: Geo, T: c_int, mode: ProMode) !Array {
+    const pk = try hc.kernel(&pro_kernel, "hy4_engram_pro", &.{ "rows", "heads", "slot", "bias", "n_head", "consts" }, &.{"emb"}, PRO_SOURCE, HEADER);
     var emb: [1]Array = undefined;
-    const emb_sh = [_]c_int{ T, geo.n * geo.hd };
-    const pro_ints = [_]hc.IntArg{ .{ "N", geo.n }, .{ "HD", geo.hd }, .{ "FAULT", @intFromBool(fault == .pro_order) } };
-    try hc.launch(c, pk, &.{ r.codes, r.scales, r.slot, sm.lut, sm.n_head, r.consts }, &.{.{ .shape = &emb_sh, .dt = .float32 }}, .{ T * geo.n * 32, 1, 1 }, .{ 32, 1, 1 }, &.{}, &pro_ints, &emb);
+    const emb_sh = if (mode == .emb) [_]c_int{ T, geo.n * geo.hd } else [_]c_int{ T * geo.n, geo.hd };
+    const flt: c_int = switch (fault) {
+        .pro_order => 1,
+        .pro_wrap => 2,
+        .pro_head => 3,
+        else => 0,
+    };
+    const pro_ints = [_]hc.IntArg{ .{ "N", geo.n }, .{ "MODE", @intFromEnum(mode) }, .{ "FAULT", flt } };
+    const dt: ops.Dtype = if (mode == .emb) .float32 else .float16;
+    try hc.launch(c, pk, &.{ r.rows, r.heads, r.slot, sm.bias, sm.n_head, r.consts }, &.{.{ .shape = &emb_sh, .dt = dt }}, .{ T * geo.n * 32, 1, 1 }, .{ 32, 1, 1 }, &.{}, &pro_ints, &emb);
     _ = launches.fetchAdd(1, .monotonic);
     return emb[0];
+}
+
+/// The lookup's embedding `[T, E]` f32 of the layer's rows `lr` (the prologue alone): `layer.applyRows`' op chain
+/// starts from it.
+pub fn embedding(g: *Graph, sm: Small, geo: Geo, eps: f32, gate_floor: f32, tokens: u32, lr: *const store_mod.LayerRows, keep: []const f32) !Array {
+    const T: c_int = @intCast(tokens);
+    var c = g.scope();
+    defer c.deinit();
+    const r = try rowsOf(&c, geo, eps, gate_floor, T, lr, keep);
+    return g.keep(try prologue(&c, r, sm, geo, T, .emb));
+}
+
+/// The layer's rows `lr` as the prologue decodes them, f16 `[T N, hd]` (row t N + n: token t's row of head n): the
+/// tests' view of the decode, which the served path never writes out.
+pub fn decoded(g: *Graph, sm: Small, geo: Geo, tokens: u32, lr: *const store_mod.LayerRows, keep: []const f32) !Array {
+    const T: c_int = @intCast(tokens);
+    var c = g.scope();
+    defer c.deinit();
+    const r = try rowsOf(&c, geo, 0, 0, T, lr, keep);
+    return g.keep(try prologue(&c, r, sm, geo, T, .rows));
 }
 
 /// The epilogue: the biases (`bk` `[H D]`, `bv` `[D]` f32), the norms, the gate and the streams' update, in the streams'
@@ -323,7 +359,7 @@ pub fn update(g: *Graph, j: Joined, sm: Small, geo: Geo, eps: f32, gate_floor: f
     var c = g.scope();
     defer c.deinit();
     const r = try rowsOf(&c, geo, eps, gate_floor, T, lr, keep);
-    const emb = try prologue(&c, r, sm, geo, T);
+    const emb = try prologue(&c, r, sm, geo, T, .emb);
     const y = try project(&c, emb, j.w, T, geo);
     const HD = geo.h * geo.d;
     const bk = try c.sliceAxis(j.b, 0, 0, HD);
@@ -339,7 +375,7 @@ pub fn prompt(g: *Graph, p: Proj, sm: Small, geo: Geo, eps: f32, gate_floor: f32
     var c = g.scope();
     defer c.deinit();
     const r = try rowsOf(&c, geo, eps, gate_floor, T, lr, keep);
-    const emb = try prologue(&c, r, sm, geo, T);
+    const emb = try prologue(&c, r, sm, geo, T, .emb);
     const HD = geo.h * geo.d;
     const NJ = HD + geo.d;
     var y: Y = undefined;

@@ -447,11 +447,13 @@ test "hy4f gpu: dfly sparse and lean on the host switches (index switches, caden
 // `Config.engram_gemv` under the drafter: with the tiny Engram at decoder layer 1, the prompt's source row is the
 // float64 target's (with the Engram's float64 update; hidden within the bar), and drafted greedy rounds commit plain
 // greedy decode's tokens at every draft count, the switch off and on; under the switch every round's verify (2 ..= 6
-// rows) and every plain decode step take the Engram's launches.
+// rows) and every plain decode step take the Engram's three launches, off it the prologue alone (the same forwards:
+// more launches on).
 test "hy4f gpu: drafted greedy rounds with an Engram commit exactly plain greedy decode's tokens at every draft count, engram_gemv off and on" {
     if (gt.skip()) return error.SkipZigTest;
     const pe = try eg.ProofEngram.init("dfly", &reference.proof_tokens);
     defer pe.deinit();
+    var off_calls: u64 = 0;
     for ([_]bool{ false, true }) |gemv| {
         const p = try Proof.initEngram(pe, gemv);
         defer p.deinit();
@@ -465,10 +467,11 @@ test "hy4f gpu: drafted greedy rounds with an Engram commit exactly plain greedy
         std.debug.print("hy4f engram gemv dfly gemv={d}: source hidden gap to the float64 target with the Engram {e} (bar {e}), selections differ {d}\n", .{ @intFromBool(gemv), hgap, tol, row.sel_differ });
         try testing.expect(hgap <= tol);
         try testing.expectEqual(@as(usize, 0), row.sel_differ);
-        const k0 = engram_fused.launches.load(.monotonic);
+        const k0 = engram_fused.launches.load(.monotonic) + engram_fused.mlx_projections.load(.monotonic);
         try greedyRounds(p, if (gemv) "Engram, engram_gemv on" else "Engram, switch off");
-        const k1 = engram_fused.launches.load(.monotonic);
-        if (gemv) try testing.expect(k1 > k0) else try testing.expectEqual(k0, k1);
+        const k1 = engram_fused.launches.load(.monotonic) + engram_fused.mlx_projections.load(.monotonic);
+        try testing.expect(k1 > k0);
+        if (gemv) try testing.expect(k1 - k0 > off_calls) else off_calls = k1 - k0;
     }
 }
 

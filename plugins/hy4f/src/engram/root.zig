@@ -8,7 +8,7 @@
 //!   const e = try engram.Engram.open(gpa, pack_dir, &cfg, weights, stream, .{ .gemv = .., .pf = .. }, pool); // layer.zig, MLX
 //!       pack_dir: the pack's folder (holds ngram_embedding.safetensors);
 //!       weights: the engine's `*const kit.abi.quant.Source` (LoadCtx.weights); the small Engram tensors are copied
-//!       to f32 arrays the Engram owns; the 66 GB tables are never loaded: `keepKey` must refuse every key for which
+//!       to f32 arrays the Engram owns; the 65 GB tables are never loaded: `keepKey` must refuse every key for which
 //!       `engram.isTableKey(key)` holds (they are not in the shard index, so the engine does not see them anyway).
 //!       The LRU holds `store.default_mb` MiB (256).
 //!       gemv (the runner's `Config.engram_gemv`): the key and value projections kept bf16 as stored, the update at
@@ -16,8 +16,8 @@
 //!       update at prompt rows (7 and more) on fused.zig's prologue and epilogue around MLX's two matmuls; off, MLX's
 //!       op chain.
 //!       pool (`store.Options`): the pool's pread threads and the read-ahead's reads in flight (`store.pool_threads`
-//!       each, 64), `adopt` and `scales0` (store.zig; the runner passes `Options.engram_adopt` with the read-ahead and
-//!       `Config.engram_scales0`: `engram_hook.open`).
+//!       each, 64) and `adopt` (store.zig; the runner passes `Options.engram_adopt` with the read-ahead:
+//!       `engram_hook.open`).
 //!   Per forward (one prompt chunk or one decode step, any number of sequences):
 //!     const b = try e.prefetch(&.{ .{ .ids = chunk_ids, .history = earlier_ids }, ... });
 //!         call it before the forward's first layer: it hashes every Engram layer's rows and queues the SSD reads
@@ -29,21 +29,25 @@
 //!     e.finish(b);   // after the forward (also on its error path): adds the counters, logs `[hy4f-engram] ...`.
 //!   e.stats() -> Stats (totals); e.close().
 //!
-//! Numerics (exllamav3 `HyV4Engram.forward_streams`, the parity oracle): rows = bf16(fp8 code * f32 row scale);
-//! per-head RMSNorm, then fp32 throughout with every RMSNorm eps = fp32 epsilon (torch's `nn.RMSNorm(eps=None)` on
-//! bf16 uses the opmath epsilon); projections in fp32 from the bf16 checkpoint; gate = sigmoid(signed sqrt(max(|g|,
-//! 1e-6)) of key . query / sqrt(3072)); delta = (gate + unified_per_hc_scales[h]) * main; positions holding the pad
-//! token (120002) get no delta (exllamav3 dev's `off_token_id`; a literal image or video placeholder takes the update).
-//! The transformers reference runs the same in bf16 and writes `gate * main + scale * main`; the hash is exllamav3
-//! dev's and transformers' (no segment at a literal pad: hash.zig).
+//! Numerics (exllamav3 dev 2d79ab55 `PLELayer.forward_streams_reference` over `NGramEmbedding.forward`, the parity
+//! oracle): rows = the table's trellis decode, fp16 as exllamav3's `ngram_dequant` writes them (trellis.zig, bit for
+//! bit); per-head RMSNorm, then fp32 throughout with every RMSNorm eps = fp32 epsilon (exllamav3 `ENGRAM_NORM_EPS`);
+//! projections in fp32 from the checkpoint's values; gate = sigmoid(signed sqrt(max(|g|, 1e-6)) of key . query /
+//! sqrt(3072)); delta = (gate + unified_per_hc_scales[h]) * main; positions holding the pad token (120002) get no delta.
+//! Where hy4f's arithmetic is not exllamav3's (the same math, other precision or order): exllamav3 rounds the head
+//! norm's output, the key and value projections' outputs and the value norm's output to fp16 (its Linear and RMSNorm
+//! `out_dtype = half`) where hy4f keeps f32; it writes `gate * value + branch_scale * value` (hy4f `(gate + scale) *
+//! value`) and its sigmoid on `__expf`. The hash is exllamav3's (and transformers'): no segment at a literal pad.
 //!
-//! Files: hash.zig (NumPy PCG64 multipliers, the hash, the token map), table.zig (the SSD tables, pread),
-//! lru.zig (the row cache), store.zig (read-ahead, pool, counters, log line), layer.zig (weights and the GPU ops),
-//! fused.zig (`Opts.gemv`'s three launches, `Opts.pf`'s prompt rows).
+//! Files: hash.zig (NumPy PCG64 multipliers, the hash, the token map), trellis.zig (the table rows' codec, the host
+//! decode), table.zig (the SSD tables, pread), lru.zig (the row cache), store.zig (read-ahead, pool, counters, log
+//! line), layer.zig (weights and the GPU ops), fused.zig (the prologue every path takes, `Opts.gemv`'s three launches,
+//! `Opts.pf`'s prompt rows).
 //! MLX-free tests: `hy4f engram ...` (this file's test block); GPU tests: gpu_test.zig (`hy4f gpu: engram ...`).
 
 const std = @import("std");
 pub const hash = @import("hash.zig");
+pub const trellis = @import("trellis.zig");
 pub const table = @import("table.zig");
 pub const lru = @import("lru.zig");
 pub const store = @import("store.zig");
@@ -101,8 +105,8 @@ pub const Config = struct {
         return c.moduli[k][0..c.cols()];
     }
 
-    /// Null when the config has no Engram layers. Refuses `engram_fp8_embedding` false (the converted table is the
-    /// fp8 round trip's result) and any field out of the shapes this module serves.
+    /// Null when the config has no Engram layers. Refuses `engram_fp8_embedding` false (exllamav3's trellis table
+    /// encodes the rows after the model's per-row fp8 round trip) and any field out of the shapes this module serves.
     pub fn parse(gpa: std.mem.Allocator, config_json: []const u8) !?Config {
         var arena = std.heap.ArenaAllocator.init(gpa);
         defer arena.deinit();
@@ -158,6 +162,7 @@ fn int(o: std.json.ObjectMap, name: []const u8, default: ?u32) !u32 {
 
 test {
     _ = hash;
+    _ = trellis;
     _ = table;
     _ = lru;
     _ = store;
@@ -186,6 +191,7 @@ test "hy4f engram config: parses the pack's Engram fields" {
     // a wrong-shaped size table and an unrounded table are refused
     try testing.expectError(error.EngramConfig, Config.parse(testing.allocator, "{\"hidden_size\": 8, \"engram_layer_ids\": [2], \"engram_n_head_per_ngram\": 2, \"engram_layer_head_vocab_sizes\": {\"2\": [[11, 13]]}}"));
     try testing.expectError(error.EngramConfig, Config.parse(testing.allocator, "{\"hidden_size\": 8, \"engram_layer_ids\": [2], \"engram_fp8_embedding\": false}"));
-    try testing.expect(isTableKey("model.layers.31.engram_layer.multi_head_embedding.embedding.scale"));
+    try testing.expect(isTableKey("model.layers.31.engram_layer.multi_head_embedding.embedding.trellis"));
+    try testing.expect(isTableKey("model.layers.31.engram_layer.multi_head_embedding.embedding.head_bias"));
     try testing.expect(!isTableKey("model.layers.31.engram_layer.lookup_table"));
 }

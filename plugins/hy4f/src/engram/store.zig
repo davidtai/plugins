@@ -6,8 +6,8 @@
 //! every layer is looked up before any read instead), and returns; the GPU work goes on while they are read.
 //! `wait(layer)` blocks only until that layer's rows are in.
 //! Every row a read brings in goes into the LRU, which evicts its least recently used rows past its size.
-//! A `Batch` keeps its own copy of its distinct rows (its working set, about 100 B a distinct row a layer), so what
-//! the forward reads never depends on the LRU's size.
+//! A `Batch` keeps its own copy of its distinct rows (its working set, 98 B a distinct row a layer and its hash head),
+//! so what the forward reads never depends on the LRU's size.
 //! The read-ahead (`readAhead`, the caller's `Config.engram_ahead`): a later forward's rows the LRU lacks are read into
 //! the LRU on the same pool, after the jobs already queued, while the current forward runs; that forward's `prefetch`
 //! waits for them first and then finds them in the LRU. The same table rows, the same bytes: no value read changes.
@@ -25,13 +25,14 @@
 //! 249-262 and `putMisses` 264-275 as `prefetch`'s hit copy and the workers' put; `Job` 279-296 as the queue's item)
 //! and src/plugins/deepseek_v41/engram.zig@c60de411 (`readDistinct` 535-571 as the coalescing; `Prefetch` 819: a
 //! forward's reads issued ahead in the order the layers ask for them). Edits: one pool of pthreads on a condition
-//! variable instead of GCD, the counters and the log line, Hy4's mask ids, no early (bonus-token) reads, an LSD radix
-//! sort for the coalescing, the read-ahead's queue and helper thread.
+//! variable instead of GCD, the counters and the log line, Hy4's mask id (the pad), no early (bonus-token) reads, an LSD
+//! radix sort for the coalescing, the read-ahead's queue and helper thread, each distinct row's hash head.
 
 const std = @import("std");
 const kit = @import("mlx_serve");
 const hash_mod = @import("hash.zig");
 const table_mod = @import("table.zig");
+const trellis = @import("trellis.zig");
 const Lru = @import("lru.zig").Lru;
 
 pub const Hash = hash_mod.Hash;
@@ -50,6 +51,8 @@ const job_rows_max = 256;
 /// The rows one hold of the lock covers in the helper thread's LRU passes.
 const lock_slice = 4096;
 pub const Error = error{ EngramLruSetting, EngramRead };
+/// A table row's bytes (trellis.zig).
+pub const row_bytes = trellis.row_bytes;
 
 /// The pool and the read-ahead's form.
 pub const Options = struct {
@@ -60,8 +63,6 @@ pub const Options = struct {
     /// The next chunk's read-ahead built on the helper thread and adopted by that chunk (the caller's option, with the
     /// read-ahead).
     adopt: bool = false,
-    /// The first Engram layer's row scales held in RAM (`Tables.holdScales`; the caller's option).
-    scales0: bool = false,
 };
 
 /// Counters. Row counts are per (layer, row).
@@ -117,9 +118,9 @@ pub const LayerRows = struct {
     uniq: []u32 = &.{},
     /// `[tokens][cols]`: each token row's index in `uniq`.
     slot: []u32 = &.{},
-    /// `[uniq.len][head_dim]` fp8 codes and `[uniq.len]` scales.
-    codes: []u8 = &.{},
-    scales: []f32 = &.{},
+    /// `[uniq.len][98]` the rows as the table holds them (trellis.zig) and `[uniq.len]` each row's hash head.
+    rows: []u8 = &.{},
+    heads: []u8 = &.{},
     /// Indices in `uniq` read from SSD: the first `n_miss` (allocated `uniq.len`).
     miss: []u32 = &.{},
     n_miss: u32 = 0,
@@ -290,7 +291,6 @@ pub const Store = struct {
     tmap: TokenMap,
     mask: MaskIds,
     tables: Tables,
-    head_dim: u32,
     lru_mb: u32,
     lru: Lru,
     lock: Lock = .{},
@@ -339,9 +339,8 @@ pub const Store = struct {
             .tmap = tmap,
             .mask = mask,
             .tables = tables,
-            .head_dim = tables.head_dim,
             .lru_mb = @intCast(lru_bytes >> 20),
-            .lru = try Lru.init(gpa, lru_bytes, tables.head_dim),
+            .lru = try Lru.init(gpa, lru_bytes, row_bytes),
             .readers = readers,
             .ahead_cap = std.math.clamp(opts.ahead_readers, 1, readers),
             .adopt = opts.adopt,
@@ -429,7 +428,6 @@ pub const Store = struct {
     }
 
     fn worker(s: *Store) void {
-        const hd = s.head_dim;
         s.lock.lock();
         while (true) {
             const j = s.take() orelse {
@@ -444,7 +442,7 @@ pub const Store = struct {
             const src = j.batch.src[j.layer];
             for (lr.miss[j.first..j.last]) |u| {
                 const row = if (src.len > 0) src[u] else lr.uniq[u];
-                lr.scales[u] = s.tables.readRow(j.layer, row, lr.codes[@as(usize, u) * hd ..][0..hd]) catch {
+                s.tables.readRow(j.layer, row, lr.rows[@as(usize, u) * row_bytes ..][0..row_bytes]) catch {
                     bad = true;
                     break;
                 };
@@ -459,18 +457,17 @@ pub const Store = struct {
     /// Under the lock: job `j`'s rows into the LRU and its counts (a read-ahead's into the totals' `ahead_rows`), its
     /// layer's waits woken when it was the last.
     fn jobDone(s: *Store, j: Job, dt: u64, bad: bool) void {
-        const hd = s.head_dim;
         const b = j.batch;
         const lr = &b.layers[j.layer];
         var ev: u64 = 0;
         if (bad) {
             lr.failed = true;
         } else for (lr.miss[j.first..j.last]) |u| {
-            if (s.lru.put(Lru.keyOf(j.layer, lr.uniq[u]), lr.codes[@as(usize, u) * hd ..][0..hd], lr.scales[u])) ev += 1;
+            if (s.lru.put(Lru.keyOf(j.layer, lr.uniq[u]), lr.rows[@as(usize, u) * row_bytes ..][0..row_bytes])) ev += 1;
         }
         const n: u64 = if (bad) 0 else j.last - j.first;
-        const per_row: u64 = s.tables.rowPreads(j.layer);
-        s.preads[j.layer] += n * per_row;
+        // one pread a row: its 98 bytes, the scale among them
+        s.preads[j.layer] += n;
         if (b.from_ahead) {
             s.total.ahead_rows += n;
             s.total.evictions += ev;
@@ -479,8 +476,7 @@ pub const Store = struct {
             const st = &b.stats;
             st.read_ns += dt;
             st.swap_ins += n;
-            // the codes, and the scale where it is not held
-            st.bytes_read += n * (hd + 4 * (per_row - 1));
+            st.bytes_read += n * row_bytes;
             st.evictions += ev;
         }
         if (j.capped) {
@@ -804,7 +800,6 @@ pub const Store = struct {
     fn buildLayer(s: *Store, b: *Batch, segs: []const Segment, l: usize, w: *Work) !void {
         const gpa = s.gpa;
         const nc = s.hash.cols();
-        const hd = s.head_dim;
         const n_tok: usize = b.tokens;
         var at: usize = 0;
         for (segs) |sg| {
@@ -829,8 +824,8 @@ pub const Store = struct {
             prev = row;
         }
         lr.uniq = try gpa.alloc(u32, nu);
-        lr.codes = try gpa.alloc(u8, nu * hd);
-        lr.scales = try gpa.alloc(f32, nu);
+        lr.rows = try gpa.alloc(u8, nu * row_bytes);
+        lr.heads = try gpa.alloc(u8, nu);
         lr.miss = try gpa.alloc(u32, nu);
         var k: usize = 0;
         prev = null;
@@ -842,6 +837,14 @@ pub const Store = struct {
             }
             prev = row;
             lr.slot[@as(u32, @truncate(pr))] = @intCast(k - 1);
+        }
+        // Each distinct row's hash head: the last head whose first row is at or before it (exllamav3's upper_bound over
+        // the offsets, the heads' ranges disjoint and ascending); `uniq` ascends, so one sweep.
+        const offs = s.hash.offsets[l][0..nc];
+        var hh: usize = 0;
+        for (lr.uniq, lr.heads) |row, *hd| {
+            while (hh + 1 < nc and offs[hh + 1] <= row) hh += 1;
+            hd.* = @intCast(hh);
         }
         b.stats.coalesced += n_tok * nc - nu;
     }
@@ -855,20 +858,13 @@ pub const Store = struct {
 
     /// Under the lock: layer `l`'s rows `lo .. hi` the LRU holds taken (`how`), the rest added to its misses.
     fn classify(s: *Store, b: *Batch, l: usize, lo: usize, hi: usize, how: Take) void {
-        const hd = s.head_dim;
         const lr = &b.layers[l];
         const m0 = lr.n_miss;
         for (lr.uniq[lo..hi], lo..) |row, u| {
             const key = Lru.keyOf(l, row);
             switch (how) {
-                .copy => if (s.lru.get(key, lr.codes[u * hd ..][0..hd])) |sc| {
-                    lr.scales[u] = sc;
-                    continue;
-                },
-                .peek => if (s.lru.peek(key, lr.codes[u * hd ..][0..hd])) |sc| {
-                    lr.scales[u] = sc;
-                    continue;
-                },
+                .copy => if (s.lru.get(key, lr.rows[u * row_bytes ..][0..row_bytes])) continue,
+                .peek => if (s.lru.peek(key, lr.rows[u * row_bytes ..][0..row_bytes])) continue,
                 .count => if (s.lru.contains(key)) continue,
             }
             lr.miss[lr.n_miss] = @intCast(u);
@@ -959,8 +955,8 @@ fn freeBatch(b: *Batch) void {
     for (&b.layers, b.src, b.stale) |*lr, src, st| {
         gpa.free(lr.uniq);
         gpa.free(lr.slot);
-        gpa.free(lr.codes);
-        gpa.free(lr.scales);
+        gpa.free(lr.rows);
+        gpa.free(lr.heads);
         gpa.free(lr.miss);
         gpa.free(src);
         gpa.free(st);
@@ -973,7 +969,7 @@ fn freeBatch(b: *Batch) void {
 /// The bytes `b` holds (its staging).
 pub fn batchBytes(b: *const Batch) u64 {
     var n: u64 = b.keep.len * 4;
-    for (b.layers, b.src) |lr, src| n += (lr.uniq.len + lr.slot.len + lr.scales.len + lr.miss.len + src.len) * 4 + lr.codes.len;
+    for (b.layers, b.src) |lr, src| n += (lr.uniq.len + lr.slot.len + lr.miss.len + src.len) * 4 + lr.rows.len + lr.heads.len;
     return n;
 }
 
@@ -1000,15 +996,14 @@ pub fn logLine(buf: []u8, b: Stats, t: Stats, used: u32, cap: u32, mb: u32) []co
 const testing = std.testing;
 const Fixture = table_mod.Fixture;
 
-/// A small store: 2 Engram layers (decoder 1 and 11), 2 heads an order (4 cols), head_dim 16, moduli of 13..37,
-/// a 10-id token map (pad id 9 -> compressed 7; ids 2 and 3 share 2), the table file written by `Fixture`.
+/// A small store: 2 Engram layers (decoder 1 and 11), 2 heads an order (4 cols), moduli of 13..37, a 10-id token map
+/// (pad id 9 -> compressed 7; ids 2 and 3 share 2), the table file written by `Fixture`.
 const Small = struct {
     fx: Fixture,
     s: *Store,
 
     const moduli = [2][4]u64{ .{ 13, 17, 19, 23 }, .{ 29, 31, 37, 11 } };
     const layers = [_]u32{ 1, 11 };
-    const hd = 16;
 
     fn open(tag: []const u8, lru_bytes: u64) !Small {
         return openWith(tag, lru_bytes, .{ .readers = 4, .ahead_readers = 4 });
@@ -1019,9 +1014,9 @@ const Small = struct {
         var tm = try TokenMap.init(testing.allocator, &.{ 0, 1, 2, 2, 3, 4, 5, 6, 8, 7 }, 9);
         errdefer tm.deinit(testing.allocator);
         const h = try Hash.init(&.{ 2, 12 }, &m, 3, 2, 0, tm.compressed_vocab, tm.pad());
-        const fx = try Fixture.write(testing.allocator, tag, &layers, h.table_rows[0..2], hd);
+        const fx = try Fixture.write(testing.allocator, tag, &layers, &h);
         errdefer fx.remove();
-        var t = try Tables.open(testing.allocator, fx.path(), &layers, h.table_rows[0..2], hd);
+        var t = try Tables.open(testing.allocator, fx.path(), &layers, h.table_rows[0..2], 4, 3);
         errdefer t.close();
         const s = try Store.initWith(testing.allocator, h, tm, .{ .pad = 9 }, t, lru_bytes, opts);
         s.log_lines = false;
@@ -1034,7 +1029,14 @@ const Small = struct {
     }
 };
 
-/// The token rows of `b` that do not hold the table's row the hash names for `segs` (codes or scale), and the mask
+/// Whether distinct row `u` of layer `l` in `lr` holds table row `row`'s bytes and the head `c`.
+fn rowIs(lr: *const LayerRows, l: usize, u: usize, row: u32, c: usize) bool {
+    if (lr.uniq[u] != row or lr.heads[u] != c) return false;
+    const want = Fixture.row(l, row);
+    return std.mem.eql(u16, &want, &table_mod.wordsOf(lr.rows[u * row_bytes ..][0..row_bytes]));
+}
+
+/// The token rows of `b` that do not hold the table's row the hash names for `segs` (its bytes or head), and the mask
 /// positions that are not the ids'.
 fn rowsOff(s: *Store, b: *Batch, segs: []const Segment) !usize {
     const nc = s.hash.cols();
@@ -1055,9 +1057,7 @@ fn rowsOff(s: *Store, b: *Batch, segs: []const Segment) !usize {
                 for (0..nc) |c| {
                     const u = lr.slot[(at + i) * nc + c];
                     const row = want[(i * 2 + l) * nc + c];
-                    var bad = lr.uniq[u] != row or lr.scales[u] != Fixture.scale(l, row);
-                    for (0..Small.hd) |k| bad = bad or lr.codes[u * Small.hd + k] != Fixture.code(l, row, k);
-                    if (bad) off += 1;
+                    if (!rowIs(lr, l, u, row, c)) off += 1;
                 }
             }
         }
@@ -1066,7 +1066,8 @@ fn rowsOff(s: *Store, b: *Batch, segs: []const Segment) !usize {
     return off;
 }
 
-/// Every token row of `b` holds the table's row the hash names (codes and scale), and the mask is the ids'.
+/// Every token row of `b` holds the table's row the hash names (its bytes, its head: the token row's column), and the
+/// mask is the ids'.
 fn expectRows(s: *Store, b: *Batch, segs: []const Segment) !void {
     const nc = s.hash.cols();
     var at: usize = 0;
@@ -1086,8 +1087,8 @@ fn expectRows(s: *Store, b: *Batch, segs: []const Segment) !void {
                     const u = lr.slot[(at + i) * nc + c];
                     const row = want[(i * 2 + l) * nc + c];
                     try testing.expectEqual(row, lr.uniq[u]);
-                    try testing.expectEqual(Fixture.scale(l, row), lr.scales[u]);
-                    for (0..Small.hd) |k| try testing.expectEqual(Fixture.code(l, row, k), lr.codes[u * Small.hd + k]);
+                    try testing.expectEqual(@as(u8, @intCast(c)), lr.heads[u]);
+                    try testing.expectEqualSlices(u16, &Fixture.row(l, row), &table_mod.wordsOf(lr.rows[u * row_bytes ..][0..row_bytes]));
                 }
             }
         }
@@ -1098,12 +1099,11 @@ fn expectRows(s: *Store, b: *Batch, segs: []const Segment) !void {
 /// The two stores' LRUs hold the same rows with the same bytes.
 fn expectSameLru(x: *Store, y: *Store) !void {
     try testing.expectEqual(x.lru.used, y.lru.used);
-    var wx: [Small.hd]u8 = undefined;
-    var wy: [Small.hd]u8 = undefined;
+    var wx: [row_bytes]u8 = undefined;
+    var wy: [row_bytes]u8 = undefined;
     for (x.lru.keys[0..x.lru.used]) |k| {
-        const sx = x.lru.peek(k, &wx).?;
-        const sy = y.lru.peek(k, &wy) orelse return error.TestExpectedEqual;
-        try testing.expectEqual(sx, sy);
+        try testing.expect(x.lru.peek(k, &wx));
+        if (!y.lru.peek(k, &wy)) return error.TestExpectedEqual;
         try testing.expectEqualSlices(u8, &wx, &wy);
     }
 }
@@ -1124,7 +1124,7 @@ test "hy4f engram store: a forward's rows come from the table, coalesced, then f
     try testing.expectEqual(st.lookups, st.misses);
     try testing.expectEqual(@as(u64, 0), st.hits);
     try testing.expectEqual(st.misses, st.swap_ins);
-    try testing.expectEqual(st.swap_ins * (Small.hd + 4), st.bytes_read);
+    try testing.expectEqual(st.swap_ins * row_bytes, st.bytes_read);
     try testing.expectEqual(@as(u64, 11 * 4 * 2), st.lookups + st.coalesced);
     try testing.expect(st.coalesced > 0);
     var distinct: u64 = 0;
@@ -1150,8 +1150,8 @@ test "hy4f engram store: a forward's rows come from the table, coalesced, then f
 }
 
 test "hy4f engram store: a small LRU evicts and counts, and the forward's rows stay right (every layer looked up before any read there)" {
-    // 40 slots (budget for 40 rows of 16 + 4 B with their index).
-    var sm = try Small.open("evict", 40 * (Small.hd + 4 + Lru.overhead));
+    // 40 slots (budget for 40 rows of 98 B with their index).
+    var sm = try Small.open("evict", 40 * (row_bytes + Lru.overhead));
     defer sm.close();
     const s = sm.s;
     try testing.expectEqual(@as(u32, 40), s.lruRows()[1]);
@@ -1221,9 +1221,9 @@ test "hy4f engram store: the read-ahead puts the next chunk's rows in the LRU: t
             for (0..2) |l| {
                 try s.wait(b2, l);
                 const lr = &b2.layers[l];
-                for (lr.uniq, 0..) |row, u| for (0..Small.hd) |k| {
-                    differ += @intFromBool(lr.codes[u * Small.hd + k] != Fixture.code(l, row, k));
-                };
+                for (lr.uniq, 0..) |row, u| {
+                    differ += @intFromBool(!std.mem.eql(u16, &Fixture.row(l, row), &table_mod.wordsOf(lr.rows[u * row_bytes ..][0..row_bytes])));
+                }
             }
             try testing.expect(differ > 0);
         }
@@ -1367,43 +1367,6 @@ test "hy4f engram store: ahead_readers bounds the read-ahead's reads in flight; 
     }
 }
 
-test "hy4f engram store: scales0's held first-layer scales: the rows the table's, the first layer's preads halved, the other's the same, the bytes read down by the first layer's scale bytes; the shifted scales are caught" {
-    var ids: [48]u32 = undefined;
-    for (&ids, 0..) |*t, i| t.* = @intCast((i * 7 + i / 5) % 9);
-    const segs = [_]Segment{.{ .ids = &ids, .history = &.{} }};
-    var preads: [2][2]u64 = undefined;
-    var bytes: [2]u64 = undefined;
-    var swap0: u64 = 0;
-    for ([_]bool{ false, true }, 0..) |on, ai| {
-        var nb: [24]u8 = undefined;
-        var sm = try Small.open(try std.fmt.bufPrint(&nb, "scales0-{d}", .{ai}), 1 << 20);
-        defer sm.close();
-        const s = sm.s;
-        if (on) try s.tables.holdScales(testing.allocator, 0);
-        const b = try s.prefetch(&segs);
-        try expectRows(s, b, &segs);
-        if (!on) swap0 = b.layers[0].n_miss;
-        s.finish(b);
-        preads[ai] = .{ s.preadsOf(0), s.preadsOf(1) };
-        bytes[ai] = s.stats().bytes_read;
-    }
-    try testing.expect(swap0 > 0);
-    try testing.expectEqual(2 * swap0, preads[0][0]);
-    try testing.expectEqual(swap0, preads[1][0]);
-    try testing.expectEqual(preads[0][1], preads[1][1]);
-    try testing.expectEqual(bytes[0] - 4 * swap0, bytes[1]);
-    // red: the first layer's scales held from the next row's offset serve wrong rows
-    var sm = try Small.open("scales0-red", 1 << 20);
-    defer sm.close();
-    table_mod.fault = .scales_shift;
-    const held = sm.s.tables.holdScales(testing.allocator, 0);
-    table_mod.fault = .none;
-    try held;
-    const b = try sm.s.prefetch(&segs);
-    defer sm.s.finish(b);
-    try testing.expect(try rowsOff(sm.s, b, &segs) > 0);
-}
-
 test "hy4f engram store: the radix sort orders keys as std.mem.sort does; a skipped pass is caught" {
     var prng = std.Random.DefaultPrng.init(11);
     const r = prng.random();
@@ -1472,9 +1435,9 @@ test "hy4f engram store: red check, a neighbouring row is not the row" {
     try s.wait(b, 0);
     const lr = &b.layers[0];
     var differs = false;
-    for (lr.uniq, 0..) |row, u| for (0..Small.hd) |k| {
-        differs = differs or lr.codes[u * Small.hd + k] != Fixture.code(0, row + 1, k);
-    };
+    for (lr.uniq, 0..) |row, u| {
+        differs = differs or !std.mem.eql(u16, &Fixture.row(0, row + 1), &table_mod.wordsOf(lr.rows[u * row_bytes ..][0..row_bytes]));
+    }
     try testing.expect(differs);
 }
 

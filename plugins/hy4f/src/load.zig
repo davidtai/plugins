@@ -299,7 +299,7 @@ pub fn load(ctx: *const abi.LoadCtx) !*Loaded {
         kit.log.info("hy4f: DFly2 drafter loaded: {d} layers on target KV layers {any}, selections of {any}, MLP {d}\n", .{ dc.layers, dc.kv_layers[0..dc.layers], dc.index_layers[0..dc.layers], dc.mlp });
     }
     errdefer if (ld.dfly) |d| d.deinit();
-    ld.engram = try engram.open(ctx, s, .{ .gemv = c.engram_gemv, .pf = c.engram_pf }, c.engram_ahead, o.engram_adopt, c.engram_scales0);
+    ld.engram = try engram.open(ctx, s, .{ .gemv = c.engram_gemv, .pf = c.engram_pf }, c.engram_ahead, o.engram_adopt);
     return ld;
 }
 

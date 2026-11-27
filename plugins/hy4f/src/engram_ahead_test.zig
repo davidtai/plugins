@@ -41,7 +41,7 @@ const chunks = [_]usize{ 8, 8, 8, 6 };
 const moduli = [4]u64{ 1009, 1013, 1019, 1021 };
 
 /// The Engram options a proof pack opens with (the rest as the process holds them).
-const Engram = struct { ahead: bool = false, pf: bool = false, gemv: bool = false, adopt: bool = false, scales0: bool = false };
+const Engram = struct { ahead: bool = false, pf: bool = false, gemv: bool = false, adopt: bool = false };
 
 /// The proof pack with the Engram, `Options.hc_fused` set to `hc_fused` and the Engram options `o`; the process's
 /// options put back after the load.
@@ -52,7 +52,6 @@ fn openWith(json: []const u8, pe: *const eg.ProofEngram, hc_fused: bool, o: Engr
     config.options.engram_pf = o.pf;
     config.options.engram_gemv = o.gemv;
     config.options.engram_adopt = o.adopt;
-    config.options.engram_scales0 = o.scales0;
     const pk = pe.pack();
     return gt.Proof.openEngram(json, hc_fused, &pk);
 }
@@ -250,62 +249,5 @@ test "hy4f gpu: engadopt: engram_adopt beside engram_ahead through resume_prompt
         try testing.expectEqual(@as(u64, 1), red_adopted);
         try testing.expect(red > 0);
         try testing.expect(gt.loaded(ad).ahead.ids == null and gt.loaded(ad_m).ahead.ids == null);
-    }
-}
-
-/// `openAll` with `engram_adopt` on and `engram_scales0` set to `scales0`; `shift` plants the held scales' wrong
-/// offset (`table.Fault.scales_shift`, read at the open).
-fn openScales(json: []const u8, pe: *const eg.ProofEngram, hc_fused: bool, scales0: bool, shift: bool) !*gt.Proof {
-    const table = @import("engram/table.zig");
-    if (shift) table.fault = .scales_shift;
-    defer table.fault = .none;
-    return openWith(json, pe, hc_fused, .{ .ahead = true, .pf = true, .gemv = true, .adopt = true, .scales0 = scales0 });
-}
-
-// Bar: 0 differing logits against the switch off in both TF32 states (gpu-test and gpu-test-tf32), the float64 bar
-// held with TF32 off; the first Engram layer's preads halved; the red check moves the logits.
-test "hy4f gpu: engscales: engram_scales0 beside engram_ahead, engram_adopt, engram_pf and engram_gemv through the load and the forward on the proof pack with an Engram, hc_fused off and on: 0 differing logits against the switch off over a prompt in 4 chunks; the Engram layer's preads halved and its bytes read down by its scales'; scales held from a wrong offset move the logits" {
-    if (gt.skip()) return error.SkipZigTest;
-    const pe = try eg.ProofEngram.initModuli("scales0", &reference.proof_tokens, moduli);
-    defer pe.deinit();
-    var arena = std.heap.ArenaAllocator.init(gpa);
-    defer arena.deinit();
-    const a = arena.allocator();
-    const json = try pe.splice(a, reference.proof_config_json);
-    for ([_]bool{ false, true }) |hc_fused| {
-        const off = try openScales(json, pe, hc_fused, false, false);
-        defer off.deinit();
-        const on = try openScales(json, pe, hc_fused, true, false);
-        defer on.deinit();
-        const red_p = try openScales(json, pe, hc_fused, true, true);
-        defer red_p.deinit();
-        const eo = gt.loaded(off).engram.?;
-        const en = gt.loaded(on).engram.?;
-        try testing.expect(gt.loaded(on).m.cfg.engram_scales0 and !gt.loaded(off).m.cfg.engram_scales0);
-        try testing.expect(en.store.tables.scales[0].len > 0 and eo.store.tables.scales[0].len == 0);
-        // held at the opens (`Proof.make` asserts it against MLX's own matmul)
-        const tf32 = gt.tf32Run();
-        const ro = try run(off, a, .none);
-        const rn = try run(on, a, .none);
-        const rr = try run(red_p, a, .none);
-        const differ = try pf.bitDiff(ro.logits, rn.logits);
-        const red = try pf.bitDiff(ro.logits, rr.logits);
-        const so = eo.stats();
-        const sn = en.stats();
-        const po = eo.store.preadsOf(0);
-        const pn = en.store.preadsOf(0);
-        // rows read: the forward's own and the read-ahead's
-        const rows_o = so.swap_ins + so.ahead_rows;
-        const arm = if (hc_fused) "hc_fused" else "switches off";
-        std.debug.print("hy4f engram scales0 forward {s} TF32={d}: logits differ {d}/{d}; preads off {d} on {d} for {d} rows read (ahead {d} / {d}); bytes read off {d} on {d}; max |logit - float64| on {e} off {e} (bar {e}, held with TF32 off); red, the scales from the next row's offset: logits differ {d}\n", .{ arm, @intFromBool(tf32), differ, ro.logits.len, po, pn, rows_o, so.ahead_rows, sn.ahead_rows, so.bytes_read, sn.bytes_read, rn.gap, ro.gap, gt.tol, red });
-        try testing.expectEqual(@as(usize, 0), differ);
-        if (!tf32) try testing.expect(rn.gap <= gt.tol and ro.gap <= gt.tol);
-        try testing.expect(rows_o > 0);
-        try testing.expectEqual(2 * rows_o, po);
-        try testing.expectEqual(sn.swap_ins + sn.ahead_rows, pn);
-        // the same rows read in both (the read-ahead's count is timing-dependent: compared through the preads per row)
-        try testing.expectEqual(so.swap_ins, sn.swap_ins);
-        try testing.expectEqual(so.bytes_read - 4 * so.swap_ins, sn.bytes_read);
-        try testing.expect(red > 0);
     }
 }

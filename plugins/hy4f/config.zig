@@ -126,13 +126,6 @@ pub const Config = struct {
     /// matmuls (`engram/fused.zig` `prompt`: each sum MLX's in MLX's order, each elementwise step MLX's), on the joined
     /// weight under `engram_gemv`, else on the f32 copies; off, MLX's op chain.
     engram_pf: bool = false,
-    /// (Exact) the first Engram layer's row scales held in RAM, read once at load (`engram/table.zig`
-    /// `Tables.holdScales`), so a read of one of its rows is one pread (the codes) instead of two; the same f32 values.
-    /// The bill holds them (`engramScalesBytes`).
-    engram_scales0: bool = false,
-    /// Rows of the first Engram layer's table: the sum of its moduli (`engram_layer_head_vocab_sizes`), 0 where the
-    /// config lists none.
-    engram_rows0: u64 = 0,
     /// Each MoE layer's router fp16 as stored (transposed once, no f32 copy), its logits in MLX's kernel for the shape
     /// reading the fp16 (`router_nax.zig`); the composed router's logits bit for bit.
     router_nax: bool = false,
@@ -265,7 +258,6 @@ pub const Options = struct {
     engram_gemv: bool = false,
     engram_ahead: bool = false,
     engram_pf: bool = false,
-    engram_scales0: bool = false,
     /// `engram.store.Options.adopt` (with `engram_ahead`).
     engram_adopt: bool = false,
     /// The pack's drafter, where its config names one.
@@ -312,7 +304,6 @@ pub const Options = struct {
         .engram_gemv = true,
         .engram_ahead = true,
         .engram_pf = true,
-        .engram_scales0 = true,
         .engram_adopt = true,
         .dfly = true,
         .dfly_gemv = true,
@@ -361,7 +352,6 @@ pub fn applyOptions(c: *Config, o: Options) void {
     c.engram_gemv = o.engram_gemv;
     c.engram_ahead = o.engram_ahead;
     c.engram_pf = o.engram_pf;
-    c.engram_scales0 = o.engram_scales0;
     c.router_nax = o.router_nax;
     c.pg2_arms = o.pg2_arms;
     c.addnorm_fused = o.addnorm_fused;
@@ -410,14 +400,14 @@ pub fn configFor(c: Config, kind: StreamKind) Config {
 
 /// The resident bytes of a load of `c` on a `kind` stream, each buffer at MLX's allocation size: the stored tensors the
 /// load reads (`s.all`, the engine's walk: `storedOf`) less those it frees for its own copies, the copies it makes
-/// (`derivedHeld`), the drafter's (`dflyHeld`); then the Engram's LRU (`lru` where the pack has Engram layers) and the
-/// first Engram layer's row scales where they are held (both in host RAM).
+/// (`derivedHeld`), the drafter's (`dflyHeld`); then the Engram's LRU (`lru` where the pack has Engram layers, in host
+/// RAM).
 pub fn residentFor(c: *const Config, kind: StreamKind, s: *const Stored, lru: u64) u64 {
     const r = configFor(c.*, kind);
     const k = derivedHeld(&r, s);
     const d = dflyHeld(&r, s);
     const engram_lru: u64 = if (r.engramCount() > 0) lru else 0;
-    return (s.all.a_stored + k.plus + d.plus + engram_lru + engramScalesBytes(&r)) -| (k.minus + d.minus);
+    return (s.all.a_stored + k.plus + d.plus + engram_lru) -| (k.minus + d.minus);
 }
 
 
@@ -822,7 +812,6 @@ pub fn parseWith(dir: *const abi.PackDir, config_json: abi.Str, settings_json: a
         const per = int(field(t, "engram_n_embed_per_ngram")) orelse 768;
         if (ng < 2 or per == 0) return unsupported("engram sizes");
         c.engram_width = (ng - 1) * per;
-        c.engram_rows0 = engramRows0(t, ev) orelse return unsupported("engram_layer_head_vocab_sizes");
     }
 
     // A prompt read at its last row asks for that row alone; the head runs on the chunk's last `head_tail_rows` rows,
@@ -870,7 +859,6 @@ pub fn parseWith(dir: *const abi.PackDir, config_json: abi.Str, settings_json: a
     if (optionsConflict(&o)) |why| return abi.Verdict.named(.failed, why);
     applyOptions(&c, o);
     c.opts = o;
-    if (c.engram_scales0 and c.engramCount() > 0 and c.engram_rows0 == 0) return unsupported("the first Engram layer's row scales need its table sizes (engram_layer_head_vocab_sizes)");
     p.cache.sliding_ring = c.ring();
     c.idx_cache = o.idx_cache;
     // The Engram's id history rides layer 0's recurrent entry (`engram_hook.history_layer`); the indexer's kept group
@@ -1191,15 +1179,24 @@ fn slidingSet(c: *const Config, sv: Serve, rows: u64, seq: u64) u64 {
 
 /// An Engram layer's update at `rows` rows (`engram/layer.zig` `applyRows`, `engram/fused.zig` `prompt`): under
 /// `engram_gemv` the joined weight's key and value projections widened to f32 in the call (without it the f32 copies are
-/// resident), the embedding `[rows, E]` f32 (2 buffers) and `[rows, 4, H]` f32 arrays (8: the streams' f32 view, the
-/// key, the query and its norm, their product, the delta, the output and its cast). 0 without an Engram.
+/// resident), the prologue's inputs (`fused.rowsOf`: the forward's distinct table rows as read, at most one a token row
+/// and head, `engram_row_bytes` each, their hash heads u8, the slots u32 and the mask f32), the embedding `[rows, E]`
+/// f32 (2 buffers) and `[rows, 4, H]` f32 arrays (8: the streams' f32 view, the key, the query and its norm, their
+/// product, the delta, the output and its cast). 0 without an Engram.
 fn engramSet(c: *const Config, rows: u64) u64 {
     if (c.engramCount() == 0) return 0;
     const h: u64 = c.hidden_size;
     const e: u64 = c.engram_width;
     const widened: u64 = if (c.engram_gemv) alloc(hc_streams * h * e * 4) + alloc(h * e * 4) else 0;
-    return widened + 2 * alloc(rows * e * 4) + 8 * alloc(rows * hc_streams * h * 4);
+    const heads: u64 = e / engram_row_dim;
+    const staged = alloc(rows * heads * engram_row_bytes) + alloc(rows * heads) + alloc(rows * heads * 4) + alloc(rows * 4);
+    return widened + staged + 2 * alloc(rows * e * 4) + 8 * alloc(rows * hc_streams * h * 4);
 }
+
+/// The Engram table's row width and a row's bytes (exllamav3 `exl3_ngram_trellis` K 8: `engram/trellis.zig`, whose
+/// test holds them equal).
+pub const engram_row_dim: u64 = 96;
+pub const engram_row_bytes: u64 = 98;
 
 /// One layer's working set at `rows` rows whose keys end at `seq`: its transients outside attention and the experts
 /// (`layerTransient`), the wider of an indexed and a sliding layer's attention, one routed call and an Engram layer's
@@ -1498,8 +1495,9 @@ pub fn derivedHeld(r: *const Config, s: *const Stored) Held {
             h.plus += w.joined(n, 0) + b.joined(n, 4);
         } else h.plus += s.engram_kw.joined(n, 4) + s.engram_vw.joined(n, 4) + s.engram_kb.joined(n, 4) + s.engram_vb.joined(n, 4);
         h.plus += s.engram_hn.joined(n, 4) + s.engram_nk.joined(n, 4) + s.engram_nq.joined(n, 4) + s.engram_sc.joined(n, 4) + s.engram_gm.joined(n, 4);
-        // the e4m3 code values (`engram.layer.Engram.lut`)
-        h.plus += alloc(256 * 4);
+        // each layer's table head biases, f16 `[heads, 96]` (`engram.layer.LayerWeights.bias`: read from
+        // ngram_embedding.safetensors, outside the shards' walk): heads x 96 = the lookup's width
+        h.plus += n * alloc(@as(u64, r.engram_width) * 2);
     }
     h.plus += s.linears.a_stored;
     var moe_layers: u64 = 0;
@@ -1673,31 +1671,6 @@ pub fn storedOf(c: *const Config, tensors: *const abi.TensorVisitor) StoredOf {
     if (!v.isOk()) return .{ .refused = v };
     if (w.unknown) return .{ .refused = unsupported("the resident bytes: a stored tensor of a dtype safetensors does not name") };
     return .{ .ok = w.s };
-}
-
-/// The first listed Engram layer's table rows: the sum of its moduli, 0 where the config gives no sizes; null where
-/// they are not whole numbers in nested arrays.
-fn engramRows0(t: Obj, ids: std.json.Value) ?u64 {
-    if (ids.array.items.len == 0) return 0;
-    const first = ids.array.items[0];
-    if (first != .integer) return null;
-    const sizes = field(t, "engram_layer_head_vocab_sizes") orelse return 0;
-    if (sizes != .object) return null;
-    var nb: [24]u8 = undefined;
-    const per = sizes.object.get(std.fmt.bufPrint(&nb, "{d}", .{first.integer}) catch return null) orelse return 0;
-    if (per != .array) return null;
-    var rows: u64 = 0;
-    for (per.array.items) |order| {
-        if (order != .array) return null;
-        for (order.array.items) |m| rows += int(m) orelse return null;
-    }
-    return rows;
-}
-
-/// `Config.engram_scales0`'s resident bytes: the first Engram layer's f32 row scales (4 B a table row); 0 off or
-/// without an Engram.
-pub fn engramScalesBytes(c: *const Config) u64 {
-    return if (c.engram_scales0 and c.engramCount() > 0) c.engram_rows0 * 4 else 0;
 }
 
 /// Whether the linears' rows are f32 (`Model.act`): an f32 pack's (its embedding f32); a bf16 pack's are bf16.
@@ -1931,17 +1904,18 @@ test "hy4f config: f32t: the derived bytes are the load's copies less the stored
     for (hc) |x| hc_elems += S.elems(x);
     // kv_b: 12 indexed layers of 32 heads and 30 sliding of 64, (nope 192 + v 256) x lat 512 each, fp16
     const kvb: u64 = (12 * 32 + 30 * 64) * (192 + 256) * 512 * 2;
-    // the Engram: 4 layers of 5 projections [3072, 1536] and their biases [3072], bf16; the e4m3 code table
+    // the Engram: 4 layers of 5 projections [3072, 1536] and their biases [3072], bf16; each layer's table head biases
+    // f16 [16, 96]
     const ew: u64 = 4 * 5 * 1536 * 3072;
     const eb: u64 = 4 * 5 * 3072;
-    const lut: u64 = 256 * 4;
+    const hb: u64 = 4 * alloc(16 * 96 * 2);
     var p: abi.Parsed = .{};
     try testing.expect(parseJson(pack_config, &p).isOk());
     defer freeParsed(&p);
     const st = try publishedStored(&p, null);
     try testing.expect(st.router_f16 and st.engram_w_bf16);
     const off = derivedBytes(of(&p), &st);
-    const want_off = S.net(router) + S.net(q) + rest_net + kvb + ew * 2 + eb * 2 + lut;
+    const want_off = S.net(router) + S.net(q) + rest_net + kvb + ew * 2 + eb * 2 + hb;
     var served = Options.served;
     served.dfly = false;
     var ps: abi.Parsed = .{};
@@ -1952,27 +1926,11 @@ test "hy4f config: f32t: the derived bytes are the load's copies less the stored
     // the joined biases a layer (`engram_gemv`): 5 x 3,072 f32, 61,440 B held at 65,536 (MLX's allocation size)
     const jb: u64 = 4 * alloc(5 * 3072 * 4);
     try testing.expectEqual(@as(u64, 4 * 65_536), jb);
-    const want_on = S.elems(q) * 4 + rest_net + hc_elems * 4 + kvb + jb - eb * 2 + lut;
+    const want_on = S.elems(q) * 4 + rest_net + hc_elems * 4 + kvb + jb - eb * 2 + hb;
     std.debug.print("hy4f config: f32t: every option off {d} B (router {d}, indexer q {d}, the rest {d}, kv_b {d}, Engram {d}); served {d} B (hc rows {d})\n", .{ off, S.net(router), S.net(q), rest_net, kvb, ew * 2 + eb * 2, on, hc_elems * 4 });
     try testing.expectEqual(@as(u64, 128_974_848), S.net(router));
     try testing.expectEqual(want_off, off);
     try testing.expectEqual(want_on, on);
-}
-
-// `engram_scales0`'s share of the bill: the first Engram layer's f32 row scales, its table's rows (the 2.08bpw pack's
-// ngram_embedding.safetensors header: model.layers.1 ... embedding.scale F32 [164994380, 1]) x 4 B; nothing off.
-test "hy4f config: scales0: the held row scales bill the first Engram layer's 164,994,380 rows x 4 B, and nothing off" {
-    for ([_]bool{ false, true }) |on| {
-        var o: Options = .{};
-        o.engram_scales0 = on;
-        var p: abi.Parsed = .{};
-        try testing.expect(parseJsonWith(pack_config, o, &p).isOk());
-        defer freeParsed(&p);
-        const c = of(&p);
-        try testing.expectEqual(@as(u64, 164_994_380), c.engram_rows0);
-        try testing.expectEqual(on, c.engram_scales0);
-        try testing.expectEqual(@as(u64, if (on) 659_977_520 else 0), engramScalesBytes(c));
-    }
 }
 
 test "hy4f config: the served options are the plugin's default and load as one consistent set; the tests start from every option off" {
@@ -1992,7 +1950,7 @@ test "hy4f config: the served options are the plugin's default and load as one c
     try testing.expect(c.idx_cache and c.gate_fused and c.swiglu_fused and c.qb_rope_fused and c.addnorm_fused and c.qnorm_fused and c.kvnorm_fused);
     try testing.expect(c.down_prep_fused and c.gate_prep_fused and c.pg2_arms and c.router_nax and c.kvb_tile and c.kvb_occ);
     try testing.expect(c.idx_s2 and c.idx_qbf16 and c.idx_poolf and c.idx_pooli and c.engram_gemv and c.engram_ahead and c.engram_pf);
-    try testing.expect(c.engram_scales0 and c.dfly_gemv);
+    try testing.expect(c.dfly_gemv);
     try testing.expectEqualDeep(Switches{ .cadence = 1, .reuse = 3, .router_kit = true, .sel_depth = 2 }, c.sw);
     try testing.expectEqualDeep(SkOcc{ .unroll = 2, .off32 = true }, c.sk_occ);
     // an option without the one it builds on is refused by name
@@ -2369,7 +2327,7 @@ fn dflyParseWith(a: std.mem.Allocator, cfg: []const u8, header: ?[]const u8, o: 
 
 // A load off the GPU runs the composed options (`configFor`), and the resident bytes count that load: for the published
 // pack config with its drafter, the CPU load's are those of a parse with only the kept group keys and the drafter.
-test "hy4f config: the resident bytes off the GPU are the composed load's: the router's and the Engram's f32 copies, the drafter's kv_b copies, no held row scales" {
+test "hy4f config: the resident bytes off the GPU are the composed load's: the router's and the Engram's f32 copies, the drafter's kv_b copies" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -2382,7 +2340,7 @@ test "hy4f config: the resident bytes off the GPU are the composed load's: the r
     try testing.expect((try dflyParseWith(a, pack_config, dfly_header, .{ .idx_cache = true, .dfly = true }, &q)).isOk());
     defer freeParsed(&q);
     const cpu = configFor(c.*, .cpu);
-    try testing.expect(!cpu.router_nax and !cpu.engram_scales0 and !cpu.gate_fused and cpu.idx_cache);
+    try testing.expect(!cpu.router_nax and !cpu.gate_fused and cpu.idx_cache);
     try testing.expect(!cpu.dfly.?.lean and !cpu.dfly.?.kvb16 and !cpu.dfly.?.sparse and !cpu.dfly.?.rows);
     try testing.expectEqualDeep(Options{ .idx_cache = true, .dfly = true }, cpu.opts);
     try testing.expect(c.dfly.?.own_file);
@@ -2390,8 +2348,8 @@ test "hy4f config: the resident bytes off the GPU are the composed load's: the r
     try testing.expectEqual(residentFor(of(&q), .gpu, &s, lru), residentFor(c, .cpu, &s, lru));
     try testing.expectEqual(derivedBytes(of(&q), &s), derivedBytes(&cpu, &s));
     // the GPU's served load against it: the routers' fp16 transposes, the lean drafter's kv_b copies in place of its
-    // kv_b and the Engram's joined weight in place of the projections add nothing; the held row scales, the indexer
-    // query's stored bf16 (`idx_qbf16`) and the hyper-connections' f32 rows (`hc_fused`) are held beside the rest
+    // kv_b and the Engram's joined weight in place of the projections add nothing; the indexer query's stored bf16
+    // (`idx_qbf16`) and the hyper-connections' f32 rows (`hc_fused`) are held beside the rest
     const d = c.dfly.?;
     const router: u64 = 41 * @as(u64, c.hidden_size) * c.num_experts * 2;
     const kvb: u64 = @as(u64, d.layers) * c.heads * (c.qk_nope + c.v_head) * c.kv_lora_rank * 2;
@@ -2401,7 +2359,7 @@ test "hy4f config: the resident bytes off the GPU are the composed load's: the r
     const engram = (s.engram_kw.elems + s.engram_vw.elems) * 4 - (s.engram_kw.bytes + s.engram_vw.bytes);
     const biases = 4 * alloc(5 * 3072 * 4) - (s.engram_kb.joined(4, 4) + s.engram_vb.joined(4, 4));
     try testing.expectEqual(@as(u64, 4 * 65_536 - 4 * (49_152 + 12_288)), biases);
-    try testing.expectEqual(residentFor(c, .cpu, &s, lru) + engramScalesBytes(c) + s.idx_q.a_stored + s.hc_fn.a_f32 + biases, residentFor(c, .gpu, &s, lru) + router + kvb + engram);
+    try testing.expectEqual(residentFor(c, .cpu, &s, lru) + s.idx_q.a_stored + s.hc_fn.a_f32 + biases, residentFor(c, .gpu, &s, lru) + router + kvb + engram);
 }
 
 fn swapped(a: std.mem.Allocator, text: []const u8, from: []const u8, to: []const u8) ![]const u8 {

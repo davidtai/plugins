@@ -1,11 +1,11 @@
 //! `Config.engram_gemv` through the plugin's parse, load and forward on the proof pack carrying the tiny Engram at
-//! decoder layer 1 (`engram/gpu_test.zig` `ProofEngram`: hidden 32, 4 streams, 4 heads of 8; the float64 reference
+//! decoder layer 1 (`engram/gpu_test.zig` `ProofEngram`: hidden 32, 4 streams, 4 heads of 96; the float64 reference
 //! applies the Engram module's own float64 update there). Arms: `hc_fused` off and on (the load's). Per arm, the switch
 //! on against off:
 //! - the prompt in chunks cycling 1 ..= 6 rows and token-by-token decode: 0 differing logits (the Engram layer on the
 //!   three launches at every chunk and decode step), and with TF32 off every chunk within the float64 bar (with TF32
 //!   on the switch off's own chain is TF32's: the gap printed; gpu-test-tf32 runs this test again, the served path);
-//! - the whole 30-row prompt: the Engram on MLX's op chain over the widened weight, 0 differing logits, no launch;
+//! - the whole 30-row prompt: the Engram on the prologue and MLX's op chain over the widened weight, 0 differing logits;
 //! - the red check: the epilogue's sums in another order move decode's logits.
 //! `Config.engram_pf` the same way: `engram_gemv` off and on, the whole prompt and its chunks of 7, 8 and 15 rows on
 //! the prologue and epilogue around MLX's matmuls, 0 differing logits against both switches off; the epilogue's sums in
@@ -111,7 +111,7 @@ test "hy4f gpu: engram gemv: engram_gemv through the forward on the proof pack w
         // past 1 row)
         const fwds = chunkCount(reference.proof_tokens.len) + reference.proof_tokens.len;
         try testing.expectEqual(3 * fwds, (fused.launches.load(.monotonic) - k0) + (fused.mlx_projections.load(.monotonic) - p0));
-        // the whole prompt: MLX's op chain over the widened weight, bit for bit
+        // the whole prompt: the prologue and MLX's op chain over the widened weight, bit for bit
         var ca: gt.Dense = .{};
         defer ca.deinit();
         var cb: gt.Dense = .{};
@@ -119,7 +119,7 @@ test "hy4f gpu: engram gemv: engram_gemv through the forward on the proof pack w
         const wo = try off.forward(&ca, &reference.proof_tokens, 0);
         const k1 = fused.launches.load(.monotonic);
         const wn = try on.forward(&cb, &reference.proof_tokens, 0);
-        try testing.expectEqual(k1, fused.launches.load(.monotonic));
+        try testing.expectEqual(k1 + 1, fused.launches.load(.monotonic));
         const whole_differ = try pf.bitDiff(wo, wn);
         const differ = try pf.bitDiff(ro.logits, rn.logits);
         // the red check: the Engram's kernels reach the logits

@@ -1,14 +1,17 @@
 //! The Engram module's GPU tests (`hy4f gpu: engram ...`): an Engram layer opened through `Engram.openWith` (a
-//! map-backed weights source, a table file in the exllamav3 layout read by pread) and applied on the Metal device,
-//! against a float64 reference of exllamav3's `HyV4Engram.forward_streams` written here from the table's own bytes and
-//! the hash. Two geometries: a tiny one (`Tiny`: hidden 32, 4 streams, 2 orders of 2 heads, head dim 8) and Hy4's
-//! (`Hy4`: hidden 3072, 4 streams, 2 orders of 8 heads, head dim 96), each with `Opts.gemv` off (MLX's op
-//! chain on f32 copies) and on (fused.zig's three launches at 1 ..= 6 rows). Red checks: the reference with a planted
-//! fault (no row scale, no signed square root, no per-stream scale, no per-head norm) is far from the GPU; under the
-//! switch each kernel's planted defect (fused.zig's short norm and dropped stream, the GEMV's wrong split of `in` and
-//! dropped row) is far from the reference. `Opts.pf` at prompt rows (`promptCase`): 0 words against both
-//! switches off at rows up to the 3,584-row prompt chunk, each kernel's planted defect moving words. `ProofEngram` puts
-//! the tiny Engram on the forward proofs' packs (src/engram_gemv_test.zig, src/dfly_gpu_tests.zig).
+//! map-backed weights source, a table file in exllamav3's trellis layout read by pread) and applied on the Metal device,
+//! against a float64 reference of exllamav3 dev's `PLELayer.forward_streams_reference` written here from the table's
+//! rows through the host decode (trellis.zig) and the hash. Two geometries: a tiny one (`Tiny`: hidden 32, 4 streams, 2
+//! orders of 2 heads, head dim 96, the table's one row width) and Hy4's (`Hy4`: hidden 3072, 4 streams, 2 orders of 8
+//! heads, head dim 96), each with `Opts.gemv` off (the prologue, then MLX's op chain on f32 copies) and on (fused.zig's
+//! three launches at 1 ..= 6 rows). The decode (`decodeCase`): the prologue's decoded rows bit for bit the host
+//! decode's on every token row at Hy4's geometry up to the prompt chunk, its embedding bit for bit MLX's ops on those
+//! rows, each planted decode fault (no tail bite, the next head's bias, the sum order) moving words; exllamav3's CUDA
+//! output on the titan fixture (`cudaFixture`). Red checks: the reference with a planted fault (no head bias, no
+//! signed square root, no per-stream scale, no per-head norm) is far from the GPU; under the switch each kernel's
+//! planted defect is far from the reference. `Opts.pf` at prompt rows (`promptCase`): 0 words against both switches
+//! off at rows up to the 3,584-row prompt chunk, each kernel's planted defect moving words. `ProofEngram` puts the tiny
+//! Engram on the forward proofs' packs (src/engram_gemv_test.zig, src/dfly_gpu_tests.zig).
 
 const std = @import("std");
 const kit = @import("mlx_serve");
@@ -18,6 +21,7 @@ const mlx = kit.mlx;
 const ops = kit.mlx_ops;
 const root = @import("root.zig");
 const table_mod = @import("table.zig");
+const trellis = @import("trellis.zig");
 const hash_mod = @import("hash.zig");
 const fused = @import("fused.zig");
 const reference_mod = @import("../reference.zig");
@@ -46,7 +50,7 @@ fn bf16Of(x: f64) f64 {
     return @as(f32, @bitCast(r));
 }
 
-const Fault = enum { none, no_row_scale, no_signed_sqrt, no_hc_scale, no_head_norm };
+const Fault = enum { none, no_head_bias, no_signed_sqrt, no_hc_scale, no_head_norm };
 
 fn rmsInPlace(x: []f64) void {
     var ss: f64 = 0;
@@ -74,6 +78,16 @@ fn bf16Array(vals: []const f64, shape: []const c_int) !mlx.mlx_array {
     try mlx.check(mlx.mlx_astype(&cast, raw, .bfloat16, mlx.gpuStream()));
     try mlx.check(mlx.mlx_array_eval(cast));
     return cast;
+}
+
+/// The hash `Engram.openWith` builds for `cfg` over the token map `lookup` (pad id `pad_id`): the fixture's tables are
+/// written from it.
+fn hashOf(cfg: *const root.Config, lookup: []const i32, pad_id: u32) !hash_mod.Hash {
+    var tm = try hash_mod.TokenMap.init(gpa, lookup, pad_id);
+    defer tm.deinit(gpa);
+    var mods: [hash_mod.MAX_LAYERS][]const u64 = undefined;
+    for (0..cfg.n_layers) |k| mods[k] = cfg.moduliOf(k);
+    return hash_mod.Hash.init(cfg.layer_ids[0..cfg.n_layers], mods[0..cfg.n_layers], cfg.max_ngram, cfg.heads_per_ngram, cfg.seed, tm.compressed_vocab, tm.pad());
 }
 
 /// A layer geometry: hidden `d`, `n` heads of `hd` (2 orders of n / 2), its config.json, the table's rows (the sum of
@@ -164,17 +178,18 @@ fn Geo(comptime spec: Spec) type {
             }
         };
 
-        /// exllamav3 `forward_streams` + `forward` in f64 for one token: `rows` its N table rows (of layer 0 of the
-        /// fixture's table), `x` its H streams.
+        /// exllamav3 `forward_streams_reference` + `forward` in f64 for one token: `rows` its N table rows (of layer 0
+        /// of the fixture's table, row c of head c) decoded on the host (trellis.zig), `x` its H streams.
         pub fn reference(w: *const W, rows: [N]u32, keep: bool, x: *const [H][D]f64, fault: Fault) [H][D]f64 {
             var flat: [E]f64 = undefined;
+            var bias: [N * HD]u16 = undefined;
+            Fixture.biases(0, N, &bias);
+            if (fault == .no_head_bias) @memset(&bias, 0);
             for (0..N) |c| {
                 const e = flat[c * HD ..][0..HD];
-                for (e, 0..) |*v, j| {
-                    const code = table_mod.e4m3(Fixture.code(0, rows[c], j));
-                    const s: f64 = if (fault == .no_row_scale) 1 else Fixture.scale(0, rows[c]);
-                    v.* = bf16Of(@as(f64, code) * s);
-                }
+                var dec: [HD]u16 = undefined;
+                trellis.decodeRow(&Fixture.row(0, rows[c]), &bias, @intCast(c), &dec);
+                for (e, dec) |*v, b| v.* = trellis.f16Of(b);
                 if (fault != .no_head_norm) {
                     rmsInPlace(e);
                     for (e, 0..) |*v, j| v.* *= w.n_head[c * HD + j];
@@ -233,7 +248,9 @@ fn Geo(comptime spec: Spec) type {
                 const a = st.arena.allocator();
                 st.w = try W.random(a, 11);
                 st.cfg = (try root.Config.parse(gpa, config_json)).?;
-                st.fx = try Fixture.write(gpa, tag, &.{LAYER}, &.{spec.rows}, HD);
+                const h = try hashOf(&st.cfg, &lookup_table, PAD);
+                std.debug.assert(h.table_rows[0] == spec.rows);
+                st.fx = try Fixture.write(gpa, tag, &.{LAYER}, &h);
                 try st.w.put(a, &st.arrays, LAYER);
                 const lt = mlx.mlx_array_new_data(&lookup_table, &[_]c_int{VOCAB}, 1, .int32);
                 try st.arrays.put(a, "model.layers.1.engram_layer.lookup_table", lt);
@@ -329,9 +346,9 @@ fn Geo(comptime spec: Spec) type {
     };
 }
 
-const Tiny = Geo(.{ .d = 32, .n = 4, .hd = 8, .rows = 13 + 17 + 19 + 23, .json =
+const Tiny = Geo(.{ .d = 32, .n = 4, .hd = 96, .rows = 13 + 17 + 19 + 23, .json =
     \\{"image_token_id": 8, "text_config": {"hidden_size": 32, "hc_mult": 4, "engram_layer_ids": [2],
-    \\ "engram_max_ngram_size": 3, "engram_n_head_per_ngram": 2, "engram_n_embed_per_ngram": 16, "engram_pad_id": 9,
+    \\ "engram_max_ngram_size": 3, "engram_n_head_per_ngram": 2, "engram_n_embed_per_ngram": 192, "engram_pad_id": 9,
     \\ "engram_seed": 0, "engram_fp8_embedding": true,
     \\ "engram_layer_head_vocab_sizes": {"2": [[13, 17], [19, 23]]}}}
 });
@@ -363,7 +380,7 @@ test "hy4f gpu: engram red checks, each planted reference fault is far from the 
     const st = try Tiny.Setup.init("gpured", .{});
     defer st.deinit();
     const prompt = [_]u32{ 4, 5, 6, 9, 1, 8, 2 };
-    for ([_]Fault{ .no_row_scale, .no_signed_sqrt, .no_hc_scale, .no_head_norm }) |f| {
+    for ([_]Fault{ .no_head_bias, .no_signed_sqrt, .no_hc_scale, .no_head_norm }) |f| {
         const d = try Tiny.run(st, &prompt, &.{}, f);
         std.debug.print("hy4f gpu: engram fault {t}: max |gpu - f64| {e:.3}\n", .{ f, d });
         try testing.expect(d > 10 * tol);
@@ -385,8 +402,8 @@ test "hy4f gpu: engram masked positions (the pad) are left unchanged and an imag
         const before = Calls.now();
         const out = try g.contiguous(try st.e.apply(&g, b, LAYER, streams));
         try ops.eval(out);
-        // under the switch the 3 rows took the three launches
-        try testing.expectEqual(@as(u64, if (gemv) 3 else 0), Calls.now().since(before).total());
+        // under the switch the 3 rows took the three launches, off it the prologue alone
+        try testing.expectEqual(@as(u64, if (gemv) 3 else 1), Calls.now().since(before).total());
         const got = mlx.mlx_array_data_float32(out) orelse return error.NoData;
         const row = H * Tiny.D;
         try testing.expectEqualSlices(f32, xf[0..row], got[0..row]);
@@ -458,9 +475,10 @@ fn projOnKernel(rows: usize) bool {
 }
 
 /// One geometry's proof under the switch: decode and verify rows (1, 3, 6 after a 7-row prompt) on the three
-/// launches, 0 words off the switch off's (MLX's op chain, the served path whatever TF32); with TF32 off also within
-/// the float64 bar (with TF32 on MLX's chain is TF32's: the gap printed). The prompt's 7 rows bit for bit the switch
-/// off's with no launch. Red checks at 6 rows (and the gemv's at 1): each planted defect moves words.
+/// launches, 0 words off the switch off's (the prologue and MLX's op chain, the served path whatever TF32); with TF32
+/// off also within the float64 bar (with TF32 on MLX's chain is TF32's: the gap printed). The prompt's 7 rows bit for
+/// bit the switch off's on the prologue alone. Red checks at 6 rows (and the gemv's at 1): each planted defect moves
+/// words.
 fn exactCase(comptime G: type, tag_on: []const u8, tag_off: []const u8, reds: []const fused.Fault) !void {
     const off = try G.Setup.init(tag_off, .{});
     defer off.deinit();
@@ -494,7 +512,7 @@ fn exactCase(comptime G: type, tag_on: []const u8, tag_off: []const u8, reds: []
     {
         const k0 = Calls.now();
         const p_on = try G.gpuOut(on, a, &prompt, &.{});
-        try testing.expectEqual(@as(u64, 0), Calls.now().since(k0).total());
+        try testing.expectEqual(@as(u64, 1), Calls.now().since(k0).total());
         try testing.expectEqualSlices(f32, try G.gpuOut(off, a, &prompt, &.{}), p_on);
     }
     for (reds) |f| {
@@ -513,9 +531,9 @@ fn exactCase(comptime G: type, tag_on: []const u8, tag_off: []const u8, reds: []
     }
 }
 
-// `Opts.gemv` on the tiny layer (rows of 8 and 32: MLX's one-thread row sums): `exactCase`. Then the planted
-// misalignment: every layer keeps the f32 copies and its rows are bit for bit the switch off's at 1 ..= 7 rows,
-// with no launch.
+// `Opts.gemv` on the tiny layer (rows of 96 and 32: the key and value sums MLX's one-thread row sums): `exactCase`.
+// Then the planted misalignment: every layer keeps the f32 copies and its rows are bit for bit the switch off's at
+// 1 ..= 7 rows, on the prologue alone.
 test "hy4f gpu: engram gemv: the tiny layer on the three launches is bit for bit the switch off's at 1, 3 and 6 rows, its prompt rows too; a misaligned layer keeps the op chain bit for bit" {
     try exactCase(Tiny, "gemv1", "gemv0", &.{.gemv_order});
     const off = try Tiny.Setup.init("gemvmis0", .{});
@@ -537,7 +555,7 @@ test "hy4f gpu: engram gemv: the tiny layer on the three launches is bit for bit
         const hist = all[0 .. all.len - n - 3];
         const k0 = Calls.now();
         const got = try Tiny.gpuOut(mis, a, ids, hist);
-        try testing.expectEqual(@as(u64, 0), Calls.now().since(k0).total());
+        try testing.expectEqual(@as(u64, 1), Calls.now().since(k0).total());
         try testing.expectEqualSlices(f32, try Tiny.gpuOut(off, a, ids, hist), got);
     }
 }
@@ -547,7 +565,9 @@ test "hy4f gpu: engram gemv: the tiny layer on the three launches is bit for bit
 // (`kit.mlx_device.tf32Matmul`): gpu-test-tf32 runs this test again with TF32 on, the served path, where verify rows
 // take the copied NAX GEMM.
 test "hy4f gpu: engram gemv: Hy4's geometry on the three launches is bit for bit the switch off's at 1, 3 and 6 rows, its prompt rows too; each kernel's planted defect moves words" {
-    try exactCase(Hy4, "g4on", "g4off", &.{ .pro_order, .epi_order, .gemv_order, .nax_k_split });
+    // the prologue's sum order is held against MLX's ops on the decoded rows directly (`decodeView`'s test): its ulps in
+    // emb do not reach the streams at 1 row on these rows
+    try exactCase(Hy4, "g4on", "g4off", &.{ .pro_wrap, .pro_head, .epi_order, .gemv_order, .nax_k_split });
 }
 
 /// `T` seeded ids over the test vocabulary (pad and image among them: masked rows).
@@ -563,7 +583,8 @@ fn promptIds(a: std.mem.Allocator, T: usize) ![]u32 {
 /// matmuls and the epilogue (2 launches and 1 MLX projection a call), 0 words off both switches off's (MLX's op chain,
 /// the served path whatever TF32), on the f32 copies (`Opts.gemv` off) and on the joined bf16 weight (on); at 7
 /// rows with TF32 off also within the float64 bar. Red checks at `red_rows` on the f32 copies: each planted defect moves
-/// words (the prologue's with TF32 off: the TF32 projections absorb it). Then verify rows (6) without `Opts.gemv` stay on MLX's op chain bit for bit, no launch.
+/// words (the prologue's with TF32 off: the TF32 projections absorb it). Then verify rows (6) without `Opts.gemv` stay on the
+/// prologue and MLX's op chain bit for bit.
 fn promptCase(comptime G: type, comptime tag: []const u8, rows: []const usize, red_rows: []const usize, reds: []const fused.Fault) !void {
     const off = try G.Setup.init(tag ++ "0", .{});
     defer off.deinit();
@@ -625,14 +646,15 @@ fn promptCase(comptime G: type, comptime tag: []const u8, rows: []const usize, r
         const verify = [_]u32{ 3, 3, 7, 1, 2, 5 };
         const k0 = Calls.now();
         const got = try G.gpuOut(pf, sa, &verify, &hist);
-        try testing.expectEqual(@as(u64, 0), Calls.now().since(k0).total());
+        try testing.expectEqual(@as(u64, 1), Calls.now().since(k0).total());
         try testing.expectEqualSlices(f32, try G.gpuOut(off, sa, &verify, &hist), got);
     }
 }
 
 // `Opts.pf` on the tiny layer (rows of 8 and 32: MLX's one-thread row sums at any row count): `promptCase`.
 test "hy4f gpu: engram pf: the tiny layer at prompt rows (7, 33, 1024) on the prologue and epilogue is bit for bit the switches off's, on the f32 copies and the joined weight; each planted sum order moves words" {
-    try promptCase(Tiny, "pft", &.{ 7, 33, 1024 }, &.{ 7, 1024 }, &.{ .pro_order, .epi_order });
+    // (the prologue's sum order: `decodeView`'s test)
+    try promptCase(Tiny, "pft", &.{ 7, 33, 1024 }, &.{ 7, 1024 }, &.{.epi_order});
 }
 
 // `Opts.pf` at Hy4's geometry (the prologue's rows of 96, the epilogue's rows of 3072 on 768 threads with the
@@ -640,7 +662,93 @@ test "hy4f gpu: engram pf: the tiny layer at prompt rows (7, 33, 1024) on the pr
 // kernel; 3584 the prompt chunk, 3125 the 17,492-token prompt's last full chunk): `promptCase` with every red check of
 // the two kernels. gpu-test-tf32 runs it again with TF32 on, the served path.
 test "hy4f gpu: engram pf: Hy4's geometry at prompt rows (7, 31, 33, 1024, 3125, 3584) on the prologue and epilogue is bit for bit the switches off's, on the f32 copies and the joined weight; each kernel's planted defect moves words at 33 and 3584 rows" {
-    try promptCase(Hy4, "pfh", &.{ 7, 31, 33, 1024, 3125, 3584 }, &.{ 33, 3584 }, &.{ .pro_order, .epi_order, .epi_vec });
+    try promptCase(Hy4, "pfh", &.{ 7, 31, 33, 1024, 3125, 3584 }, &.{ 33, 3584 }, &.{ .pro_order, .pro_wrap, .pro_head, .epi_order, .epi_vec });
+}
+
+// ── the prologue's decode ──
+
+/// The prologue's view of a forward of `ids` after `hist` on `st`'s layer: its decoded rows (fp16 bits `[T N][96]`), its
+/// embedding (f32 `[T][E]`) and MLX's ops' head norm over those decoded rows (`layer.applyRows`' former chain: x *
+/// rsqrt(mean(x^2) + eps), then * n_head), and the words where the decoded rows are not the host decode's
+/// (trellis.zig) of the rows the store named, at the head of each token row's column.
+fn decodeView(comptime G: type, st: *G.Setup, a: std.mem.Allocator, ids: []const u32, hist: []const u32) !struct { rows: []u16, emb: []f32, mlx_emb: []f32, host_off: usize, head_off: usize } {
+    const layer = @import("layer.zig");
+    const T = ids.len;
+    const b = try st.e.prefetch(&.{.{ .ids = ids, .history = hist }});
+    defer st.e.finish(b);
+    try st.e.store.wait(b, 0);
+    const lr = &b.layers[0];
+    const w = &st.e.w[0];
+    const sm: fused.Small = .{ .n_head = w.n_head, .bias = w.bias, .n_key = w.n_key, .n_query = w.n_query, .scales = w.scales, .gamma = w.gamma };
+    const geo: fused.Geo = .{ .n = G.N, .hd = G.HD, .d = G.D, .h = H };
+    var g = ops.Graph.init(gpa, mlx.gpuStream());
+    defer g.deinit();
+    const dec = try g.contiguous(try fused.decoded(&g, sm, geo, @intCast(T), lr, b.keep));
+    const emb = try g.contiguous(try fused.embedding(&g, sm, geo, layer.rms_eps, layer.gate_floor, @intCast(T), lr, b.keep));
+    const x = try g.reshape(try g.astype(dec, .float32), &.{ @intCast(T), G.N, G.HD });
+    const ms = try g.mean(try g.square(x), -1, true);
+    const normed = try g.mul(x, try g.rsqrt(try g.add(ms, try g.scalar(layer.rms_eps, .float32))));
+    const me = try g.contiguous(try g.reshape(try g.mul(normed, w.n_head), &.{ @intCast(T), G.E }));
+    try ops.evalMany(&.{ dec, emb, me });
+    const dv = (mlx.mlx_array_data_float16(dec) orelse return error.NoData)[0 .. T * G.N * G.HD];
+    const rows = try a.alloc(u16, dv.len);
+    for (rows, dv) |*o, v| o.* = @bitCast(v);
+    var bias: [G.N * G.HD]u16 = undefined;
+    Fixture.biases(0, G.N, &bias);
+    var host_off: usize = 0;
+    var head_off: usize = 0;
+    for (0..T * G.N) |tn| {
+        const u = lr.slot[tn];
+        const n = tn % G.N;
+        head_off += @intFromBool(lr.heads[u] != n);
+        var want: [G.HD]u16 = undefined;
+        trellis.decodeRow(&Fixture.row(0, lr.uniq[u]), &bias, @intCast(n), &want);
+        for (want, rows[tn * G.HD ..][0..G.HD]) |x0, y0| host_off += @intFromBool(x0 != y0);
+    }
+    return .{
+        .rows = rows,
+        .emb = try a.dupe(f32, (mlx.mlx_array_data_float32(emb) orelse return error.NoData)[0 .. T * G.E]),
+        .mlx_emb = try a.dupe(f32, (mlx.mlx_array_data_float32(me) orelse return error.NoData)[0 .. T * G.E]),
+        .host_off = host_off,
+        .head_off = head_off,
+    };
+}
+
+// The prologue's decode at Hy4's geometry, at decode, verify and prompt rows (1, 6, 33, 3584 after 2 ids of history):
+// every token row's decoded fp16 words are the host decode's (trellis.zig, exllamav3's `ngram_dequant` rule) of the
+// row the store named, every row's head its column's; the embedding bit for bit MLX's ops on the decoded rows. Red
+// checks: no tail bite and the next head's bias move decoded words, the sum in another order moves the embedding's.
+test "hy4f gpu: engram decode: the prologue's decoded rows are the host decode's word for word at 1, 6, 33 and 3584 rows, its head norm MLX's ops' on them; a planted wrap, head or sum order moves words" {
+    const st = try Hy4.Setup.init("dec", .{});
+    defer st.deinit();
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const hist = [_]u32{ 4, 5 };
+    for ([_]usize{ 1, 6, 33, 3584 }) |T| {
+        const ids = try promptIds(a, T);
+        const v = try decodeView(Hy4, st, a, ids, &hist);
+        const m = differ(v.emb, v.mlx_emb);
+        std.debug.print("hy4f gpu: engram decode rows={d}: {d} token rows, {d}/{d} decoded words differ from the host decode, {d} heads off; embedding {d}/{d} words differ from MLX's ops on the decoded rows (max {e:.3})\n", .{ T, T * Hy4.N, v.host_off, v.rows.len, v.head_off, m.n, v.emb.len, m.max });
+        try testing.expectEqual(@as(usize, 0), v.host_off);
+        try testing.expectEqual(@as(usize, 0), v.head_off);
+        try testing.expectEqual(@as(usize, 0), m.n);
+        if (T != 6 and T != 3584) continue;
+        for ([_]fused.Fault{ .pro_wrap, .pro_head, .pro_order }) |f| {
+            fused.fault = f;
+            const r = decodeView(Hy4, st, a, ids, &hist);
+            fused.fault = .none;
+            const rv = try r;
+            var moved: usize = 0;
+            for (v.rows, rv.rows) |x0, y0| moved += @intFromBool(x0 != y0);
+            const me = differ(rv.emb, v.emb);
+            std.debug.print("hy4f gpu: engram decode red {s} rows={d}: {d}/{d} decoded words move, {d}/{d} embedding words\n", .{ @tagName(f), T, moved, v.rows.len, me.n, v.emb.len });
+            if (f == .pro_order) {
+                try testing.expectEqual(@as(usize, 0), moved);
+                try testing.expect(me.n > 0);
+            } else try testing.expect(moved > 0 and rv.host_off > 0);
+        }
+    }
 }
 
 // ── the tiny Engram on the forward proofs' packs ──
@@ -688,11 +796,11 @@ pub const ProofEngram = struct {
         const a = pe.arena.allocator();
         pe.w = try Tiny.W.random(a, 11);
         for (&pe.lookup, 0..) |*v, i| v.* = @intCast((i * 7) % 13);
-        pe.fields = try std.fmt.allocPrint(a, "\"engram_layer_ids\":[2],\"engram_max_ngram_size\":3,\"engram_n_head_per_ngram\":2,\"engram_n_embed_per_ngram\":16,\"engram_pad_id\":{d},\"engram_seed\":0,\"engram_fp8_embedding\":true,\"engram_layer_head_vocab_sizes\":{{\"2\":[[{d},{d}],[{d},{d}]]}}", .{ pad, moduli[0], moduli[1], moduli[2], moduli[3] });
-        pe.fx = try Fixture.write(gpa, tag, &.{LAYER}, &.{moduli[0] + moduli[1] + moduli[2] + moduli[3]}, Tiny.HD);
+        pe.fields = try std.fmt.allocPrint(a, "\"engram_layer_ids\":[2],\"engram_max_ngram_size\":3,\"engram_n_head_per_ngram\":2,\"engram_n_embed_per_ngram\":192,\"engram_pad_id\":{d},\"engram_seed\":0,\"engram_fp8_embedding\":true,\"engram_layer_head_vocab_sizes\":{{\"2\":[[{d},{d}],[{d},{d}]]}}", .{ pad, moduli[0], moduli[1], moduli[2], moduli[3] });
         var tm = try hash_mod.TokenMap.init(gpa, &pe.lookup, pad);
         defer tm.deinit(gpa);
         const h = try hash_mod.Hash.init(&[_]u32{2}, &[_][]const u64{&moduli}, 3, 2, 0, tm.compressed_vocab, tm.pad());
+        pe.fx = try Fixture.write(gpa, tag, &.{LAYER}, &h);
         const comp = try a.alloc(u32, tokens.len);
         for (comp, tokens) |*c, t| c.* = tm.of(t);
         const flat = try a.alloc(u32, tokens.len * Tiny.N);
@@ -765,8 +873,8 @@ fn ownedSum(e: *root.Engram) struct { arrays: usize, bytes: usize } {
     return .{ .arrays = arrays, .bytes = bytes };
 }
 
-// The open holds each layer's tensors once: the arrays its graph owns are the layer's own and the code table, their
-// bytes the shapes' sum (the f32 widenings the concats read, the per-projection keys and biases and the per-head and
+// The open holds each layer's tensors once: the arrays its graph owns are the layer's own and its table's head biases,
+// their bytes the shapes' sum (the f32 widenings the concats read, the per-projection keys and biases and the per-head and
 // per-stream norms, are not held beside their copies); the projections are the stored bf16, widened bit for bit with
 // `Opts.gemv` off, as stored in the one joined weight with it on.
 test "hy4f gpu: engram the open holds each layer's tensors once, their bytes the shapes' sum, the projections the stored bf16 widened bit for bit" {
@@ -779,10 +887,20 @@ test "hy4f gpu: engram the open holds each layer's tensors once, their bytes the
         const st = try G.Setup.init("gpuonce", .{});
         defer st.deinit();
         const got = ownedSum(st.e);
-        const want = (G.N * G.HD + H * D * E + H * D + D * E + D + 3 * H * D + D) * 4 + 256 * 4;
+        const want = (G.N * G.HD + H * D * E + H * D + D * E + D + 3 * H * D + D) * 4 + G.N * G.HD * 2;
         std.debug.print("hy4f gpu: engram open (gemv off) holds {d} arrays, {d} bytes (the shapes' sum {d})\n", .{ got.arrays, got.bytes, want });
         try testing.expect(st.e.w[0].kv == null);
         try testing.expectEqual(@as(usize, 9 + 1), got.arrays);
+        // the head biases the table's, as stored
+        var bias: [G.N * G.HD]u16 = undefined;
+        Fixture.biases(0, G.N, &bias);
+        var gb = ops.Graph.init(gpa, mlx.gpuStream());
+        defer gb.deinit();
+        const hb = try gb.contiguous(st.e.w[0].bias);
+        try ops.eval(hb);
+        try testing.expect(ops.dtype(hb) == .float16);
+        const hv = (mlx.mlx_array_data_float16(hb) orelse return error.NoData)[0 .. G.N * G.HD];
+        for (bias, hv) |bw, bg| try testing.expectEqual(bw, @as(u16, @bitCast(bg)));
         try testing.expectEqual(@as(usize, want), got.bytes);
         var g = ops.Graph.init(gpa, mlx.gpuStream());
         defer g.deinit();
@@ -798,7 +916,7 @@ test "hy4f gpu: engram the open holds each layer's tensors once, their bytes the
         const st = try G.Setup.init("gpuonce-gemv", .{ .gemv = true });
         defer st.deinit();
         const got = ownedSum(st.e);
-        const want = (G.N * G.HD + 3 * H * D + D) * 4 + (H + 1) * D * E * 2 + (H + 1) * D * 4 + 256 * 4;
+        const want = (G.N * G.HD + 3 * H * D + D) * 4 + (H + 1) * D * E * 2 + (H + 1) * D * 4 + G.N * G.HD * 2;
         std.debug.print("hy4f gpu: engram open (gemv on) holds {d} arrays, {d} bytes (the shapes' sum {d})\n", .{ got.arrays, got.bytes, want });
         try testing.expect(st.e.w[0].kv != null);
         try testing.expectEqual(@as(usize, 5 + 2 + 1), got.arrays);

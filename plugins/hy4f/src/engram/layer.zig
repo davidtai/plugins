@@ -1,12 +1,13 @@
-//! The Engram's MLX part: its small tensors as f32 arrays, and the update of the streams at an Engram layer.
-//! Reference: exllamav3 `HyV4Engram.forward_streams` and `forward` (the parity oracle), transformers
-//! `HYV4FlashEngramLayer.forward` (the same in bf16; see root.zig for where they differ).
+//! The Engram's MLX part: its small tensors as f32 arrays, the tables' head biases, and the update of the streams at an
+//! Engram layer.
+//! Reference: exllamav3 dev 2d79ab55 `PLELayer.forward_streams_reference` and `forward` (the parity oracle; see
+//! root.zig for where hy4f's arithmetic differs), transformers `HYV4FlashEngramLayer.forward`.
 //! copied_from: src/plugins/deepseek_v41/deepseek_v41.zig@c60de411 (`engramGateOps` 4660-4677)
 //! Edits: Hy4's gate per stream from its own key projection and key norm (DeepSeek: one key with the stream's
 //! `qk` scale), query = RMSNorm(stream) * norm_query (no `h * qk`), the norms' eps the fp32 epsilon, the signed sqrt as
 //! `sign(g) * sqrt(max(|g|, 1e-6))` (torch's `sign(0) = 0`), the value RMSNormed and scaled by `unified_pre_gamma`, the
-//! update `(gate + unified_per_hc_scales) * main`, the mask; the rows' fp8 decode, scale and bf16 rounding, the
-//! per-head RMSNorm and the projections ahead of it.
+//! update `(gate + unified_per_hc_scales) * main`, the mask; the rows' trellis decode and the per-head RMSNorm in one
+//! launch (fused.zig's prologue, on every path: no standalone decode), the projections after it.
 //! `Opts.gemv`: each layer's key and value projections kept as stored, bf16, joined in one
 //! `[(H + 1) D, E]` weight with their biases in one f32 `[(H + 1) D]` (no f32 copies), and its update at 1 ..= 6 rows
 //! in three launches, bit for bit the op chain's (fused.zig `update`); prompt rows widen the joined weight's slices to
@@ -24,6 +25,7 @@ const root = @import("root.zig");
 const store_mod = @import("store.zig");
 const hash_mod = @import("hash.zig");
 const table_mod = @import("table.zig");
+const trellis = @import("trellis.zig");
 const fused = @import("fused.zig");
 const small_gemv = @import("../small_gemv.zig");
 
@@ -40,6 +42,8 @@ pub const gate_floor: f32 = 1e-6;
 pub const LayerWeights = struct {
     /// [N, hd]
     n_head: Array,
+    /// [N, hd] f16: the table's `head_bias` (ngram_embedding.safetensors), as stored.
+    bias: Array,
     /// [H * D, E] and [H * D]: the H key projections stacked. Unset where `kv` is set.
     w_k: Array = .{},
     b_k: Array = .{},
@@ -67,8 +71,6 @@ pub const Engram = struct {
     store: *store_mod.Store,
     /// Owns every array below.
     owned: Graph,
-    /// f32 [256]: the e4m3fn code values.
-    lut: Array,
     w: [MAX_LAYERS]LayerWeights = undefined,
 
     /// The server's open: the LRU of `store.default_mb` MiB; `opts` the update's kernels; `pool` the pool's form.
@@ -81,7 +83,7 @@ pub const Engram = struct {
         const gemv = opts.gemv;
         const e = try gpa.create(Engram);
         errdefer gpa.destroy(e);
-        e.* = .{ .gpa = gpa, .cfg = c, .pf = opts.pf, .store = undefined, .owned = Graph.init(gpa, s), .lut = .{} };
+        e.* = .{ .gpa = gpa, .cfg = c, .pf = opts.pf, .store = undefined, .owned = Graph.init(gpa, s) };
         errdefer e.owned.deinit();
         var nb: [160]u8 = undefined;
 
@@ -108,11 +110,12 @@ pub const Engram = struct {
         const h = try hash_mod.Hash.init(c.layer_ids[0..c.n_layers], mods[0..c.n_layers], c.max_ngram, c.heads_per_ngram, c.seed, tm.compressed_vocab, tm.pad());
         var dec: [MAX_LAYERS]u32 = undefined;
         for (0..c.n_layers) |k| dec[k] = c.decoderLayer(k);
-        var tables = try table_mod.Tables.open(gpa, pack_dir, dec[0..c.n_layers], h.table_rows[0..c.n_layers], c.headDim());
+        // the tables' rows are 96 wide (trellis.zig): the config's head width must be theirs
+        if (c.headDim() != trellis.row_dim) return error.EngramGeometry;
+        var tables = try table_mod.Tables.open(gpa, pack_dir, dec[0..c.n_layers], h.table_rows[0..c.n_layers], c.cols(), c.max_ngram);
         errdefer tables.close();
-        // `store.Options.scales0`: the first Engram layer's row scales in RAM, read once here
-        if (pool.scales0) tables.holdScales(gpa, 0) catch |err| {
-            kit.log.err("hy4f: the held scales: the first Engram layer's scales (decoder layer {d}, {d} rows, F32 [rows, 1]) do not read whole from {s}: {s}\n", .{ dec[0], h.table_rows[0], table_mod.file_name, @errorName(err) });
+        for (0..c.n_layers) |k| tables.checkHash(k, h.offsets[k][0..c.cols()], h.moduli[k][0..c.cols()], h.mult[k][0..c.max_ngram]) catch |err| {
+            kit.log.err("hy4f: the Engram table of decoder layer {d} ({s}) was hashed with other offsets, sizes or multipliers than the config's and the token map's\n", .{ dec[k], table_mod.file_name });
             return err;
         };
 
@@ -166,6 +169,8 @@ pub const Engram = struct {
             }
             var lw: LayerWeights = .{
                 .n_head = try g.keep(try lg.concat(heads[0..c.cols()], 0)),
+                // the head biases' fp16 bits as stored
+                .bias = try g.adopt(mlx.mlx_array_new_data(tables.biasOf(k).ptr, &[_]c_int{ @intCast(c.cols()), hd }, 2, .float16)),
                 .n_key = try g.keep(try lg.concat(nk[0..H], 0)),
                 .n_query = try g.keep(try lg.concat(nq[0..H], 0)),
                 .scales = try g.keep(try lg.concat(sc[0..H], 0)),
@@ -210,15 +215,12 @@ pub const Engram = struct {
                 try outs.appendSlice(gpa, &.{ lw.w_k, lw.b_k, lw.w_v, lw.b_v });
             }
             e.w[k] = lw;
-            try outs.appendSlice(gpa, &.{ lw.n_head, lw.n_key, lw.n_query, lw.scales, lw.gamma });
+            try outs.appendSlice(gpa, &.{ lw.n_head, lw.bias, lw.n_key, lw.n_query, lw.scales, lw.gamma });
         }
         if (gemv) {
             const on = c.n_layers - not_bf16 - misaligned;
             if (on == c.n_layers) kit.log.info("hy4f: the Engram update: all {d} Engram layers' projections bf16 as stored, 16-byte aligned: their 1 to 6 rows on three launches\n", .{on}) else kit.log.warn("hy4f: the Engram update: {d} of {d} Engram layers keep MLX's op chain on f32 copies ({d} not bf16 as stored, {d} not 16-byte aligned)\n", .{ c.n_layers - on, c.n_layers, not_bf16, misaligned });
         }
-        const lut_v = table_mod.e4m3Table();
-        e.lut = try g.fromSlice(f32, &lut_v, &.{256});
-        try outs.append(gpa, e.lut);
         // Materialized now, so they hold no reference into the source's tensors.
         try ops.evalMany(outs.items);
         const mask: store_mod.MaskIds = .{ .pad = c.pad_id };
@@ -253,7 +255,7 @@ pub const Engram = struct {
     pub fn apply(e: *Engram, g: *Graph, b: *store_mod.Batch, layer: u32, streams: Array) !Array {
         const k = e.cfg.indexOf(layer) orelse return error.EngramLayer;
         try e.store.wait(b, k);
-        return applyRows(g, &e.w[k], e.lut, &e.cfg, e.pf, b.tokens, &b.layers[k], b.keep, streams);
+        return applyRows(g, &e.w[k], &e.cfg, e.pf, b.tokens, &b.layers[k], b.keep, streams);
     }
 };
 
@@ -276,12 +278,12 @@ fn rms(g: *Graph, x: Array) !Array {
 
 /// `apply` on a layer's rows: `lr` the batch's rows of this layer, `keep` its mask. A layer with `kv` (`Opts.gemv`)
 /// at 1 ..= 6 rows: the three launches (fused.zig `update`); `pf` (`Opts.pf`) at prompt rows: fused.zig's
-/// `prompt` on `kv` or the f32 copies; else MLX's op chain, on `kv`'s slices widened to f32 where set.
-pub fn applyRows(g: *Graph, w: *const LayerWeights, lut: Array, cfg: *const root.Config, pf: bool, tokens: u32, lr: *const store_mod.LayerRows, keep: []const f32, streams: Array) !Array {
+/// `prompt` on `kv` or the f32 copies; else fused.zig's prologue (the rows' decode and head norm) and MLX's op chain
+/// after it, on `kv`'s slices widened to f32 where set.
+pub fn applyRows(g: *Graph, w: *const LayerWeights, cfg: *const root.Config, pf: bool, tokens: u32, lr: *const store_mod.LayerRows, keep: []const f32, streams: Array) !Array {
     const T: c_int = @intCast(tokens);
     const N: c_int = @intCast(cfg.cols());
     const hd: c_int = @intCast(cfg.headDim());
-    const E: c_int = @intCast(cfg.engramSize());
     const D: c_int = @intCast(cfg.hidden);
     const H: c_int = @intCast(cfg.hc_mult);
     const sh = ops.shape(streams);
@@ -296,7 +298,7 @@ pub fn applyRows(g: *Graph, w: *const LayerWeights, lut: Array, cfg: *const root
     const out_shape = shape_buf[0..sh.len];
     const out_dtype = ops.dtype(streams);
     const geo: fused.Geo = .{ .n = N, .hd = hd, .d = D, .h = H };
-    const sm: fused.Small = .{ .n_head = w.n_head, .n_key = w.n_key, .n_query = w.n_query, .scales = w.scales, .gamma = w.gamma, .lut = lut };
+    const sm: fused.Small = .{ .n_head = w.n_head, .bias = w.bias, .n_key = w.n_key, .n_query = w.n_query, .scales = w.scales, .gamma = w.gamma };
     if (w.kv) |j| if (fused.takes(tokens, streams, geo)) return fused.update(g, j, sm, geo, rms_eps, gate_floor, tokens, lr, keep, streams);
     if (pf and fused.takesPrompt(tokens, streams, geo)) {
         const p: fused.Proj = if (w.kv) |j| .{ .joined = j } else .{ .copies = .{ .w_k = w.w_k, .b_k = w.b_k, .w_v = w.w_v, .b_v = w.b_v } };
@@ -311,17 +313,9 @@ pub fn applyRows(g: *Graph, w: *const LayerWeights, lut: Array, cfg: *const root
     const b_k = if (w.kv) |j| try c.sliceAxis(j.b, 0, 0, HD) else w.b_k;
     const w_v = if (w.kv) |j| try c.astype(try c.sliceAxis(j.w, 0, HD, HD + D), .float32) else w.w_v;
     const b_v = if (w.kv) |j| try c.sliceAxis(j.b, 0, HD, HD + D) else w.b_v;
-    const U: c_int = @intCast(lr.uniq.len);
-    const codes = try c.adopt(mlx.mlx_array_new_data(lr.codes.ptr, &[_]c_int{ U, hd }, 2, .uint8));
-    const scales = try c.adopt(mlx.mlx_array_new_data(lr.scales.ptr, &[_]c_int{ U, 1 }, 2, .float32));
-    const slot = try c.adopt(mlx.mlx_array_new_data(lr.slot.ptr, &[_]c_int{T * N}, 1, .uint32));
     const keep_a = try c.adopt(mlx.mlx_array_new_data(keep.ptr, &[_]c_int{ T, 1, 1 }, 3, .float32));
-    // bf16(code * scale), as the reference's fp8 round trip in bf16 (exllamav3 `HyV4EngramTable._decode`).
-    const vals = try c.take(lut, codes, 0);
-    const rows = try c.astype(try c.astype(try c.mul(vals, scales), .bfloat16), .float32);
-    var emb = try c.reshape(try c.take(rows, slot, 0), &.{ T, N, hd });
-    emb = try c.mul(try rms(&c, emb), w.n_head);
-    emb = try c.reshape(emb, &.{ T, E });
+    // the rows decoded and head-normed in the prologue (MLX's row sum in MLX's order: fused.zig)
+    const emb = try fused.embedding(&c, sm, geo, rms_eps, gate_floor, tokens, lr, keep);
     const key = try c.mul(try rms(&c, try c.reshape(try c.linear(emb, w_k, b_k), &.{ T, H, D })), w.n_key);
     const x = try c.astype(try c.reshape(streams, &.{ T, H, D }), .float32);
     const query = try c.mul(try rms(&c, x), w.n_query);
