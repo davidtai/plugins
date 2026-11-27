@@ -40,6 +40,10 @@ decline and the composed MLX ops run.
 `HY4F_DUMP=<dir>` (with `HY4F_DUMP_EVERY=1` and `HY4F_DUMP_LAYERS=<list>`) writes a forward's hidden states and logits
 to a folder, for comparing two builds byte for byte. It is a diagnostic and costs one check a forward when unset.
 
+`HY4F_ENGRAM_WARM=1` (a candidate, off by default) turns on the Engram store's keep-warm read
+(`src/engram/store.zig`): while forwards run, one table row is read into the store's own buffer whenever no read has
+ended for 20 ms, so the SSD does not idle between a decode's rounds. It moves no value the forward reads.
+
 ## Tests
 
 - `zig build mlx-free-test` (plugin.json's `test_step`): the parse, the cache layout, the bill, the float64 reference's
