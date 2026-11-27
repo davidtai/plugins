@@ -1,4 +1,5 @@
-//! The pack's DFly2 drafter (`dfly.safetensors`, bf16, dense; `dfly_reference.zig` is its float64 copy), as vLLM main
+//! The pack's DFly2 drafter (`dfly.safetensors`, dense: bf16 in our packs; the turboderp repack's projections fp16, its
+//! kv_b fp16, its sinks and fusion gate f32; `dfly_reference.zig` is its float64 copy), as vLLM main
 //! 8e45c458 runs it (`vllm/models/hy_v4/nvidia/dfly.py`, `dfly_speculator.py`, `dfly_inputs.py`,
 //! `dfly_target_reuse.py`; Flash's policy `vllm/models/hy_v4_flash/dfly_config.py`): its weights as the file holds
 //! them, each request slot's source row (the target's final normed hidden and its index layers' selections at the
@@ -26,7 +27,7 @@ const block: c_int = config.dfly_block;
 pub const Layer = struct {
     in_norm: Array,
     post_norm: Array,
-    /// Projections `[out, in]` as stored (bf16 in a pack).
+    /// Projections `[out, in]` as stored (bf16 or fp16 in a pack).
     q_a: Array,
     q_a_norm: Array,
     q_b: Array,
@@ -178,7 +179,6 @@ pub fn load(m: *const model.Model, src: *const quant_abi.Source) !*Dfly {
     const nope: c_int = @intCast(c.qk_nope);
     const vh: c_int = @intCast(c.v_head);
     const lat: c_int = @intCast(c.kv_lora_rank);
-    if (dc.kvb16) kit.log.info("hy4f: the drafter's kv_b matmuls on its halves as stored (bf16) where MLX's f32 matmuls run its NAX GEMM{s}\n", .{if (dc.lean) "; the lean load keeps the bf16 halves, not f32 ones" else ""});
     var t = g.scope();
     defer t.deinit();
     // the lean load's parts and their split live in `t`; without the switch the store keeps them, as stored
@@ -240,13 +240,65 @@ pub fn load(m: *const model.Model, src: *const quant_abi.Source) !*Dfly {
     for (g.owned.buf[0..g.owned.n]) |x| _ = mlx.mlx_vector_array_append_value(v, x);
     for (g.owned.heap.items) |x| _ = mlx.mlx_vector_array_append_value(v, x);
     try mlx.check(mlx.mlx_eval(v));
+    logPaths(d, c.dfly_gemv and mlx.streamIsGpu(m.s), mlx.streamIsGpu(m.s) and kit.mlx_device.tf32Matmul());
     return d;
+}
+
+/// The load's engagement lines for the drafter's dtype-keyed paths, once: `Config.dfly_gemv` (how many of the linears
+/// `lin` reads the small GEMV takes, by stored dtype; a warning naming those that stay on MLX's matmul) and
+/// `Dfly.kvb16` (kv_b's halves as stored on the kernel's NAX GEMM, or a warning where their dtype keeps MLX's f32
+/// matmul on them widened a call). `gemv`: the switch on a Metal stream; `nax`: the device runs MLX's NAX GEMM (Metal,
+/// NAX, TF32 on), where the kv_b GEMM serves; elsewhere both keep MLX's matmuls (the portable path), said once.
+fn logPaths(d: *const Dfly, gemv: bool, nax: bool) void {
+    if (gemv) {
+        var ws: [8 * max_l + 4]Array = undefined;
+        var n: usize = 0;
+        for (d.layers[0..d.cfg.layers]) |*ly| {
+            const lean = [5]Array{ ly.qkg, ly.q_b, ly.o, ly.mlp_gu, ly.mlp_down };
+            const plain = [8]Array{ ly.q_a, ly.q_b, ly.kv_a, ly.gate, ly.o, ly.mlp_gate, ly.mlp_up, ly.mlp_down };
+            const per: []const Array = if (d.cfg.lean) &lean else &plain;
+            @memcpy(ws[n..][0..per.len], per);
+            n += per.len;
+        }
+        const lean_rest = [3]Array{ d.eh, d.hc_gu, d.hc_down };
+        const plain_rest = [4]Array{ d.eh, d.hc_gate, d.hc_up, d.hc_down };
+        const rest: []const Array = if (d.cfg.lean) &lean_rest else &plain_rest;
+        @memcpy(ws[n..][0..rest.len], rest);
+        n += rest.len;
+        var bf: usize = 0;
+        var hf: usize = 0;
+        var other: ?ops.Dtype = null;
+        for (ws[0..n]) |w| switch (ops.dtype(w)) {
+            .bfloat16 => bf += 1,
+            .float16 => hf += 1,
+            else => |t| other = t,
+        };
+        if (other) |t|
+            kit.log.warn("hy4f: dfly_gemv: {d} of the drafter's {d} linears stored {s} stay on MLX's matmul (the small GEMV takes bf16 and fp16 as stored); {d} bf16, {d} fp16 on it\n", .{ n - bf - hf, n, @tagName(t), bf, hf })
+        else
+            kit.log.info("hy4f: dfly_gemv: all {d} of the drafter's linears on the small GEMV as stored ({d} bf16, {d} fp16)\n", .{ n, bf, hf });
+    }
+    if (d.cfg.kvb16) {
+        const t = ops.dtype(d.layers[0].wk);
+        if (!nax)
+            kit.log.info("hy4f: the drafter's kv_b matmuls: this device runs no NAX GEMM with TF32 (or no Metal): MLX's f32 matmul on its halves ({s}) widened a call\n", .{@tagName(t)})
+        else if (t == .bfloat16 or t == .float16)
+            kit.log.info("hy4f: the drafter's kv_b matmuls on its halves as stored ({s}) where MLX's f32 matmuls run its NAX GEMM{s}\n", .{ @tagName(t), if (d.cfg.lean) "; the lean load keeps the stored halves, not f32 ones" else "" })
+        else
+            kit.log.warn("hy4f: the drafter's kv_b is stored {s}: its matmuls stay on MLX's f32 matmul (the kv_b GEMM takes bf16 and fp16 halves)\n", .{@tagName(t)});
+    }
 }
 
 /// The lean load's fused weight: `parts` (each `[n_i, in]` as stored, row-contiguous) as one `[sum n_i, in]` the store
 /// keeps, built in `t` so the store keeps no part, and in `views` each part as a row slice of it: row-contiguous at a
-/// row offset, so a matmul on a slice runs the part's own kernel on the part's own words.
+/// row offset, so a matmul on a slice runs the part's own kernel on the part's own words. Parts of different dtypes are
+/// refused by name: MLX's concat would promote them (bf16 with fp16 to f32), a weight the bill prices as stored.
 fn keepFused(g: *Graph, t: *Graph, parts: []const Array, views: []const *Array) !Array {
+    const dt = ops.dtype(parts[0]);
+    for (parts[1..]) |p| if (ops.dtype(p) != dt) {
+        kit.log.err("hy4f: the drafter's lean load joins projections stored {s} and {s}: one dtype a join (the repack writes them alike)\n", .{ @tagName(dt), @tagName(ops.dtype(p)) });
+        return error.Hy4fDflyJoinDtypes;
+    };
     const f = try g.keep(try t.contiguous(try t.concat(parts, 0)));
     var at: c_int = 0;
     for (parts, views) |p, v| {
@@ -314,13 +366,16 @@ pub fn loadFile(m: *const model.Model, model_dir: []const u8) !*Dfly {
 /// `x @ w^T` with `x` in `w`'s stored dtype and `w` as stored, f32 out. Not the activation dtype: with act f32 an f32 `x`
 /// against bf16 drafter weights would make MLX promote every weight to f32 on every call (a 2 GB bf16 -> f32 copy and an
 /// f32 GEMV over 4 GB a round); the drafter's linears are MLX's, not turboexl3's, and keep control's bf16 inputs. With
-/// act bf16 this is the same call as before.
-/// `Config.dfly_gemv`: the plugin's small-M GEMV (`small_gemv.zig`) where it takes the call (bf16
-/// weights, 1 ..= 6 rows: every drafter call on a bf16 pack; f32 weights, the proof fixture's, stay on MLX's), its f32
+/// act bf16 this is the same call as before. fp16 weights (the turboderp repack's) take fp16 inputs, as exllamav3's
+/// drafter runs these linears (dev 2d79ab55 `hy_v4_flash_dfly.py`: the norms before them `out_dtype = torch.half`, the
+/// MLPs' `interm_dtype = torch.half`; its EXL3 kernels read fp16 rows).
+/// `Config.dfly_gemv`: the plugin's small-M GEMV (`small_gemv.zig`) where it takes the call (bf16 or fp16 weights,
+/// 1 ..= 6 rows: every drafter call on a pack; f32 weights, the proof fixture's, stay on MLX's, as `load` logs), its f32
 /// output in place of the cast.
 fn lin(m: *const model.Model, g: *Graph, x: Array, w: Array) !Array {
     const xw = try g.astype(x, ops.dtype(w));
-    if (m.cfg.dfly_gemv and ops.dtype(w) == .bfloat16 and small_gemv.rows(xw, w) != null) return small_gemv.gemv(g, xw, w);
+    // a Metal kernel: off Metal (a CUDA or CPU stream) MLX's matmul
+    if (m.cfg.dfly_gemv and mlx.streamIsGpu(g.s) and small_gemv.rows(xw, w) != null) return small_gemv.gemv(g, xw, w);
     return model.f32s(g, try g.linear(xw, w, null));
 }
 
@@ -441,10 +496,10 @@ fn attention(d: *const Dfly, m: *const model.Model, g: *Graph, ly: *const Layer,
 }
 
 /// `x @ w` for one of the drafter's kv_b halves `w` (`[1, H, K, N]`, f32 under `cfg.lean`, else as stored): under
-/// `Dfly.cfg.kvb16` on the stored bf16 half in MLX's NAX GEMM where it serves (`kvb_mix.matmulBf16`:
+/// `Dfly.cfg.kvb16` on the stored bf16 or fp16 half in MLX's NAX GEMM where it serves (`kvb_mix.matmulStored`:
 /// the same words), else MLX's f32 matmul on it widened (a no-op for the lean load's f32 halves).
 fn kvbDraft(d: *const Dfly, g: *Graph, x: Array, w: Array) !Array {
-    if (d.cfg.kvb16) if (try kvb_mix.matmulBf16(g, x, w)) |y| return y;
+    if (d.cfg.kvb16) if (try kvb_mix.matmulStored(g, x, w)) |y| return y;
     return g.matmul(x, try model.f32s(g, w));
 }
 
