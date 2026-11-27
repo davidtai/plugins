@@ -92,6 +92,93 @@ pub fn pack(sts: *const [row_dim]u16, scale_bits: u16, row: *[words]u16) void {
     };
 }
 
+/// exllamav3's own decode of sampled real table rows (the titan fixture `engram-trellis-fixture.safetensors`, made with
+/// exllamav3 dev 2d79ab55 on turboderp's sc_2.00bpw `ngram_embedding.safetensors`): per Engram layer L (1, 11, 21, 31)
+/// `layerL.packed` I16 `[n, 49]` (the rows as stored), `.row_id` I64 `[n]`, `.head_id` I32 `[n]`, `.head_bias` F16
+/// `[16, 96]`, `.head_offsets` I64 `[16]` and `.cuda_dequant` F16 `[n, 96]` (`ext.ngram_dequant`'s output). The path is
+/// `HY4F_ENGRAM_FIXTURE`'s; the tests that read it skip, saying so, where it is unset.
+pub const CudaFixture = struct {
+    pub const layers = [_]u32{ 1, 11, 21, 31 };
+    pub const Layer = struct {
+        n: usize,
+        stored: []const u16,
+        row_id: []const i64,
+        head_id: []const i32,
+        bias: []const u16,
+        offsets: []const i64,
+        sizes: []const i64,
+        mult: []const i64,
+        cuda: []const u16,
+    };
+    bytes: []align(16) u8,
+    layer: [layers.len]Layer,
+
+    pub const env = "HY4F_ENGRAM_FIXTURE";
+
+    /// The fixture at `HY4F_ENGRAM_FIXTURE`, null where the variable is unset; a file that does not read whole or lacks
+    /// a tensor is refused.
+    pub fn load(gpa: std.mem.Allocator) !?CudaFixture {
+        const p = std.c.getenv(env) orelse return null;
+        const fd = std.c.open(p, .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
+        if (fd < 0) return error.EngramFixtureMissing;
+        defer _ = std.c.close(fd);
+        const size: usize = @intCast(@max(std.c.lseek(fd, 0, std.c.SEEK.END), 0));
+        const bytes = try gpa.alignedAlloc(u8, .@"16", size);
+        errdefer gpa.free(bytes);
+        var done: usize = 0;
+        while (done < size) {
+            const n = std.c.pread(fd, bytes[done..].ptr, size - done, @intCast(done));
+            if (n <= 0) return error.EngramFixtureRead;
+            done += @intCast(n);
+        }
+        const hlen: usize = @intCast(std.mem.readInt(u64, bytes[0..8], .little));
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        defer arena.deinit();
+        const hdr = try std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), bytes[8 .. 8 + hlen], .{});
+        const base = 8 + hlen;
+        var f: CudaFixture = .{ .bytes = bytes, .layer = undefined };
+        for (layers, 0..) |l, i| {
+            const T = struct {
+                fn get(h: std.json.Value, all: []const u8, b: usize, layer: u32, comptime what: []const u8, comptime E: type) ![]const E {
+                    var nb: [64]u8 = undefined;
+                    const name = try std.fmt.bufPrint(&nb, "layer{d}." ++ what, .{layer});
+                    const v = h.object.get(name) orelse return error.EngramFixtureTensor;
+                    const offs = v.object.get("data_offsets").?.array.items;
+                    const lo: usize = @intCast(offs[0].integer);
+                    const hi: usize = @intCast(offs[1].integer);
+                    const raw = all[b + lo .. b + hi];
+                    if (raw.len % @sizeOf(E) != 0 or @intFromPtr(raw.ptr) % @alignOf(E) != 0) return error.EngramFixtureTensor;
+                    return @as([*]const E, @ptrCast(@alignCast(raw.ptr)))[0 .. raw.len / @sizeOf(E)];
+                }
+            };
+            const packed_rows = try T.get(hdr, bytes, base, l, "packed", u16);
+            const L: Layer = .{
+                .n = packed_rows.len / words,
+                .stored = packed_rows,
+                .row_id = try T.get(hdr, bytes, base, l, "row_id", i64),
+                .head_id = try T.get(hdr, bytes, base, l, "head_id", i32),
+                .bias = try T.get(hdr, bytes, base, l, "head_bias", u16),
+                .offsets = try T.get(hdr, bytes, base, l, "head_offsets", i64),
+                .sizes = try T.get(hdr, bytes, base, l, "head_vocab_sizes", i64),
+                .mult = try T.get(hdr, bytes, base, l, "layer_multipliers", i64),
+                .cuda = try T.get(hdr, bytes, base, l, "cuda_dequant", u16),
+            };
+            if (L.row_id.len != L.n or L.head_id.len != L.n or L.cuda.len != L.n * row_dim or L.bias.len != 16 * row_dim) return error.EngramFixtureTensor;
+            f.layer[i] = L;
+        }
+        return f;
+    }
+
+    pub fn deinit(f: *CudaFixture, gpa: std.mem.Allocator) void {
+        gpa.free(f.bytes);
+    }
+
+    /// Row `r` of layer `i` as the decode reads it.
+    pub fn row(f: *const CudaFixture, i: usize, r: usize) *const [words]u16 {
+        return f.layer[i].stored[r * words ..][0..words];
+    }
+};
+
 // ── tests ──
 
 const testing = std.testing;
@@ -163,4 +250,58 @@ test "hy4f engram trellis: the decode is codebook times scale plus the head's bi
     decodeRow(&row, &bias, 1, &red);
     fault = .none;
     try testing.expect(!std.mem.eql(u16, &out, &red));
+}
+
+test "hy4f engram trellis: the host decode is exllamav3's CUDA decode word for word on every row of the titan fixture, each row's head the one its id names; the planted wrap and head are caught" {
+    var f = (try CudaFixture.load(testing.allocator)) orelse {
+        std.debug.print("hy4f engram trellis fixture: {s} unset: skipped\n", .{CudaFixture.env});
+        return error.SkipZigTest;
+    };
+    defer f.deinit(testing.allocator);
+    for (CudaFixture.layers, 0..) |l, i| {
+        const L = f.layer[i];
+        var offs: [16]u64 = undefined;
+        for (&offs, L.offsets) |*o, x| o.* = @intCast(x);
+        var heads_off: usize = 0;
+        var words_off: usize = 0;
+        var red: [2]usize = .{ 0, 0 };
+        for (0..L.n) |r| {
+            const h = headOf(&offs, @intCast(L.row_id[r]));
+            heads_off += @intFromBool(h != L.head_id[r]);
+            var out: [row_dim]u16 = undefined;
+            decodeRow(f.row(i, r), L.bias, @intCast(L.head_id[r]), &out);
+            for (out, L.cuda[r * row_dim ..][0..row_dim]) |x, y| words_off += @intFromBool(x != y);
+            for ([_]Fault{ .wrap, .head }, 0..) |fl, k| {
+                fault = fl;
+                decodeRow(f.row(i, r), L.bias, @intCast(L.head_id[r]), &out);
+                fault = .none;
+                for (out, L.cuda[r * row_dim ..][0..row_dim]) |x, y| red[k] += @intFromBool(x != y);
+            }
+        }
+        std.debug.print("hy4f engram trellis fixture layer {d}: {d} rows, {d}/{d} words differ from exllamav3's CUDA decode, {d} heads off; red wrap {d} words, red head {d} words\n", .{ l, L.n, words_off, L.n * row_dim, heads_off, red[0], red[1] });
+        try testing.expectEqual(@as(usize, 0), words_off);
+        try testing.expectEqual(@as(usize, 0), heads_off);
+        try testing.expect(red[0] > 0 and red[1] > 0);
+    }
+    // the tables' hash parameters are hy4f's own: the multipliers NumPy draws for config ids 2, 12, 22, 32 over the
+    // pack's token map, the config's moduli for ids 2 and 32 (testdata/hash_vectors.json), offsets their running sum
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const V = struct { mults: std.json.Value, moduli: std.json.Value };
+    const v = try std.json.parseFromSliceLeaky(V, arena.allocator(), @embedFile("testdata/hash_vectors.json"), .{ .ignore_unknown_fields = true });
+    for (CudaFixture.layers, 0..) |l, i| {
+        var nb: [8]u8 = undefined;
+        const id = try std.fmt.bufPrint(&nb, "{d}", .{l + 1});
+        const want = v.mults.object.get(id).?.array.items;
+        try testing.expectEqual(want.len, f.layer[i].mult.len);
+        for (want, f.layer[i].mult) |w, m| try testing.expectEqual(w.integer, m);
+        var sum: i64 = 0;
+        for (f.layer[i].sizes, f.layer[i].offsets) |sz, o| {
+            try testing.expectEqual(sum, o);
+            sum += sz;
+        }
+        if (v.moduli.object.get(id)) |mods| {
+            for (mods.array.items, f.layer[i].sizes) |w, sz| try testing.expectEqual(w.integer, sz);
+        }
+    }
 }

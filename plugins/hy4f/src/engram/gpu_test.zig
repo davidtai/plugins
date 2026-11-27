@@ -24,6 +24,7 @@ const table_mod = @import("table.zig");
 const trellis = @import("trellis.zig");
 const hash_mod = @import("hash.zig");
 const fused = @import("fused.zig");
+const store_mod = @import("store.zig");
 const reference_mod = @import("../reference.zig");
 const gt = @import("../gpu_tests.zig");
 const Fixture = table_mod.Fixture;
@@ -748,6 +749,56 @@ test "hy4f gpu: engram decode: the prologue's decoded rows are the host decode's
                 try testing.expect(me.n > 0);
             } else try testing.expect(moved > 0 and rv.host_off > 0);
         }
+    }
+}
+
+// exllamav3's own CUDA decode on the titan fixture's sampled real rows (trellis.CudaFixture, `HY4F_ENGRAM_FIXTURE`):
+// the prologue's decoded rows, at Hy4's 16 heads, bit for bit exllamav3's on every fixture row of the 4 layers, each
+// row's bias the fixture's head id's; the planted wrap and head move words.
+test "hy4f gpu: engram decode: the prologue's decoded rows are exllamav3's CUDA decode word for word on every row of the titan fixture; the planted wrap and head move words" {
+    var fx = (try trellis.CudaFixture.load(gpa)) orelse {
+        std.debug.print("hy4f gpu: engram decode fixture: {s} unset: skipped\n", .{trellis.CudaFixture.env});
+        return error.SkipZigTest;
+    };
+    defer fx.deinit(gpa);
+    for (trellis.CudaFixture.layers, 0..) |l, i| {
+        const L = fx.layer[i];
+        const N: usize = 16;
+        const T = (L.n + N - 1) / N;
+        // the fixture's rows as the store's distinct rows, each token row (t, n) reading row (t N + n) mod rows
+        const uniq = try gpa.alloc(u32, L.n);
+        defer gpa.free(uniq);
+        for (uniq, L.row_id) |*u, r| u.* = @intCast(r);
+        const heads = try gpa.alloc(u8, L.n);
+        defer gpa.free(heads);
+        for (heads, L.head_id) |*h, x| h.* = @intCast(x);
+        const slot = try gpa.alloc(u32, T * N);
+        defer gpa.free(slot);
+        for (slot, 0..) |*sl, k| sl.* = @intCast(k % L.n);
+        const keep = try gpa.alloc(f32, T);
+        defer gpa.free(keep);
+        @memset(keep, 1);
+        const lr: store_mod.LayerRows = .{ .uniq = uniq, .slot = slot, .rows = @constCast(std.mem.sliceAsBytes(L.stored)), .heads = heads };
+        var g = ops.Graph.init(gpa, mlx.gpuStream());
+        defer g.deinit();
+        const bias = try g.adopt(mlx.mlx_array_new_data(L.bias.ptr, &[_]c_int{ 16, 96 }, 2, .float16));
+        const ones: [16 * 96]f32 = @splat(1);
+        const one = try g.fromSlice(f32, &ones, &.{ 16, 96 });
+        const sm: fused.Small = .{ .n_head = one, .bias = bias, .n_key = one, .n_query = one, .scales = one, .gamma = one };
+        const geo: fused.Geo = .{ .n = 16, .hd = 96, .d = 3072, .h = H };
+        var off: [3]usize = .{ 0, 0, 0 };
+        for ([_]fused.Fault{ .none, .pro_wrap, .pro_head }, 0..) |f, k| {
+            fused.fault = f;
+            const d = g.contiguous(try fused.decoded(&g, sm, geo, @intCast(T), &lr, keep));
+            fused.fault = .none;
+            const dec = try d;
+            try ops.eval(dec);
+            const dv = (mlx.mlx_array_data_float16(dec) orelse return error.NoData)[0 .. L.n * 96];
+            for (dv, L.cuda) |x, y| off[k] += @intFromBool(@as(u16, @bitCast(x)) != y);
+        }
+        std.debug.print("hy4f gpu: engram decode fixture layer {d}: {d} rows, {d}/{d} decoded words differ from exllamav3's CUDA decode; red wrap {d} words, red head {d} words\n", .{ l, L.n, off[0], L.n * 96, off[1], off[2] });
+        try testing.expectEqual(@as(usize, 0), off[0]);
+        try testing.expect(off[1] > 0 and off[2] > 0);
     }
 }
 
