@@ -171,6 +171,9 @@ pub fn load(ctx: *const abi.LoadCtx) !*Loaded {
     // any forward; off, pg2 off there. With the fused o_proj prepare, o_proj runs here from the gate's prepared rows,
     // split K on.
     if (c.pg2_arms) t3.hy4f_pg2.serve(c.gate_prep_fused) else t3.hy4f_pg2.unserve();
+    // The pack's codebook (`Config.codebook`) for every fused finish's turboexl3 call (gate_fused.zig `projOf`), set
+    // once here, at each load (the process's one loaded pack).
+    gate_fused.useCodebook(c.codebook);
     ld.m = .{
         .cfg = c,
         .s = s,
@@ -290,6 +293,13 @@ pub fn load(ctx: *const abi.LoadCtx) !*Loaded {
             .mlp = mlp,
         };
     }
+    // An EXL3 head from turboexl3_hy4f on a config without a codebook: the fused finishes could not decode its linears
+    // (`projOf` null), so the load is refused by name rather than run them all on the chain unseen.
+    if (gate_fused.trellisOf(&ld.m.head) != null and c.codebook == null) {
+        kit.log.err("hy4f: turboexl3_hy4f loaded the pack's EXL3 linears, but its config names no exllamav3 codebook\n", .{});
+        return error.Hy4CodebookUnread;
+    }
+    if (c.codebook) |cb| if (gate_fused.trellisOf(&ld.m.head) != null) kit.log.info("hy4f: EXL3 codebook {s}: the fused finishes decode with it\n", .{@tagName(cb)});
     if (c.router_nax) kit.log.info("hy4f: {d} of {d} MoE routers fp16 as stored (no f32 copy), their logits in MLX's kernels reading the fp16, bit for bit; {d} kept the f32 copy (not fp16 or not 16-byte aligned)\n", .{ nax_layers - nax_kept, nax_layers, nax_kept });
     try evalStore(g);
     try ld.quant.eval();

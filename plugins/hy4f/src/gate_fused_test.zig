@@ -86,9 +86,13 @@ const qb_config_json =
     \\"norm_topk_prob":true,"engram_layer_ids":[]}}
 ;
 
+/// The codebook the stand-in table's `matmul` decodes with: the fixture pack's (`GateFixture.Opts.codebook`), as
+/// turboexl3_hy4f's reads it from the pack at `open`; the model plugin's own copy (`gate_fused.dec`) comes from its load.
+pub var stand_dec: t3.format.Decode = .mcg;
+
 /// A stand-in for turboexl3_hy4f's table in a test without a host: its name (the claimant `gate_fused.projOf` reads) and
-/// its `matmul`, the quant plugin's own body (`t3.linear` at mcg); every other entry refuses (the fixture's weights are
-/// already loaded).
+/// its `matmul`, the quant plugin's own body (`t3.linear` at the pack's codebook, `stand_dec`); every other entry
+/// refuses (the fixture's weights are already loaded).
 const Stand = struct {
     const no = quant_abi.Verdict.refuse(.unsupported, "hy4f gpu: stand-in table");
     fn claims(_: quant_abi.Str, _: quant_abi.Str) callconv(.c) quant_abi.Claim {
@@ -109,7 +113,7 @@ const Stand = struct {
     }
     fn release(_: *quant_abi.Weight) callconv(.c) void {}
     fn matmul(w: *const quant_abi.Weight, x: quant_abi.Array, s: quant_abi.Stream, out: *quant_abi.Array) callconv(.c) quant_abi.Verdict {
-        const y = t3.linear(.{ .ctx = s.ctx }, .{ .ctx = x.ctx }, .{ .ctx = w.w.ctx }, .{ .ctx = w.scales.ctx }, .{ .ctx = w.biases.ctx }, .mcg) catch |e| return quant_abi.Verdict.named(.failed, @errorName(e));
+        const y = t3.linear(.{ .ctx = s.ctx }, .{ .ctx = x.ctx }, .{ .ctx = w.w.ctx }, .{ .ctx = w.scales.ctx }, .{ .ctx = w.biases.ctx }, stand_dec) catch |e| return quant_abi.Verdict.named(.failed, @errorName(e));
         out.* = .{ .ctx = y.ctx };
         return .ok;
     }
@@ -172,7 +176,9 @@ pub const GateFixture = struct {
         return .{ .w = .{ .ctx = tr.ctx }, .ext = ext };
     }
 
-    pub const Opts = struct { mlp_exl3: bool = false, qb_exl3: bool = false, kvb_f16: bool = false, qa_exl3: bool = false, kva_exl3: bool = false };
+    /// `codebook`: the pack's exllamav3 codebook, its config's `quantization_config.codebook` (the parse reads it and the
+    /// load hands it to the fused finishes) and the stand-in table's (`stand_dec`); every EXL3 linear's words decode under it.
+    pub const Opts = struct { mlp_exl3: bool = false, qb_exl3: bool = false, kvb_f16: bool = false, qa_exl3: bool = false, kva_exl3: bool = false, codebook: config.Codebook = .mcg };
 
     pub fn init(opts: Opts) !*GateFixture {
         // the process's TF32 (the fixture's proofs are word for word under either), asserted against MLX's own matmul
@@ -180,10 +186,16 @@ pub const GateFixture = struct {
         const saved = config.options;
         defer config.options = saved;
         config.options.hc_fused = true;
-        const json: []const u8 = if (opts.qb_exl3) qb_config_json else gate_config_json;
+        const base_json: []const u8 = if (opts.qb_exl3) qb_config_json else gate_config_json;
         const f = try gpa.create(GateFixture);
         f.* = .{ .arena = std.heap.ArenaAllocator.init(gpa), .model = undefined };
         const a = f.arena.allocator();
+        // the pack's exllamav3 quantization_config, its codebook the fixture's
+        const json = try std.mem.concat(a, u8, &.{ "{\"quantization_config\":{\"quant_method\":\"exl3\",\"codebook\":\"", @tagName(opts.codebook), "\"},", base_json[1..] });
+        stand_dec = switch (opts.codebook) {
+            .mcg => .mcg,
+            .mul1 => .mul1,
+        };
         const mem: kit.sdk.fixture.MemDir = .{ .files = &.{.{ .name = "config.json", .bytes = json }} };
         const dir = mem.packDir();
         if (!config.parseWith(&dir, abi.Str.of(json), .{}, null, false, config.options, &f.parsed).isOk()) return error.ParseRefused;

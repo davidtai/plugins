@@ -19,6 +19,7 @@ const pf_reuse = @import("pf_reuse.zig");
 const hc_mod = @import("hc.zig");
 const norm_fused = @import("norm_fused.zig");
 const Cfg = @import("../config.zig").Config;
+const Codebook = @import("../config.zig").Codebook;
 const t3 = @import("turboexl3");
 
 const testing = std.testing;
@@ -264,18 +265,27 @@ fn everyOn(c: *Cfg) void {
 }
 
 // Every norm finish with the gate, SwiGLU and q_b rope finishes on the fixture with every reach EXL3: each option's
-// calls at its sites
-test "hy4f gpu: fused finishes all: every norm finish with the fused gate, SwiGLU and q_b rope (fusedfin) gives every logit of every option off word for word (a 40-row and a 20-row prompt chunk, three decode steps, a 6-row verify forward), every option off and with the route options on, the rows bf16 and f32" {
+// calls at its sites; on an mcg pack and on a mul1 pack (the pack's codebook through the parse and the load to every
+// fused finish, the stand-in table's `matmul` at the same codebook). Red: on each, the fused finishes decoding with the
+// other codebook (`gate_fused.useCodebook`) must move the logits.
+test "hy4f gpu: fused finishes all: every norm finish with the fused gate, SwiGLU and q_b rope (fusedfin) gives every logit of every option off word for word (a 40-row and a 20-row prompt chunk, three decode steps, a 6-row verify forward), every option off and with the route options on, the rows bf16 and f32, on an mcg and on a mul1 pack; red: the finishes at the other codebook move them" {
     if (gt.skip()) return error.SkipZigTest;
     try gt.tf32Default("hy4f gpu: every fused finish's proof (fusedfin)");
     pf_reuse.min_rows = 1;
     defer pf_reuse.min_rows = 2048;
+    var failed: usize = 0;
+    for ([_]Codebook{ .mcg, .mul1 }) |cb| failed += try allFinishes(cb);
+    try testing.expectEqual(@as(usize, 0), failed);
+}
+
+fn allFinishes(cb: Codebook) !usize {
     const f = try gft.GateFixture.init(.{
         .mlp_exl3 = true,
         .qb_exl3 = true,
         .kvb_f16 = true,
         .qa_exl3 = true,
         .kva_exl3 = true,
+        .codebook = cb,
     });
     defer f.deinit();
     const m = &f.loaded().m;
@@ -315,7 +325,20 @@ test "hy4f gpu: fused finishes all: every norm finish with the fused gate, SwiGL
         for (want) |w| finite += @intFromBool(std.math.isFinite(@as(f32, @bitCast(w))));
         const ok = want.len == got.len and finite == want.len and apart == 0 and bad_counts == 0;
         failed += @intFromBool(!ok);
-        std.debug.print("hy4f fused finishes all route={any} act={s} logits={d} finite={d} differing={d} options_off_count={d} {s}\n", .{ route, @tagName(act), want.len, finite, apart, bad_counts, if (ok) "PASS" else "FAIL" });
+        std.debug.print("hy4f fused finishes all codebook={s} route={any} act={s} logits={d} finite={d} differing={d} options_off_count={d} {s}\n", .{ @tagName(cb), route, @tagName(act), want.len, finite, apart, bad_counts, if (ok) "PASS" else "FAIL" });
+        if (!route or act != .bfloat16) continue;
+        // red: every finish decoding with the other codebook than the pack's (the stand-in table's `matmul` keeps the
+        // pack's): the logits must move
+        const other: Codebook = if (cb == .mcg) .mul1 else .mcg;
+        @import("gate_fused.zig").useCodebook(other);
+        everyOn(&m.cfg);
+        var t2: Tally = undefined;
+        const red = sequence(f, counts[0].c, &t2);
+        allOff(&m.cfg);
+        @import("gate_fused.zig").useCodebook(cb);
+        const moved = gft.wordsApart(want, try red);
+        failed += @intFromBool(moved == 0);
+        std.debug.print("hy4f fused finishes all red codebook={s} finishes_at={s} differing={d}/{d} {s}\n", .{ @tagName(cb), @tagName(other), moved, want.len, if (moved > 0) "PASS" else "FAIL" });
     };
-    try testing.expectEqual(@as(usize, 0), failed);
+    return failed;
 }

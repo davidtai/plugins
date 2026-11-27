@@ -1,8 +1,10 @@
 # hy4f
 
 Serves Tencent Hy4-flash (`model_type` `hy_v4_flash`) as a text model. The forward is this plugin's. An EXL3 pack
-(OpensourceWTF/Hy4-flash-exl3) runs its projections and routed experts through the turboexl3_hy4f quant plugin, which
-must be installed beside it.
+(OpensourceWTF/Hy4-flash-exl3, codebook mcg, or turboderp/Hy4-flash-exl3 sc_2.00bpw repacked, codebook mul1) runs its
+projections and routed experts through the turboexl3_hy4f quant plugin, which must be installed beside it. The pack's
+codebook (`quantization_config.codebook`) is read at the parse; the fused finishes decode with it. An exllamav3 pack
+that names another codebook, or none, is refused.
 
     scripts/build.sh hy4f                               # from the repo root: the MLX-free tests, then ReleaseFast
     zig build gpu-test -Dmlx-lib=<dir>                  # in the plugin's folder, against the server's MLX (libmlx, libmlxc)

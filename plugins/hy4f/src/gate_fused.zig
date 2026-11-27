@@ -2,7 +2,7 @@
 //! this plugin's own turboexl3 (`t3.linearGateMulAt`, models/hy4f/gate.zig). The chain it replaces (model.zig
 //! `attention`): o's transpose copy to [1, S, H v], the gate's linear in `act`, its f32 copy, MLX's sigmoid, the f32
 //! multiply and the cast to `act` before o_proj. The fused call runs the gate's inner product by turboexl3 `linear`'s
-//! own launches at these rows (the quant plugin's `matmul` is `t3.linear` at mcg), then a finish that writes
+//! own launches at these rows (the quant plugin's `matmul` is `t3.linear` at the pack's codebook), then a finish that writes
 //! `act`(o * sigmoid(gate)) with o read where it lies: the rows [1, S, H, v] kv_b's kernel wrote (`Model.kvb_pf`,
 //! `kvb_mix.matmulRows`: o is their transposed view, which the launch would copy back to [1, H, S, v]), else o's own
 //! [1, H, S, v]; o_proj reads the product as it is: every word the chain's, at either `act`. Decode rows (<= 16), a gate
@@ -20,6 +20,7 @@ const ops = kit.mlx_ops;
 const log = kit.log;
 const t3 = @import("turboexl3");
 const tkit = @import("turboexl3_kit");
+const config = @import("../config.zig");
 
 const Array = ops.Array;
 const Graph = ops.Graph;
@@ -43,6 +44,23 @@ pub fn bind(host_raw: ?*const anyopaque) void {
     if (host_raw != null) if (kit.host.Host.of(host_raw)) |h| tkit.bind(h.t) else |_| {};
 }
 
+/// The pack's EXL3 codebook as turboexl3 decodes it (`Config.codebook`), set at load (`useCodebook`) before any forward:
+/// the codebook of every turboexl3_hy4f linear (that plugin reads it from the same quantization_config and refuses a
+/// linear whose marker disagrees), so every fused finish decodes with it. Null (a pack without one): `projOf` gives no
+/// projection and every fused path runs the chain.
+pub var dec: ?t3.format.Decode = null;
+
+/// At load: the pack's codebook, `dec`
+pub fn useCodebook(cb: ?config.Codebook) void {
+    dec = if (cb) |c| switch (c) {
+        .mcg => t3.format.Decode.mcg,
+        .mul1 => t3.format.Decode.mul1,
+    } else null;
+}
+
+/// A turboexl3_hy4f EXL3 linear as a fused finish hands it to turboexl3: its trellis, suh and svh and the pack's codebook
+pub const Exl3 = struct { p: t3.Proj, dec: t3.format.Decode };
+
 /// A weight is an EXL3 trellis: integer 16-bit [in/16, out/16, n], beside its suh and svh (f16).
 pub fn isTrellis(w: mlx.mlx_array, suh: mlx.mlx_array, svh: mlx.mlx_array) bool {
     if (w.ctx == null or suh.ctx == null or svh.ctx == null) return false;
@@ -54,7 +72,7 @@ pub fn isTrellis(w: mlx.mlx_array, suh: mlx.mlx_array, svh: mlx.mlx_array) bool 
 
 /// `l`'s trellis, suh and svh where turboexl3_hy4f loaded it as an EXL3 linear without a bias; null for any other
 /// projection.
-pub fn projOf(l: *const Linear) ?t3.Proj {
+pub fn trellisOf(l: *const Linear) ?t3.Proj {
     const e = l.ext orelse return null;
     if (l.bias.ctx != null or !std.mem.eql(u8, e.t.name.slice(), claimant)) return null;
     const w: mlx.mlx_array = .{ .ctx = e.w.w.ctx };
@@ -64,15 +82,22 @@ pub fn projOf(l: *const Linear) ?t3.Proj {
     return .{ .trellis = w, .suh = suh, .svh = svh };
 }
 
+/// `trellisOf(l)` with the pack's codebook (`dec`), what every fused finish's turboexl3 call takes; null for any other
+/// projection, or before the load set the codebook.
+pub fn projOf(l: *const Linear) ?Exl3 {
+    const d = dec orelse return null;
+    return .{ .p = trellisOf(l) orelse return null, .dec = d };
+}
+
 /// o_proj's input `act`(o * sigmoid(gate(x))) `[1, S, H v]`, owned by `g`, for x `[1, S, hidden]` (in `act`) and o f32
 /// `[1, H, S, v]`, read from `o_rows` `[1, S, H, v]` where given (o's rows as kv_b's kernel wrote them; o their
 /// transposed view); null where the chain runs (nothing launched).
 pub fn run(g: *Graph, gate: *const Linear, x: Array, o: Array, o_rows: ?Array, act: ops.Dtype) !?Array {
-    const p = projOf(gate) orelse return null;
+    const e3 = projOf(gate) orelse return null;
     const src = o_rows orelse o;
     if (ops.dtype(src) != .float32) return null;
     const layout: t3.GateOLayout = if (o_rows != null) .flat else .heads;
-    const y = t3.linearGateMulAt(g.s, x, p, src, layout, .mcg, act) catch |e| {
+    const y = t3.linearGateMulAt(g.s, x, e3.p, src, layout, e3.dec, act) catch |e| {
         if (e == error.Exl3EngineNotImplemented) {
             declined += 1;
             return null;

@@ -3,7 +3,7 @@
 //! prompt's rows (model.zig `attention`): q_b's linear in `act`, its f32 copy, the transpose to [1, H, S, qk] and
 //! MLX's `fast::rope` (traditional pairs, the layer's theta, scale 1, offset `pos`) of each head's last `qk_rope` dims,
 //! a copy. The fused call runs q_b's inner product by turboexl3 `linear`'s own launches at these rows (the quant plugin's
-//! `matmul` is `t3.linear` at mcg), then a finish that writes q in f32 [1, S, H qk] with each head's rope dims roped:
+//! `matmul` is `t3.linear` at the pack's codebook), then a finish that writes q in f32 [1, S, H qk] with each head's rope dims roped:
 //! q_nope is the chain's view of it and q_pe a view of the words the rope writes, every word the chain's, at either
 //! `act`. Decode rows (<= 16), a q_b that is not a turboexl3_hy4f EXL3 linear and a call turboexl3 declines run the
 //! chain.
@@ -27,15 +27,15 @@ var said = false;
 /// q f32 `[1, S, H qk]` with each head's last `rope` dims roped at the rows' positions from `pos`, owned by `g`, for
 /// x `[1, S, q_lora]` (q_b's input, in `act`) and the layer's `theta`; null where the chain runs (nothing launched).
 pub fn run(g: *Graph, q_b: *const Linear, x: Array, theta: f32, pos: u32, head_dim: u32, rope: u32) !?Array {
-    const p = gate_fused.projOf(q_b) orelse return null;
-    return taken(g, t3.linearQRope(g.s, x, p, theta, @intCast(pos), head_dim, rope, .mcg), ops.shape(x)[1]);
+    const pb = gate_fused.projOf(q_b) orelse return null;
+    return taken(g, t3.linearQRope(g.s, x, pb.p, theta, @intCast(pos), head_dim, rope, pb.dec), ops.shape(x)[1]);
 }
 
 /// `run` from q_b's prepared rows xp f16 [S, q_lora] at `act` (the fused q norm's, norm_fused.zig `qnorm`): q f32
 /// [S, H qk], the same words; null where the chain runs (nothing launched).
 pub fn runPrepared(g: *Graph, q_b: *const Linear, xp: Array, act: ops.Dtype, theta: f32, pos: u32, head_dim: u32, rope: u32) !?Array {
-    const p = gate_fused.projOf(q_b) orelse return null;
-    return taken(g, t3.linearQRopePrepared(g.s, xp, act, p, theta, @intCast(pos), head_dim, rope, .mcg), ops.shape(xp)[0]);
+    const pb = gate_fused.projOf(q_b) orelse return null;
+    return taken(g, t3.linearQRopePrepared(g.s, xp, act, pb.p, theta, @intCast(pos), head_dim, rope, pb.dec), ops.shape(xp)[0]);
 }
 
 /// A call's q owned by `g` and counted, its first logged; null (declined) where turboexl3 refused its rows

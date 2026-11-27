@@ -4,16 +4,22 @@ turboexl3_hy4f 0.1.0, by its maintainers (davidtai). Tested on Apple M5 Max, 128
 
 ## Summary
 
-turboexl3_hy4f is a quant plugin for mlx-serve. It serves the EXL3 packs of Hy4-flash (OpensourceWTF/Hy4-flash-exl3, an
-exllamav3 quant of tencent/Hy4-flash). The model plugin `hy4f` runs the forward pass. This plugin loads the EXL3 weights
+turboexl3_hy4f is a quant plugin for mlx-serve. It serves the EXL3 packs of Hy4-flash, exllamav3 quants of
+tencent/Hy4-flash: OpensourceWTF/Hy4-flash-exl3 (codebook mcg) and turboderp/Hy4-flash-exl3 sc_2.00bpw repacked to the
+same layout (codebook mul1). The model plugin `hy4f` runs the forward pass. This plugin loads the EXL3 weights
 and runs their math on turboexl3's Metal kernels. The routed experts stay in GPU memory; nothing streams. You must
 install the two plugins together.
 
 ## What it claims
 
 The plugin claims a pack (by marker) when `config.json` has `model_type` `hy_v4_flash` and its
-`quantization_config` has `quant_method` `exl3` and `codebook` `mcg`. It declines every other pack. A claimed pack with
-a missing or out-of-range `text_config` field is refused by name (`Hy4ConfigField`, `Hy4SwigluLimit`).
+`quantization_config` has `quant_method` `exl3` and `codebook` `mcg` or `mul1`. It declines every other pack. A claimed
+pack with a missing or out-of-range `text_config` field is refused by name (`Hy4ConfigField`, `Hy4SwigluLimit`).
+
+The codebook is the pack's, read once at load. Every linear must carry that codebook's marker (`<base>.mcg` or
+`<base>.mul1`, as exllamav3 stores it). A linear with the other codebook's marker is refused by name
+(`Exl3CodebookMarkerMismatch`), and so is a linear with no marker (`Exl3CodebookUnsupported`). Every call decodes with
+the pack's codebook.
 
 ## What runs where
 
@@ -43,6 +49,7 @@ no environment switches.
 
 ## Tests
 
-`zig build test`: the claim and validation (MLX-free). `zig build gpu-test -Dmlx-lib=<dir>`: the table over a synthetic
-pack against turboexl3's reference. `zig build t3-test -Dmlx-lib=<dir>` (TURBOEXL3_GPU=1): turboexl3's suite, its Hy4
+`zig build test`: the claim and validation (MLX-free), at both codebooks. `zig build gpu-test -Dmlx-lib=<dir>`: the table
+over a synthetic pack against turboexl3's reference, at both codebooks. The conformance fixture (`mlx-serve plugin
+check`) is the sc_2.00bpw pack's config (mul1). `zig build t3-test -Dmlx-lib=<dir>` (TURBOEXL3_GPU=1): turboexl3's suite, its Hy4
 geometry tests in `src/models/hy4f/hy4f_test.zig`.
