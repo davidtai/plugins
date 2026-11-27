@@ -59,9 +59,12 @@ pub var gemv_fma: bool = false;
 /// Launches since the process started (tests read them).
 pub var gemv_runs: u64 = 0;
 pub var nax_runs: u64 = 0;
-/// `matmulBf16`'s launches (`Options.dfly_kvb16`).
+/// `matmulStored`'s launches (`Options.dfly_kvb16`): on the drafter's bf16 halves, and on its fp16 halves (the
+/// turboderp repack's, on the model's fp16 kernel).
 pub var nax_bf16_runs: u64 = 0;
+pub var nax_dfly16_runs: u64 = 0;
 var said_bf16 = false;
+var said_dfly16 = false;
 pub var cat_runs: u64 = 0;
 /// The tile kernel's launches (`Config.kvb_tile`): the un-absorb's (`tile_runs`) and the absorb's query
 /// (`tile_cat_runs`).
@@ -230,20 +233,31 @@ pub fn matmulRows(g: *Graph, x: Array, w: Array, sw: Switches) !?Array {
     return try g.reshape(out, &.{ 1, d.rows, d.h, d.n });
 }
 
-/// `Options.dfly_kvb16`: the drafter's `x @ w` with its kv_b half `w` bf16 `[1, H, K, N]` as stored, `x` f32
-/// `[1, H, rows, K]` (any strides): the NAX route's kernel (kernels/kvb_nax.metal) with the weight tiles loaded from bf16
-/// (exact: the f32 copy's values), so the words of MLX's f32 matmul on the f32 copy where MLX runs its NAX GEMM (TF32 on,
-/// two heads or more, 2 to `verify_max_rows` rows: the drafter's block). `[1, H, rows, N]` (a transposed view of
-/// `[1, rows, H, N]`). Null elsewhere (one row is MLX's f32 gemv; prompt rows, TF32 off, off the GPU): the caller runs
-/// MLX's matmul on the widened weight.
-pub fn matmulBf16(g: *Graph, x: Array, w: Array) !?Array {
-    const d = checkOf(g, x, w, .bfloat16) orelse return null;
+/// `Options.dfly_kvb16`: the drafter's `x @ w` with its kv_b half `w` `[1, H, K, N]` as stored, bf16 (our packs) or
+/// fp16 (the turboderp repack's), `x` f32 `[1, H, rows, K]` (any strides): the NAX route's kernel
+/// (kernels/kvb_nax.metal) with the weight tiles loaded from the stored dtype (exact: the f32 copy's values; fp16 is the
+/// model's own kv_b kernel), so the words of MLX's f32 matmul on the f32 copy where MLX runs its NAX GEMM (TF32 on, two
+/// heads or more, 2 to `verify_max_rows` rows: the drafter's block). `[1, H, rows, N]` (a transposed view of
+/// `[1, rows, H, N]`). Null elsewhere (one row is MLX's f32 gemv; prompt rows, TF32 off, off the GPU, other dtypes):
+/// the caller runs MLX's matmul on the widened weight.
+pub fn matmulStored(g: *Graph, x: Array, w: Array) !?Array {
+    const wt = ops.dtype(w);
+    if (wt != .bfloat16 and wt != .float16) return null;
+    const d = checkOf(g, x, w, wt) orelse return null;
     if (d.rows < 2 or d.rows > verify_max_rows or route(d.rows, d.h, device.tf32Matmul(), .{ .mix = true }) != .nax) return null;
     const out = try launch(g, .nax, x, w, null, d);
-    nax_bf16_runs += 1;
-    if (!said_bf16) {
-        said_bf16 = true;
-        kit.log.info("hy4f: the drafter's kv_b matmuls on the stored bf16 weight in MLX's NAX GEMM engaged ({d} rows, {d} heads, {d} x {d}; the served words)\n", .{ d.rows, d.h, d.k, d.n });
+    if (wt == .bfloat16) {
+        nax_bf16_runs += 1;
+        if (!said_bf16) {
+            said_bf16 = true;
+            kit.log.info("hy4f: the drafter's kv_b matmuls on the stored bf16 weight in MLX's NAX GEMM engaged ({d} rows, {d} heads, {d} x {d}; the served words)\n", .{ d.rows, d.h, d.k, d.n });
+        }
+    } else {
+        nax_dfly16_runs += 1;
+        if (!said_dfly16) {
+            said_dfly16 = true;
+            kit.log.info("hy4f: the drafter's kv_b matmuls on the stored fp16 weight in MLX's NAX GEMM engaged ({d} rows, {d} heads, {d} x {d}; the served words)\n", .{ d.rows, d.h, d.k, d.n });
+        }
     }
     return try g.transpose(try g.reshape(out, &.{ 1, d.rows, d.h, d.n }), &.{ 0, 2, 1, 3 });
 }
@@ -270,7 +284,7 @@ fn check(g: *Graph, x: Array, w: Array) ?Dims {
     return checkOf(g, x, w, .float16);
 }
 
-/// `check` for a weight stored as `wt` (fp16: the model's kv_b; bf16: the drafter's, `matmulBf16`).
+/// `check` for a weight stored as `wt` (fp16: the model's kv_b; bf16 or fp16: the drafter's, `matmulStored`).
 fn checkOf(g: *Graph, x: Array, w: Array, wt: ops.Dtype) ?Dims {
     if (!mlx.streamIsGpu(g.s)) return null;
     const xs = ops.shape(x);

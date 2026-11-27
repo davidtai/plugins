@@ -1,10 +1,11 @@
 //! The plugin's small-M GEMV (kernels/small_gemv.metal): `x @ w^T` for `w` `[out, in]` as stored and 1 ..= 6 rows of `x`,
-//! both bf16, in place of MLX's matmul, which runs 6 rows through its GEMM tiles (34 GB/s at the drafter's q_a) and 1
-//! row through its GEMV. `Config.dfly_gemv` uses it: the DFly2 drafter's bf16 linears (`dfly.lin`): the draft block's 6
-//! rows, the fusion's and each correction step's 1.
+//! both bf16 or both fp16, in place of MLX's matmul, which runs 6 rows through its GEMM tiles (34 GB/s at the drafter's
+//! q_a) and 1 row through its GEMV. `Config.dfly_gemv` uses it: the DFly2 drafter's linears (`dfly.lin`) in the dtype
+//! the pack stores them (bf16 in our packs; fp16 where the turboderp repack decodes them, EXL3's output dtype): the draft
+//! block's 6 rows, the fusion's and each correction step's 1.
 //! The kernel reads each weight once for all rows, splits `in` over 4 or 8 simdgroups and sums in f32. Its output is
-//! that sum rounded to bf16 as MLX's bf16 output is, widened to f32 as `lin`'s cast does. The sum's order is not MLX's,
-//! so a value may differ from MLX's by a rounding (src/small_gemv_test.zig counts them).
+//! that sum rounded to the inputs' dtype as MLX's output in that dtype is, widened to f32 as `lin`'s cast does. The sum's
+//! order is not MLX's, so a value may differ from MLX's by a rounding (src/small_gemv_test.zig counts them).
 
 const std = @import("std");
 const kit = @import("mlx_serve");
@@ -21,8 +22,9 @@ pub const max_rows: c_int = 6;
 const max_dims = 4;
 
 /// The planted defects the tests must catch (the kernel's FAULT): the input's chunks dealt over one simdgroup fewer
-/// (some summed twice), the last row never accumulated. Never set outside the tests.
-pub const Fault = enum(c_int) { none = 0, k_split = 1, dropped_row = 2 };
+/// (some summed twice), the last row never accumulated, (fp16 only) the sum rounded to bf16 rather than fp16. Never set
+/// outside the tests.
+pub const Fault = enum(c_int) { none = 0, k_split = 1, dropped_row = 2, bf16_out = 3 };
 pub var fault: Fault = .none;
 
 /// Launches so far (the tests count them).
@@ -43,10 +45,15 @@ pub fn plan(m: c_int, out: c_int) Plan {
     return .{ .rows = r, .simdgroups = if (@divTrunc(out + r - 1, r) < few_groups) 8 else 4 };
 }
 
-/// The rows of `x @ w^T` when the kernel takes it (`x` and `w` both bf16, `w` `[out, in]`, `x` `[..., in]` with
-/// 1 ..= 6 rows), else null.
+/// Whether the kernel takes weights stored as `dt` (bf16 or fp16; MLX-free).
+pub fn takes(dt: ops.Dtype) bool {
+    return dt == .bfloat16 or dt == .float16;
+}
+
+/// The rows of `x @ w^T` when the kernel takes it (`x` and `w` both bf16 or both fp16, `w` `[out, in]`, `x` `[..., in]`
+/// with 1 ..= 6 rows), else null.
 pub fn rows(x: Array, w: Array) ?c_int {
-    if (ops.dtype(w) != .bfloat16 or ops.dtype(x) != .bfloat16) return null;
+    if (!takes(ops.dtype(w)) or ops.dtype(x) != ops.dtype(w)) return null;
     const ws = ops.shape(w);
     const xs = ops.shape(x);
     if (ws.len != 2 or xs.len == 0 or xs.len > max_dims or ws[0] < 1 or ws[1] < 1 or xs[xs.len - 1] != ws[1]) return null;
@@ -67,7 +74,7 @@ const SOURCE = kernelSource("small_gemv.metal");
 const HEADER = kernelSource("small_gemv_header.metal");
 var kernel: ?hc.Kernel = null;
 
-/// `x @ w^T` (`rows` takes it) in f32, `[..., out]`: each value MLX's bf16 output class, widened.
+/// `x @ w^T` (`rows` takes it) in f32, `[..., out]`: each value MLX's output class in the inputs' dtype, widened.
 pub fn gemv(g: *Graph, x: Array, w: Array) !Array {
     const m = rows(x, w) orelse return error.Hy4fSmallGemvShape;
     const ws = ops.shape(w);
@@ -79,8 +86,9 @@ pub fn gemv(g: *Graph, x: Array, w: Array) !Array {
     const tpg = 32 * p.simdgroups;
     const k = try hc.kernel(&kernel, "hy4_small_gemv", &.{ "x", "w" }, &.{"y"}, SOURCE, HEADER);
     var out: [1]Array = undefined;
-    const ints = [_]hc.IntArg{ .{ "M", m }, .{ "IN", ws[1] }, .{ "OUT", ws[0] }, .{ "R", p.rows }, .{ "SG", p.simdgroups }, .{ "FAULT", @intFromEnum(fault) } };
-    try hc.launch(g, k, &.{ x, w }, &.{.{ .shape = sh[0..xs.len], .dt = .float32 }}, .{ @divTrunc(ws[0] + p.rows - 1, p.rows) * tpg, 1, 1 }, .{ tpg, 1, 1 }, &.{.{ "T", .bfloat16 }}, &ints, &out);
+    const dt = ops.dtype(w);
+    const ints = [_]hc.IntArg{ .{ "F16", @intFromBool(dt == .float16) }, .{ "M", m }, .{ "IN", ws[1] }, .{ "OUT", ws[0] }, .{ "R", p.rows }, .{ "SG", p.simdgroups }, .{ "FAULT", @intFromEnum(fault) } };
+    try hc.launch(g, k, &.{ x, w }, &.{.{ .shape = sh[0..xs.len], .dt = .float32 }}, .{ @divTrunc(ws[0] + p.rows - 1, p.rows) * tpg, 1, 1 }, .{ tpg, 1, 1 }, &.{.{ "T", dt }}, &ints, &out);
     _ = launches.fetchAdd(1, .monotonic);
     return out[0];
 }

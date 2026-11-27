@@ -1411,20 +1411,33 @@ fn kvbSwitches(p: *Proof) void {
 /// The drafter's projections (`lin`'s weights) cast to bf16 in its store, a bf16 pack's dtype (the fixture's are f32),
 /// evaluated.
 fn bf16Drafter(d: *dfly.Dfly) !void {
+    return castDrafter(d, .bfloat16, false);
+}
+
+/// The drafter's projections (`lin`'s weights: the separate ones and, where the lean load joined them, the joins) cast
+/// to `dt` in its store, evaluated; with `kvb` also kv_b's per-head halves (`wk`, `wv_t`): a bf16 pack's dtypes, or the
+/// turboderp repack's (fp16 projections and kv_b). The fixture's are f32.
+pub fn castDrafter(d: *dfly.Dfly, dt: ops.Dtype, kvb: bool) !void {
     const g = &d.store;
-    var ws: [8 * config.max_dfly_layers + 4]*ops.Array = undefined;
+    var ws: [12 * config.max_dfly_layers + 5]*ops.Array = undefined;
     var n: usize = 0;
-    for (d.layers[0..d.cfg.layers]) |*ly| for ([_]*ops.Array{ &ly.q_a, &ly.q_b, &ly.kv_a, &ly.gate, &ly.o, &ly.mlp_gate, &ly.mlp_up, &ly.mlp_down }) |x| {
+    for (d.layers[0..d.cfg.layers]) |*ly| {
+        for ([_]*ops.Array{ &ly.q_a, &ly.q_b, &ly.kv_a, &ly.gate, &ly.o, &ly.mlp_gate, &ly.mlp_up, &ly.mlp_down, &ly.qkg, &ly.mlp_gu }) |x| if (x.ctx != null) {
+            ws[n] = x;
+            n += 1;
+        };
+        if (kvb) for ([_]*ops.Array{ &ly.wk, &ly.wv_t }) |x| {
+            ws[n] = x;
+            n += 1;
+        };
+    }
+    for ([_]*ops.Array{ &d.eh, &d.hc_gate, &d.hc_up, &d.hc_down, &d.hc_gu }) |x| if (x.ctx != null) {
         ws[n] = x;
         n += 1;
     };
-    for ([_]*ops.Array{ &d.eh, &d.hc_gate, &d.hc_up, &d.hc_down }) |x| {
-        ws[n] = x;
-        n += 1;
-    }
     var vals: [ws.len]ops.Array = undefined;
     for (ws[0..n], vals[0..n]) |x, *o| {
-        x.* = try g.astype(x.*, .bfloat16);
+        x.* = try g.contiguous(try g.astype(x.*, dt));
         o.* = x.*;
     }
     try ops.evalMany(vals[0..n]);
@@ -1539,6 +1552,57 @@ test "hy4f gpu: dfly gemv: on the host and kv_b switches, f32 weights stay on ML
     try greedyRounds(p, "host and kv_b switches, bf16 drafter, dfly_gemv on");
     m.cfg.dfly_gemv = false;
     try greedyRounds(p, "host and kv_b switches, bf16 drafter, dfly_gemv off");
+}
+// `Config.dfly_gemv` with the drafter at the turboderp repack's dtypes (`castDrafter` fp16: its projections and kv_b
+// halves; `Dfly.kvb16` on, which takes the fp16 halves where MLX runs its NAX GEMM, TF32 on) on the host and kv_b
+// switches. Bar: every drafter linear runs on the kernel in fp16 (1 fusion + 8 a layer + 3 a draft step launches a
+// draft); drafted greedy rounds commit plain greedy decode's tokens (the
+// speculation-off run) at every draft count with the switch on and off.
+test "hy4f gpu: dfly gemv f16: on the host and kv_b switches, an fp16 drafter runs every linear on the kernel in fp16, and drafted greedy rounds commit plain greedy's tokens with dfly_gemv on and off" {
+    if (gt.skip()) return error.SkipZigTest;
+    const dg = @import("small_gemv.zig");
+    const pf_reuse = @import("pf_reuse.zig");
+    pf_reuse.min_rows = 1;
+    defer pf_reuse.min_rows = 2048;
+    const p = try Proof.initFused(true);
+    defer p.deinit();
+    const m = &p.ld().m;
+    defer m.attn_sparse = false;
+    defer m.cfg.dfly_gemv = false;
+    const d = p.ld().dfly.?;
+    hostSwitches(p);
+    kvbSwitches(p);
+    d.cfg.kvb16 = true;
+    defer {
+        m.sparse_sk = false;
+        m.pf_host = false;
+        m.hc_onepass = false;
+        m.kvb_pf = false;
+        m.kvb_mix = false;
+        d.cfg.sparse = false;
+        d.cfg.kvb16 = false;
+    }
+    try castDrafter(d, .float16, true);
+    var ta = std.heap.ArenaAllocator.init(gpa);
+    defer ta.deinit();
+    const a = ta.allocator();
+    const prompt = reference.proof_tokens;
+    const per_draft: u64 = 1 + 8 * @as(u64, d.cfg.layers) + 3 * config.dfly_drafts;
+    var cache: gt.Dense = .{};
+    defer cache.deinit();
+    const t1 = try p.forward(&cache, &prompt, 0);
+    m.cfg.dfly_gemv = true;
+    const before = dg.launches.load(.monotonic);
+    const on = try draftAt(p, a, &cache, t1, prompt.len);
+    const launched = dg.launches.load(.monotonic) - before;
+    m.cfg.dfly_gemv = false;
+    const off = try draftAt(p, a, &cache, t1, prompt.len);
+    std.debug.print("hy4f dfly gemv f16 drafter: {d} launches a draft (want {d}); drafts on {any}, off {any}\n", .{ launched, per_draft, on.tokens, off.tokens });
+    try testing.expectEqual(per_draft, launched);
+    m.cfg.dfly_gemv = true;
+    try greedyRounds(p, "host and kv_b switches, fp16 drafter, dfly_gemv on");
+    m.cfg.dfly_gemv = false;
+    try greedyRounds(p, "host and kv_b switches, fp16 drafter, dfly_gemv off");
 }
 // `verify_attn` alone, with `verify_idx`, and with both and `verify_gemm` (`vattn.zig`) on the host and kv_b switches
 // (the fixture has no EXL3 linears, so the fused gate and the quant's options do not apply), at the drafter proof's

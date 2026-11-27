@@ -846,13 +846,17 @@ test "hy4f gpu: kvbmix kvbocc: kvb_occ through the model: the forward's logits w
     try testing.expectEqual(@as(usize, 0), dro);
 }
 
-// The drafter's bf16 kv_b (`Options.dfly_kvb16`; kvb16): `kvb_mix.matmulBf16` on kv_b's halves stored bf16, at the drafter's Hy4 sizes (32 heads; the
-// absorb's strided nope slice 192 -> 512 and the un-absorb 512 -> 256) for its block and the verify widths 2 to 8 rows:
-// the words of MLX's f32 matmul on the f32 copy (the served lean drafter's halves). Red checks, each must move words: the
-// weight's head stride one row short, the accumulators rounded to fp16. One row (MLX's f32 gemv) declines (asserted);
-// with TF32 off every call declines (asserted).
-test "hy4f gpu: kvbmix kvb16: the drafter's bf16 NAX GEMM gives MLX's f32 matmul's words on the f32 copy at the drafter's sizes, 2 to 8 rows; red: the head stride, fp16 accumulation" {
-    if (gt.skip()) return error.SkipZigTest;
+/// `kvb_mix.matmulStored`'s launches on halves stored as `dt` so far.
+fn storedRuns(dt: ops.Dtype) u64 {
+    return if (dt == .float16) kvb_mix.nax_dfly16_runs else kvb_mix.nax_bf16_runs;
+}
+
+/// The drafter's kv_b stored as `dt` (`Options.dfly_kvb16`; kvb16): `kvb_mix.matmulStored` on kv_b's halves, at the
+/// drafter's Hy4 sizes (32 heads; the absorb's strided nope slice 192 -> 512 and the un-absorb 512 -> 256) for its block
+/// and the verify widths 2 to 8 rows: the words of MLX's f32 matmul on the f32 copy (the served lean drafter's halves).
+/// Red checks, each must move words: the weight's head stride one row short, the accumulators rounded to fp16. One row
+/// (MLX's f32 gemv) declines (asserted); with TF32 off every call declines (asserted).
+fn kvb16Case(dt: ops.Dtype) !void {
     const tf = try tf32();
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
@@ -860,13 +864,13 @@ test "hy4f gpu: kvbmix kvb16: the drafter's bf16 NAX GEMM gives MLX's f32 matmul
     defer g.deinit();
     defer kvb_mix.fault = .none;
     const heads: c_int = 32;
-    const kvb = try g.astype(try randn(&g, &.{ heads, kvdim, lat }, 0.05, 901), .bfloat16);
+    const kvb = try g.astype(try randn(&g, &.{ heads, kvdim, lat }, 0.05, 901), dt);
     const wk = try g.contiguous(try g.reshape(try g.sliceAxis(kvb, 1, 0, nope), &.{ 1, heads, nope, lat }));
     const wv_t = try g.contiguous(try g.reshape(try g.transpose(try g.sliceAxis(kvb, 1, nope, nope + vh), &.{ 0, 2, 1 }), &.{ 1, heads, lat, vh }));
     const wk32 = try g.astype(wk, .float32);
     const wv32 = try g.astype(wv_t, .float32);
     try ops.evalMany(&.{ wk, wv_t, wk32, wv32 });
-    const r0 = kvb_mix.nax_bf16_runs;
+    const r0 = storedRuns(dt);
     var differ: usize = 0;
     var words: usize = 0;
     var red = [2]usize{ 0, 0 };
@@ -878,7 +882,7 @@ test "hy4f gpu: kvbmix kvb16: the drafter's bf16 NAX GEMM gives MLX's f32 matmul
         const w16 = if (kind == .absorb) wk else wv_t;
         const w32 = if (kind == .absorb) wk32 else wv32;
         const want = try t.matmul(in.x, w32);
-        const got = try kvb_mix.matmulBf16(&t, in.x, w16);
+        const got = try kvb_mix.matmulStored(&t, in.x, w16);
         if (nu == 1 or !tf) {
             try testing.expect(got == null);
             continue;
@@ -888,14 +892,26 @@ test "hy4f gpu: kvbmix kvb16: the drafter's bf16 NAX GEMM gives MLX's f32 matmul
         words += b.n;
         for ([_]kvb_mix.Fault{ .head_stride, .f16_acc }, 0..) |f, fi| {
             kvb_mix.fault = f;
-            red[fi] += (try bits(&t, want, (try kvb_mix.matmulBf16(&t, in.x, w16)).?)).differ;
+            red[fi] += (try bits(&t, want, (try kvb_mix.matmulStored(&t, in.x, w16)).?)).differ;
             kvb_mix.fault = .none;
         }
     };
-    const runs = kvb_mix.nax_bf16_runs - r0;
-    std.debug.print("hy4f gpu: kvbmix kvb16 (TF32 {s}): {d} of {d} words differ from MLX's f32 matmul on the f32 copy (red: head stride {d}, fp16 accumulation {d}); {d} launches\n", .{ modeName(tf), differ, words, red[0], red[1], runs });
+    const runs = storedRuns(dt) - r0;
+    std.debug.print("hy4f gpu: kvbmix kvb16 {s} (TF32 {s}): {d} of {d} words differ from MLX's f32 matmul on the f32 copy (red: head stride {d}, fp16 accumulation {d}); {d} launches\n", .{ @tagName(dt), modeName(tf), differ, words, red[0], red[1], runs });
     try testing.expectEqual(@as(usize, 0), differ);
     if (tf) {
         try testing.expect(words > 0 and red[0] > 0 and red[1] > 0);
     } else try testing.expectEqual(@as(u64, 0), runs);
+}
+
+// The drafter's bf16 kv_b (our packs): `kvb16Case`.
+test "hy4f gpu: kvbmix kvb16: the drafter's bf16 NAX GEMM gives MLX's f32 matmul's words on the f32 copy at the drafter's sizes, 2 to 8 rows; red: the head stride, fp16 accumulation" {
+    if (gt.skip()) return error.SkipZigTest;
+    try kvb16Case(.bfloat16);
+}
+
+// The drafter's fp16 kv_b (the turboderp repack's, F16 as turboderp stores it): `kvb16Case` on the model's fp16 kernel.
+test "hy4f gpu: kvbmix kvb16 f16: the drafter's fp16 NAX GEMM gives MLX's f32 matmul's words on the f32 copy at the drafter's sizes, 2 to 8 rows; red: the head stride, fp16 accumulation" {
+    if (gt.skip()) return error.SkipZigTest;
+    try kvb16Case(.float16);
 }

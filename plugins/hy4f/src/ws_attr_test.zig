@@ -478,7 +478,7 @@ fn roundStep(p: *dg.Proof, cache: *gt.Dense, table: *const abi.CacheOps, t1: u32
     return got;
 }
 
-test "hy4f gpu: wsattr round: the drafter round at the served options stays within decode_bytes, and so does what it leaves alive (worst of 3 runs), by segment" {
+test "hy4f gpu: wsattr round: the drafter round at the served options stays within decode_bytes, and so does what it leaves alive (worst of 3 runs), by segment; again with the drafter fp16 (the turboderp repack's dtypes)" {
     if (gt.skip()) return error.SkipZigTest;
     gt.startPass();
     const held_opts = config.options;
@@ -536,4 +536,31 @@ test "hy4f gpu: wsattr round: the drafter round at the served options stays with
     const bill = config.decodeBytes(&c, sv, pos, config.dfly_block);
     std.debug.print("hy4f gpu: wsattr round: {d} rounds at the served cadence (worst of {d} runs): working set {d} B, left alive without a synchronize {d} B; decode_bytes {d} B (the round's {d} B)\n", .{ steps, decode_runs, ws, race, bill, config.dflyRoundBytes(&c, sv, pos) });
     try testing.expect(ws <= bill and race <= bill);
+    // The drafter at the turboderp repack's dtypes: its projections and kv_b halves fp16 (the fixture's are f32), so the
+    // served dfly_gemv runs every drafter linear on the small GEMV in fp16 and kvb16 takes the fp16 halves where MLX
+    // runs its NAX GEMM (TF32 on); the same bar, worst of 3 runs.
+    try dg.castDrafter(p.ld().dfly.?, .float16, true);
+    const sg = @import("small_gemv.zig");
+    const kvb_mix = @import("kvb_mix.zig");
+    const g0 = sg.launches.load(.monotonic);
+    const k0 = kvb_mix.nax_dfly16_runs;
+    var ws16: u64 = 0;
+    var race16: u64 = 0;
+    var steps16: usize = 0;
+    for (0..decode_runs) |_| for (0..decode_steps) |_| {
+        res = .{};
+        const got = try roundStep(p, &cache, &table, t1, pos, n, &res);
+        pos = @intCast(res.round.position);
+        t1 = res.argmax[res.round.rows - 1];
+        ws16 = @max(ws16, got.ws);
+        race16 = @max(race16, got.race);
+        steps16 += 1;
+    };
+    const bill16 = config.decodeBytes(&c, sv, pos, config.dfly_block);
+    const gemvs = sg.launches.load(.monotonic) - g0;
+    const kvbs = kvb_mix.nax_dfly16_runs - k0;
+    std.debug.print("hy4f gpu: wsattr round f16 drafter: {d} rounds at the served cadence (worst of {d} runs): working set {d} B, left alive without a synchronize {d} B; decode_bytes {d} B (the round's {d} B); {d} small-GEMV launches, {d} fp16 kv_b GEMMs\n", .{ steps16, decode_runs, ws16, race16, bill16, config.dflyRoundBytes(&c, sv, pos), gemvs, kvbs });
+    try testing.expect(c.dfly_gemv and gemvs > 0);
+    try testing.expectEqual(kit.mlx_device.tf32Matmul() and c.dfly.?.kvb16, kvbs > 0);
+    try testing.expect(ws16 <= bill16 and race16 <= bill16);
 }

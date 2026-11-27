@@ -284,13 +284,16 @@ pub fn topkCv(g: *Graph, logits: Array, qpos0: c_int, t: c_int, sel_k: c_int, ra
 }
 
 
-// ── `Config.idx_qbf16`: a verify forward's indexer q projection from the stored bf16 weight ──
+// ── `Config.idx_qbf16`: a verify forward's indexer q projection from the stored bf16 or fp16 weight ──
 
 const QBF16_SOURCE = @embedFile("kernels/idx_qbf16.metal");
 var qbf16_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var qbf16_header: ?[:0]const u8 = null;
+/// Launches on a bf16 weight (`qbf16_runs`) and on an fp16 one (`qf16_runs`: the turboderp repack's decoded weight).
 pub var qbf16_runs: u64 = 0;
+pub var qf16_runs: u64 = 0;
 var said_qbf16 = false;
+var said_qf16 = false;
 
 /// `Config.idx_qbf16`'s planted faults (tests only), the kernel's codes.
 pub const QFault = enum(c_int) {
@@ -299,7 +302,14 @@ pub const QFault = enum(c_int) {
     next_row = 1,
     /// The last 32-wide K step left out.
     k_step = 2,
+    /// An fp16 weight widened as bf16.
+    bf16_widen = 3,
 };
+
+/// Whether `qProj` takes a weight stored as `dt` (bf16 or fp16; MLX-free).
+pub fn qStoredTakes(dt: ops.Dtype) bool {
+    return dt == .bfloat16 or dt == .float16;
+}
 
 /// Whether `qProj` takes `rows` rows of `k` inputs to `n` outputs (MLX-free): the verify rows where the served matmul is
 /// MLX's regular NAX GEMM (2 ..= 8; one row is MLX's f32 gemv), whole 64-wide staging steps, whole 32-column tiles.
@@ -307,7 +317,7 @@ pub fn qbf16Serves(rows: c_int, k: c_int, n: c_int) bool {
     return rows >= 2 and rows <= 8 and k >= 64 and @rem(k, 64) == 0 and n >= 32 and @rem(n, 32) == 0;
 }
 
-/// The indexer's query projection `x @ Wq` (`x` f32 `[rows, k]`) from the stored bf16 weight `w16` `[n, k]` (the
+/// The indexer's query projection `x @ Wq` (`x` f32 `[rows, k]`) from the stored bf16 or fp16 weight `w16` `[n, k]` (the
 /// pack's `[out, in]`), f32 `[rows, n]`, in one launch (`Config.idx_qbf16`, kernels/idx_qbf16.metal): the tile matmuls
 /// MLX's f32 matmul on the load's f32 copy `[k, n]` runs with TF32 on, on the same operands, so its words. Null where
 /// it does not serve (`qbf16Serves`, `s2Device`, off the GPU, other dtypes).
@@ -315,7 +325,8 @@ pub fn qProj(g: *Graph, x: Array, w16: Array, fault: QFault) !?Array {
     if (w16.ctx == null or !mlx.streamIsGpu(g.s) or !s2Device()) return null;
     const xs = ops.shape(x);
     const ws = ops.shape(w16);
-    if (xs.len != 2 or ws.len != 2 or ops.dtype(x) != .float32 or ops.dtype(w16) != .bfloat16) return null;
+    const wt = ops.dtype(w16);
+    if (xs.len != 2 or ws.len != 2 or ops.dtype(x) != .float32 or !qStoredTakes(wt)) return null;
     const rows = xs[0];
     const k = xs[1];
     const n = ws[0];
@@ -326,22 +337,30 @@ pub fn qProj(g: *Graph, x: Array, w16: Array, fault: QFault) !?Array {
             qbf16_header = hh;
             break :made hh;
         };
-        break :blk try kernelFor(&qbf16_kernel, "hy4f_idx_qbf16", &.{ "x", "w" }, &.{"y"}, "threadgroup float bs[64 * 36];\nhy4f_idx_qbf16<R, K, N, FAULT>(x, (const device uint4*)w, y, bs, thread_index_in_simdgroup, threadgroup_position_in_grid);\n", h);
+        break :blk try kernelFor(&qbf16_kernel, "hy4f_idx_qbf16", &.{ "x", "w" }, &.{"y"}, "threadgroup float bs[64 * 36];\nhy4f_idx_qbf16<R, K, N, FAULT, F16>(x, (const device uint4*)w, y, bs, thread_index_in_simdgroup, threadgroup_position_in_grid);\n", h);
     };
     const cfg = mlx.mlx_fast_metal_kernel_config_new();
     defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ rows, n }, 2, .float32));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, n, 1, 1));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 32, 1, 1));
-    inline for (.{ .{ "R", rows }, .{ "K", k }, .{ "N", n }, .{ "FAULT", @intFromEnum(fault) } }) |kv| {
+    inline for (.{ .{ "R", rows }, .{ "K", k }, .{ "N", n }, .{ "FAULT", @intFromEnum(fault) }, .{ "F16", @as(c_int, @intFromBool(wt == .float16)) } }) |kv| {
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, kv[0], kv[1]));
     }
     var out: [1]Array = undefined;
     try apply(g, kern, cfg, &.{ x, w16 }, &out);
-    qbf16_runs += 1;
-    if (!said_qbf16) {
-        said_qbf16 = true;
-        kit.log.info("hy4f: a verify forward's indexer q projection from the stored bf16 weight engaged ({d} rows, {d} x {d}; the served words)\n", .{ rows, k, n });
+    if (wt == .bfloat16) {
+        qbf16_runs += 1;
+        if (!said_qbf16) {
+            said_qbf16 = true;
+            kit.log.info("hy4f: a verify forward's indexer q projection from the stored bf16 weight engaged ({d} rows, {d} x {d}; the served words)\n", .{ rows, k, n });
+        }
+    } else {
+        qf16_runs += 1;
+        if (!said_qf16) {
+            said_qf16 = true;
+            kit.log.info("hy4f: a verify forward's indexer q projection from the stored fp16 weight engaged ({d} rows, {d} x {d}; the served words)\n", .{ rows, k, n });
+        }
     }
     return out[0];
 }

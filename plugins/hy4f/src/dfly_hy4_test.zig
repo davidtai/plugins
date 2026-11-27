@@ -2,7 +2,10 @@
 //! `dfly.safetensors`' header, 5 layers) with synthetic weights, a 120,832 x 3,072 bf16 embedding and a dense bf16 head,
 //! the five target KV layers' latent caches at 17,489 tokens (f32) and each source-row selection 2,048 rows. The lean
 //! load (`Dfly.lean`), the one-launch row selection (`Dfly.rows`) and the bf16 kv_b GEMM (`Dfly.kvb16`) against the
-//! drafts and logits without them, word for word, and the loads' resident bytes.
+//! drafts and logits without them, word for word, and the loads' resident bytes. Then at the turboderp repack's dtypes
+//! (`td_dtypes`: the embedding, the projections and kv_b fp16, the sinks and the fusion gate f32, the norms bf16): the
+//! fp16 kv_b GEMM against the lean draft word for word, its load's saving against the bill's (`config.dflyHeld`), and
+//! `Config.dfly_gemv` on every fp16 linear against MLX's fp16 matmuls up to near ties.
 
 const std = @import("std");
 const kit = @import("mlx_serve");
@@ -37,6 +40,15 @@ fn fill(g: *Graph, shape: []const c_int, amp: f32, off: f32, phase: f32, dt: ops
 }
 
 
+/// The dtypes a fixture stores: the embedding, every matrix (the projections and kv_b), the sinks and the fusion gate;
+/// every other vector (the norms) bf16.
+const Dtypes = struct { embed: ops.Dtype = .bfloat16, mat: ops.Dtype = .bfloat16, sink: ops.Dtype = .bfloat16 };
+/// Our packs' dtypes.
+const ours: Dtypes = .{};
+/// The turboderp repack's (td-port/MAP.md): embed_tokens and the drafter's EXL3 projections decoded to fp16, kv_b fp16
+/// as turboderp stores it, learnable_sink_param and mtp_fusion.gate f32, the norms bf16.
+const td_dtypes: Dtypes = .{ .embed = .float16, .mat = .float16, .sink = .float32 };
+
 const Fixture = struct {
     parsed: abi.Parsed = .{},
     arrays: gt.Arrays = .empty,
@@ -58,7 +70,7 @@ const Fixture = struct {
 
 /// The pack's drafter config (with its `dfly.safetensors` header), its synthetic drafter loaded with `lean` (the fused
 /// weights) and `kvb16` (the lean load keeps kv_b's halves as stored), the caches and the source row.
-fn setup(b: *Fixture, a: std.mem.Allocator, lean: bool, kvb16: bool) !void {
+fn setup(b: *Fixture, a: std.mem.Allocator, lean: bool, kvb16: bool, dt: Dtypes) !void {
     const s = mlx.gpuStream();
     const bytes = try a.alloc(u8, 8 + header.len);
     std.mem.writeInt(u64, bytes[0..8], header.len, .little);
@@ -78,7 +90,7 @@ fn setup(b: *Fixture, a: std.mem.Allocator, lean: bool, kvb16: bool) !void {
     b.keep = Graph.init(gpa, s);
     const hs: c_int = @intCast(c.hidden_size);
     const vocab: c_int = @intCast(c.vocab_size);
-    const embed = try fill(&g, &.{ vocab, hs }, 0.05, 0, 0.1, .bfloat16);
+    const embed = try fill(&g, &.{ vocab, hs }, 0.05, 0, 0.1, dt.embed);
     const head = try fill(&g, &.{ hs, vocab }, 1.0 / @sqrt(@as(f32, @floatFromInt(hs))), 0, 0.2, .bfloat16);
     try b.arrays.put(gpa, "embed", embed);
     try b.arrays.put(gpa, "head", head);
@@ -90,10 +102,11 @@ fn setup(b: *Fixture, a: std.mem.Allocator, lean: bool, kvb16: bool) !void {
         const x = if (w.rank == 1) blk: {
             const sh = [_]c_int{@intCast(w.shape[0])};
             const sink = std.mem.endsWith(u8, w.name, "sink_param");
-            break :blk try fill(&g, &sh, if (sink) 0.5 else 0.1, if (sink) 0 else 1, ph, .bfloat16);
+            break :blk try fill(&g, &sh, if (sink) 0.5 else 0.1, if (sink) 0 else 1, ph, if (isSinkOrGate(w.name)) dt.sink else .bfloat16);
         } else blk: {
             const sh = [_]c_int{ @intCast(w.shape[0]), @intCast(w.shape[1]) };
-            break :blk try fill(&g, &sh, 1.5 / @sqrt(@as(f32, @floatFromInt(w.shape[1]))), 0, ph, .bfloat16);
+            const mat = if (mixed_kv_a and std.mem.endsWith(u8, w.name, "kv_a_proj_with_mqa.weight")) .bfloat16 else dt.mat;
+            break :blk try fill(&g, &sh, 1.5 / @sqrt(@as(f32, @floatFromInt(w.shape[1]))), 0, ph, mat);
         };
         try b.arrays.put(gpa, name, x);
     }
@@ -117,6 +130,14 @@ fn setup(b: *Fixture, a: std.mem.Allocator, lean: bool, kvb16: bool) !void {
     b.d.setTail(0, ctx, hidden, sel[0..dc.layers]);
 }
 
+
+/// Tests only: the fixture's kv_a projections stored bf16 whatever `Dtypes.mat` says (the mixed-dtype refusal's).
+var mixed_kv_a = false;
+
+/// The drafter's tensors the turboderp repack stores f32 (`Dtypes.sink`): the sinks and the fusion gate.
+fn isSinkOrGate(name: []const u8) bool {
+    return std.mem.endsWith(u8, name, "sink_param") or std.mem.eql(u8, name, "mtp_fusion.gate");
+}
 
 const testing = std.testing;
 
@@ -181,7 +202,7 @@ test "hy4f gpu: dfly at Hy4 geometry: the lean load and the one-launch rows draf
     var plain_bytes: usize = 0;
     for ([_]bool{ false, true }) |lean_load| {
         var b: Fixture = .{};
-        try setup(&b, a, lean_load, false);
+        try setup(&b, a, lean_load, false, ours);
         defer b.deinit();
         const bytes = try residentAfterLoad(&b);
         b.d.cfg.sparse = true;
@@ -245,7 +266,7 @@ test "hy4f gpu: dfly kvb16: the bf16 kv_b GEMM drafts the lean draft's words at 
     var lean_bytes: usize = 0;
     for ([_]bool{ false, true }) |kvb16_load| {
         var b: Fixture = .{};
-        try setup(&b, a, true, kvb16_load);
+        try setup(&b, a, true, kvb16_load, ours);
         defer b.deinit();
         const bytes = try residentAfterLoad(&b);
         b.d.cfg.sparse = true;
@@ -277,4 +298,150 @@ test "hy4f gpu: dfly kvb16: the bf16 kv_b GEMM drafts the lean draft's words at 
             } else if (taken) try testing.expect(c.gap > 0);
         }
     }
+}
+
+/// The drafter's tensors (`config.dflyTensors`) stored in `dt`, walked into a `config.Stored` as the engine's walk
+/// classifies a pack's (`config.classify`, each buffer at MLX's allocation size): what the bill reads.
+fn storedAt(a: std.mem.Allocator, c: *const config.Config, dt: Dtypes) !config.Stored {
+    var s: config.Stored = .{};
+    for (try config.dflyTensors(a, c, &c.dfly.?)) |w| {
+        const elems: u64 = if (w.rank == 1) w.shape[0] else w.shape[0] * w.shape[1];
+        const d: ops.Dtype = if (w.rank == 2) dt.mat else if (isSinkOrGate(w.name)) dt.sink else .bfloat16;
+        const eb: u64 = if (d == .float32) 4 else 2;
+        const name: []const u8 = switch (d) {
+            .float32 => "F32",
+            .float16 => "F16",
+            else => "BF16",
+        };
+        config.classify(&s, c, try std.mem.concat(a, u8, &.{ config.dfly_prefix, w.name }), .{ .bytes = elems * eb, .elems = elems, .dtype = name, .held = kit.bill.mlxAllocBytes(elems * eb) });
+    }
+    return s;
+}
+
+/// What `c`'s drafter holds of `s` beside nothing (`config.dflyHeld`: its copies less what it frees).
+fn heldBytes(c: *const config.Config, s: *const config.Stored) i64 {
+    const h = config.dflyHeld(c, s);
+    return @as(i64, @intCast(h.plus)) - @as(i64, @intCast(h.minus));
+}
+
+// At the turboderp repack's dtypes (`td_dtypes`; synthetic weights, 17,489 tokens, the sparse attention and the lean load
+// on as served; TF32 as the run sets it). Bar: (1) the fp16 kv_b GEMM (`Dfly.kvb16` on the stored fp16 halves,
+// `kvb_mix.matmulStored`) drafts the lean draft's 5 drafts and 5 x 120,832 logits word for word, its fp16 launches taken
+// with TF32 on (off: declined, asserted) and no bf16 launch; the option off on that load (the halves widened a call) the
+// same words; red: the head stride one row short moves them. (2) Memory: the lean load's resident bytes less the
+// lean + kvb16 load's (the f32 halves against the fp16 halves) equal the bill's (`config.dflyHeld` of a walk at these
+// dtypes) within 2 MiB. (3) `Config.dfly_gemv` on that load: every drafter linear on the small GEMV in fp16 (1 + 5 a
+// layer + 2 a draft step launches), the drafts token for token the MLX path's up to a step where they part, a parting
+// step's MLX-path margin between the two tokens within twice that step's largest logit gap (the reordered sum can only
+// flip a near tie).
+test "hy4f gpu: dfly at Hy4 geometry, turboderp dtypes (f16): the fp16 kv_b GEMM drafts the lean draft's words and saves the billed bytes; dfly_gemv runs every fp16 linear, its drafts agree with MLX's up to near ties; red: the head stride" {
+    if (gt.skip()) return error.SkipZigTest;
+    try gt.expectTf32State(gt.tf32Run(), "dfly at Hy4 geometry, turboderp dtypes");
+    mlx.installErrorHandler();
+    const sg = @import("small_gemv.zig");
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const taken = kit.mlx_device.tf32Matmul();
+    var base: Words = undefined;
+    var lean_bytes: usize = 0;
+    var lean_held: i64 = 0;
+    for ([_]bool{ false, true }) |kvb16_load| {
+        var b: Fixture = .{};
+        try setup(&b, a, true, kvb16_load, td_dtypes);
+        defer b.deinit();
+        try testing.expectEqual(ops.Dtype.float16, ops.dtype(b.d.layers[0].qkg));
+        try testing.expectEqual(ops.Dtype.float16, ops.dtype(b.d.eh));
+        try testing.expectEqual(ops.Dtype.float32, ops.dtype(b.d.fgate));
+        const st = try storedAt(a, &b.m.cfg, td_dtypes);
+        const held = heldBytes(&b.m.cfg, &st);
+        const bytes = try residentAfterLoad(&b);
+        b.d.cfg.sparse = true;
+        b.d.cfg.lean = true;
+        b.d.cfg.rows = false;
+        b.m.cfg.dfly_gemv = false;
+        if (!kvb16_load) {
+            lean_bytes = bytes;
+            lean_held = held;
+            try testing.expectEqual(ops.Dtype.float32, ops.dtype(b.d.layers[0].wk));
+            b.d.cfg.kvb16 = false;
+            base = try draftWords(&b, a);
+            std.debug.print("hy4f dfly td proof: arm=lean (fp16 projections, f32 halves) drafts={any} words={d}\n", .{ base.tokens, base.logits.len });
+            continue;
+        }
+        try testing.expectEqual(ops.Dtype.float16, ops.dtype(b.d.layers[0].wk));
+        const saved: i64 = @as(i64, @intCast(lean_bytes)) - @as(i64, @intCast(bytes));
+        const billed: i64 = lean_held - held;
+        std.debug.print("hy4f dfly td resident: lean={d} lean+kvb16={d} saved={d} B, billed saving {d} B (delta {d})\n", .{ lean_bytes, bytes, saved, billed, saved - billed });
+        try testing.expect(billed > 0);
+        try testing.expect(@abs(saved - billed) <= 2 << 20);
+        const Arm = struct { name: []const u8, on: bool, fault: kvb_mix.Fault = .none };
+        for ([_]Arm{ .{ .name = "kvb16 (fp16 halves)", .on = true }, .{ .name = "kvb16 load, option off (widened a call)", .on = false }, .{ .name = "kvb16 red (head stride)", .on = true, .fault = .head_stride } }) |arm| {
+            b.d.cfg.kvb16 = arm.on;
+            kvb_mix.fault = arm.fault;
+            defer kvb_mix.fault = .none;
+            const r0 = kvb_mix.nax_dfly16_runs;
+            const rb = kvb_mix.nax_bf16_runs;
+            const got = try draftWords(&b, a);
+            const runs = kvb_mix.nax_dfly16_runs - r0;
+            const c = compare(base.logits, got.logits);
+            std.debug.print("hy4f dfly td proof: arm={s} differ={d}/{d} max_gap={e} drafts={any} fp16_launches={d}\n", .{ arm.name, c.differ, got.logits.len, c.gap, got.tokens, runs });
+            try testing.expectEqual(arm.on and taken, runs > 0);
+            try testing.expectEqual(rb, kvb_mix.nax_bf16_runs);
+            if (arm.fault == .none) {
+                try testing.expectEqual(@as(usize, 0), c.differ);
+                try testing.expectEqualSlices(u32, &base.tokens, &got.tokens);
+            } else if (taken) try testing.expect(c.gap > 0);
+        }
+        // dfly_gemv on the fp16 linears, kv_b's GEMM on
+        b.d.cfg.kvb16 = true;
+        const off = try draftWords(&b, a);
+        b.m.cfg.dfly_gemv = true;
+        defer b.m.cfg.dfly_gemv = false;
+        const per_draft: u64 = 1 + 5 * @as(u64, b.d.cfg.layers) + 2 * config.dfly_drafts;
+        const l0 = sg.launches.load(.monotonic);
+        const on = try draftWords(&b, a);
+        const launched = sg.launches.load(.monotonic) - l0;
+        const v: usize = b.m.cfg.vocab_size;
+        var agree: usize = 0;
+        var gap: f64 = 0;
+        for (0..config.dfly_drafts) |s| {
+            const lo = off.logits[s * v ..][0..v];
+            const ln = on.logits[s * v ..][0..v];
+            var sgap: f64 = 0;
+            for (lo, ln) |x, y| sgap = @max(sgap, @abs(@as(f64, x) - y));
+            gap = @max(gap, sgap);
+            if (on.tokens[s] == off.tokens[s]) {
+                agree += 1;
+                continue;
+            }
+            const margin = @as(f64, lo[off.tokens[s]]) - lo[on.tokens[s]];
+            std.debug.print("hy4f dfly td gemv: step {d}: {d} (on) vs {d} (off), off margin {e}, step gap {e}\n", .{ s, on.tokens[s], off.tokens[s], margin, sgap });
+            try testing.expect(margin <= 2 * sgap);
+            break;
+        }
+        const cg = compare(off.logits, on.logits);
+        std.debug.print("hy4f dfly td gemv: {d} launches a draft (want {d}); drafts agree {d}/{d} steps; logits differ {d}/{d}, max |on - off| {e}\n", .{ launched, per_draft, agree, config.dfly_drafts, cg.differ, on.logits.len, gap });
+        try testing.expectEqual(per_draft, launched);
+    }
+}
+
+// The lean load joins projections of one dtype: a drafter whose q_a, kv_a and linear_gate are stored in two dtypes (bf16
+// and fp16, which MLX's concat would promote to an f32 join the bill does not price) is refused by name.
+test "hy4f gpu: dfly at Hy4 geometry, mixed dtypes: the lean load refuses to join projections stored bf16 and fp16" {
+    if (gt.skip()) return error.SkipZigTest;
+    mlx.installErrorHandler();
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var b: Fixture = .{};
+    mixed_kv_a = true;
+    defer mixed_kv_a = false;
+    try testing.expectError(error.Hy4fDflyJoinDtypes, setup(&b, a, true, false, td_dtypes));
+    // the load failed: no drafter to free, the fixture's arrays and parse
+    var it = b.arrays.valueIterator();
+    while (it.next()) |x| _ = mlx.mlx_array_free(x.*);
+    b.arrays.deinit(gpa);
+    b.keep.deinit();
+    config.freeParsed(&b.parsed);
 }
