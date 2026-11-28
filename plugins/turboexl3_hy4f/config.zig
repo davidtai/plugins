@@ -214,6 +214,6 @@ test "turboexl3_hy4f config: a claimed pack it cannot serve is refused by name; 
 test "turboexl3_hy4f config: TURBOEXL3_HY4F_DEC_T1V unset is off; a decimal route number is read; anything else is refused" {
     try testing.expectEqual(@as(?u8, null), try t1vOf(null));
     try testing.expectEqual(@as(?u8, 0), try t1vOf("0"));
-    try testing.expectEqual(@as(?u8, 11), try t1vOf("11"));
+    try testing.expectEqual(@as(?u8, 20), try t1vOf("20"));
     for ([_][]const u8{ "", "x", "-1", "256", "5 " }) |bad| try testing.expectError(error.BadT1v, t1vOf(bad));
 }

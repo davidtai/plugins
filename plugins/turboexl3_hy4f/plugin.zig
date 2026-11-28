@@ -89,7 +89,7 @@ fn open(ctx: *abi.LoadCtx) callconv(.c) Verdict {
     cfg.dense_mma = true;
     cfg.pf_occ = 1;
     // TURBOEXL3_HY4F_DEC_T1V=<v> (default off): the routed decode GEMVs' MUL1 byte sums on t route v (turboexl3
-    // `Config.decode_t1v`, 0 to 11: other instruction sequences to the same exact t, so the same bytes); unset keeps the
+    // `Config.decode_t1v`, 0 to 20: other instruction sequences to the same exact t, so the same bytes); unset keeps the
     // served route. An unparsable or unserved route is refused.
     cfg.decode_t1v = config.t1vOf(if (std.c.getenv("TURBOEXL3_HY4F_DEC_T1V")) |p| std.mem.span(p) else null) catch return bad_t1v;
     t3.configure(cfg) catch |e| return Verdict.named(.failed, @errorName(e));
@@ -99,7 +99,7 @@ fn open(ctx: *abi.LoadCtx) callconv(.c) Verdict {
     return .ok;
 }
 
-const bad_t1v = Verdict.refuse(.failed, "turboexl3_hy4f: TURBOEXL3_HY4F_DEC_T1V is not a t route number (0 to 11)");
+const bad_t1v = Verdict.refuse(.failed, "turboexl3_hy4f: TURBOEXL3_HY4F_DEC_T1V is not a t route number (0 to 20)");
 
 fn close(_: *abi.LoadCtx) callconv(.c) void {}
 
