@@ -1,5 +1,5 @@
 //! Builds this plugin with the mlx-serve plugin kit: turboexl3 (build.zig.zon) over this plugin's `sdk` for it
-//! (src/turboexl3_sdk.zig). `zig build test` runs config.zig's MLX-free tests (the kit's step).
+//! (src/turboexl3_sdk.zig). `zig build test` runs config.zig's MLX-free tests (the kit's step) and src/pf_int8.zig's.
 //! `zig build gpu-test -Dmlx-lib=<dir>` runs gpu_test.zig (the plugin's table over a synthetic pack, a Metal run) and
 //! `zig build t3-test -Dmlx-lib=<dir>` turboexl3's own suite, both linked to the server's MLX.
 //! Adapted from the turboexl3 plugin SDK wiring (turboexl3's README, Wiring), with a gpu-test step and no expert
@@ -39,6 +39,10 @@ pub fn build(b: *std.Build) void {
     });
     root.addImport("turboexl3", t3);
     root.addImport("turboexl3_kit", tkit);
+
+    // TURBOEXL3_HY4F_PF_INT8's switch (src/pf_int8.zig), MLX-free: a root of its own in the kit's `test` step
+    const pf = b.createModule(.{ .root_source_file = b.path("src/pf_int8.zig"), .target = target, .optimize = optimize });
+    b.top_level_steps.get("test").?.step.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "pf_int8", .root_module = pf })).step);
 
     const mlx_lib = b.option([]const u8, "mlx-lib", "The directory holding the server's libmlx.dylib and libmlxc.dylib (gpu-test, t3-test)");
     gpuTests(b, target, optimize, kit, t3, tkit, mlx_lib);

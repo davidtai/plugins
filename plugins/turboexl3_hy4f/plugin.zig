@@ -12,6 +12,7 @@ const abi = kit.abi.quant;
 const t3 = @import("turboexl3");
 const tkit = @import("turboexl3_kit");
 const log = @import("src/host/log.zig");
+const pf_int8 = @import("src/pf_int8.zig");
 pub const config = @import("config.zig");
 
 const mlx = kit.mlx;
@@ -19,7 +20,9 @@ const mlx = kit.mlx;
 /// Shown at install and in Settings.
 pub const version = "0.1.0";
 
-pub const plugin = kit.sdk.Plugin{ .name = "turboexl3_hy4f", .kind = .quant, .options = &.{} };
+pub const plugin = kit.sdk.Plugin{ .name = "turboexl3_hy4f", .kind = .quant, .options = &.{
+    .{ .name = pf_int8.PfInt8.name, .kind = .number, .default = "0", .help = "NOT EXACT: 0 off (the exact prefill); 1 the routed experts at prompt rows on int8, a scale each activation 128-block; 2 the same at one scale a row. Trunk linears, decode and verify rows stay exact." },
+} };
 
 pub const table = abi.QuantTable{
     .name = abi.Str.of(plugin.name),
@@ -91,7 +94,20 @@ fn open(ctx: *abi.LoadCtx) callconv(.c) Verdict {
     cfg.dense_mma = true;
     cfg.pf_occ = 1;
     cfg.decode_t1s = config.t1sOf(if (std.c.getenv("TURBOEXL3_HY4F_DEC_T1S")) |p| std.mem.span(p) else null) catch return bad_t1s;
+    // TURBOEXL3_HY4F_PF_INT8 (src/pf_int8.zig; NOT EXACT, off by default): turboexl3's int8 GEMMs for the routed experts
+    // at prompt rows, set before the first prompt (a prefill engine reads them when it is made); MUL1 at the 509.5 center
+    const int8 = pf_int8.PfInt8.read(&processEnv) catch |e| {
+        log.err(pf_int8.refused, .{@errorName(e)});
+        return Verdict.named(.unsupported, @errorName(e));
+    };
+    const mul1 = pk.codebook == .mul1;
+    cfg.pf_int8 = if (int8) |p| p.routed() else 0;
+    cfg.pf_int8_c2 = if (int8 != null) pf_int8.centerOf(mul1) else cfg.pf_int8_c2;
     t3.configure(cfg) catch |e| return Verdict.named(.failed, @errorName(e));
+    if (int8) |p| {
+        if (!int8_said) log.info(pf_int8.line, .{ p.level, p.words(), @tagName(pk.codebook), pf_int8.rebuildWords(mul1) });
+        int8_said = true;
+    }
     t3.hy4f_pg2.serve(true);
     if (cfg.decode_t1s and pk.codebook == .mul1)
         log.info("[turboexl3_hy4f] routed MUL1 decode engaged: the routed decode GEMVs' byte sums as subnormal halves (turboexl3 Config.decode_t1s, EXL3_T1V 16; the same bytes; TURBOEXL3_HY4F_DEC_T1S=0 turns it off)\n", .{})
@@ -102,6 +118,14 @@ fn open(ctx: *abi.LoadCtx) callconv(.c) Verdict {
 }
 
 const bad_t1s = Verdict.refuse(.failed, "turboexl3_hy4f: TURBOEXL3_HY4F_DEC_T1S is neither 0 nor 1");
+
+/// TURBOEXL3_HY4F_PF_INT8's load line, once a process
+var int8_said = false;
+
+/// An option's value as the process holds it (std.c.getenv), the reader src/pf_int8.zig takes
+fn processEnv(name: [:0]const u8) ?[]const u8 {
+    return if (std.c.getenv(name)) |v| std.mem.span(v) else null;
+}
 
 fn close(_: *abi.LoadCtx) callconv(.c) void {}
 

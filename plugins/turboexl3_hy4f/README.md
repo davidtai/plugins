@@ -44,8 +44,26 @@ once and the plugin's bill is the stored bytes.
 
 At open the plugin sets turboexl3's configuration for Hy4-flash: the routed decode GEMVs at 4 output tiles a
 threadgroup from two rows (form 9) with a 32-bit tile index, the dense chain at 2 output tiles from 5 rows with its lean
-chunks on the matrix units, the routed prompt GEMMs' 32-bit offsets, and pg2's tabled tiles at the trunk shapes. It has
-no environment switches.
+chunks on the matrix units, the routed prompt GEMMs' 32-bit offsets, and pg2's tabled tiles at the trunk shapes. Its
+switches: `TURBOEXL3_HY4F_DEC_T1S` (a diagnosis) and the lossy int8 prefill below.
+
+## Lossy option: int8 prefill (not exact, off by default)
+
+`TURBOEXL3_HY4F_PF_INT8` (an option, read at load; `0` or unset, the default: the exact prefill) puts turboexl3's int8
+GEMMs on for the routed experts' gate, up and down at prompt rows. Each activation goes in as int8, the products are
+int8 matrix-unit sums, and each GEMM's epilogue rebuilds the weight. On a MUL1 pack (turboderp/Hy4-flash-exl3) the
+deferred map's byte sum t is the int8 q = round((t - 510) / 4), rebuilt at the centered 509.5 (turboexl3's
+`Config.pf_int8_c2` 1019). On an MCG pack the codeword's weight w is the int8 rint(w x 127 / 3.94921875) at that one scale.
+
+| Value | What runs on int8 at prompt rows |
+|---|---|
+| `1` | the routed experts' gate, up and down GEMMs, a scale for each 128-wide activation block |
+| `2` | the routed experts, one scale for each row |
+
+Any other value refuses the load by name (`Hy4fPfInt8Switch`). Trunk linears, decode and verify rows stay exact. A line
+at load names the level; turboexl3 logs an engage line where the int8 path first runs. turboexl3's
+`src/models/hy4f/hy4f_int8_test.zig` holds each scheme to the exact chain at Hy4's routed geometry under both codebooks,
+with a red check that must miss the bar.
 
 ## Tests
 
