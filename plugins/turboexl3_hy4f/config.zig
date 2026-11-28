@@ -131,6 +131,13 @@ pub fn bill(block_json: abi.Str, model_dir: abi.Str, stored: u64) callconv(.c) u
     return stored;
 }
 
+/// TURBOEXL3_HY4F_DEC_T1V's value (the routed decode's MUL1 t route, turboexl3 `Config.decode_t1v`): null when unset,
+/// else its route number, decimal (turboexl3's `configure` refuses one it does not serve).
+pub fn t1vOf(env: ?[]const u8) error{BadT1v}!?u8 {
+    const p = env orelse return null;
+    return std.fmt.parseInt(u8, p, 10) catch return error.BadT1v;
+}
+
 // ── tests ──
 
 const testing = std.testing;
@@ -202,4 +209,11 @@ test "turboexl3_hy4f config: a claimed pack it cannot serve is refused by name; 
     try testing.expectEqual(@as(?u32, null), layerRate(.{ 32, 32, 48 }));
     try testing.expectEqual(@as(?u32, null), layerRate(.{ 40, 40, 40 }));
     try testing.expectEqual(@as(?u32, null), layerRate(.{ 0, 0, 0 }));
+}
+
+test "turboexl3_hy4f config: TURBOEXL3_HY4F_DEC_T1V unset is off; a decimal route number is read; anything else is refused" {
+    try testing.expectEqual(@as(?u8, null), try t1vOf(null));
+    try testing.expectEqual(@as(?u8, 0), try t1vOf("0"));
+    try testing.expectEqual(@as(?u8, 11), try t1vOf("11"));
+    for ([_][]const u8{ "", "x", "-1", "256", "5 " }) |bad| try testing.expectError(error.BadT1v, t1vOf(bad));
 }
