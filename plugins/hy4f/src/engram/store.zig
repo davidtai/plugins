@@ -21,7 +21,7 @@
 //! `Options.readers` (the server's: `pool_threads`) is the pool's threads, the forward's own reads in flight;
 //! `Options.ahead_readers` (the server's: `pool_threads`, at most the readers) the read-ahead's reads in flight at once:
 //! its jobs wait in their own queue behind the forward's own. Which thread reads a row moves no value.
-//! `Options.warm_us` (the server's `HY4F_ENGRAM_WARM=1`: `warm_idle_us`; 0, off, by default): the keep-warm read. The
+//! `Options.warm_us` (the server's: `warm_idle_us`, unless `HY4F_ENGRAM_WARM=0`; the store's own default 0, off): the keep-warm read. The
 //! SSD idles between a decode's rounds; a forward's first reads after about 50 ms of idle wait about 3 ms for it to
 //! wake (CONTROL-T1's ABBA: rows that follow one idle round are slow in 80 % of forwards, at a 44 ms round 1 %, at a
 //! 56 ms round 62 %). While a forward ran in the last `warm_active_ms`, the warm thread reads one table row into its
@@ -58,7 +58,7 @@ const lock_slice = 4096;
 pub const Error = error{ EngramLruSetting, EngramRead };
 /// A table row's bytes (trellis.zig).
 pub const row_bytes = trellis.row_bytes;
-/// `Options.warm_us` under `HY4F_ENGRAM_WARM=1`: well under the about 50 ms of idle after which the SSD's next read
+/// `Options.warm_us` as served (unless `HY4F_ENGRAM_WARM=0`): well under the about 50 ms of idle after which the SSD's next read
 /// waits about 3 ms (module doc).
 pub const warm_idle_us: u32 = 20_000;
 

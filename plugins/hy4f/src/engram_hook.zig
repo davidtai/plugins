@@ -100,20 +100,20 @@ pub fn setHistory(cops: *const abi.CacheOps, cache: abi.Handle, prev: []const u3
     if (!cops.set_state(cache, history_layer, .conv, .{ .ctx = arr.ctx }).isOk()) return error.CacheStateRefused;
 }
 
-/// `HY4F_ENGRAM_WARM=1` (default off): the store's keep-warm read (`store.Options.warm_us` = `store.warm_idle_us`), so
-/// a decode's Engram rows do not wait for the SSD to wake after an idle round (store.zig's module doc). The tests set
-/// `warm_test` (the idle in us) instead of the variable; null: the variable decides.
+/// The store's keep-warm read (`store.Options.warm_us` = `store.warm_idle_us`), on by default, so a decode's Engram rows
+/// do not wait for the SSD to wake after an idle round (store.zig's module doc); `HY4F_ENGRAM_WARM=0` turns it off (a
+/// diagnosis). The tests set `warm_test` (the idle in us, 0: off) instead of the variable; null: the variable decides.
 pub var warm_test: ?u32 = null;
 
 fn warmUs() u32 {
     if (warm_test) |us| return us;
-    const v = std.c.getenv("HY4F_ENGRAM_WARM") orelse return 0;
-    return if (std.mem.eql(u8, std.mem.span(v), "1")) engram.store.warm_idle_us else 0;
+    const v = std.c.getenv("HY4F_ENGRAM_WARM") orelse return engram.store.warm_idle_us;
+    return if (std.mem.eql(u8, std.mem.span(v), "0")) 0 else engram.store.warm_idle_us;
 }
 
 /// The Engram of the pack at `ctx`, or null when its config has no Engram layers. `opts`: the update's kernels
 /// (`layer.Engram.open`); `ahead`: the next chunk's read-ahead (`Config.engram_ahead`), which `adopt` (the read-ahead
-/// built on the helper thread) needs, left off without it; the keep-warm read under `HY4F_ENGRAM_WARM=1` (`warmUs`).
+/// built on the helper thread) needs, left off without it; the keep-warm read unless `HY4F_ENGRAM_WARM=0` (`warmUs`).
 pub fn open(ctx: *const abi.LoadCtx, s: ops.Stream, opts: engram.Opts, ahead: bool, adopt: bool) !?*engram.Engram {
     const gpa = std.heap.c_allocator;
     const buf = try gpa.alloc(u8, 1 << 20);
@@ -127,9 +127,9 @@ pub fn open(ctx: *const abi.LoadCtx, s: ops.Stream, opts: engram.Opts, ahead: bo
     const e = try engram.Engram.open(gpa, ctx.model_dir.slice(), &cfg, src, s, opts, pool);
     if (warm > 0) {
         if (e.store.warm != null)
-            kit.log.info("hy4f: HY4F_ENGRAM_WARM=1: the Engram keep-warm read engaged: one table row read off the SSD when no read has ended for {d} us, while a forward began in the last {d} ms (into its own buffer: no row the forward reads moves)\n", .{ warm, pool.warm_active_ms })
+            kit.log.info("hy4f: the Engram keep-warm read engaged: one table row read off the SSD when no read has ended for {d} us, while a forward began in the last {d} ms (into its own buffer: no row the forward reads moves; HY4F_ENGRAM_WARM=0 turns it off)\n", .{ warm, pool.warm_active_ms })
         else
-            kit.log.warn("hy4f: HY4F_ENGRAM_WARM=1: the keep-warm thread did not start: the Engram reads as with the switch off\n", .{});
-    }
+            kit.log.warn("hy4f: the Engram keep-warm thread did not start: the Engram reads as with HY4F_ENGRAM_WARM=0\n", .{});
+    } else kit.log.info("hy4f: the Engram keep-warm read off (HY4F_ENGRAM_WARM=0)\n", .{});
     return e;
 }

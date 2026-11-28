@@ -131,11 +131,13 @@ pub fn bill(block_json: abi.Str, model_dir: abi.Str, stored: u64) callconv(.c) u
     return stored;
 }
 
-/// TURBOEXL3_HY4F_DEC_T1V's value (the routed decode's MUL1 t route, turboexl3 `Config.decode_t1v`): null when unset,
-/// else its route number, decimal (turboexl3's `configure` refuses one it does not serve).
-pub fn t1vOf(env: ?[]const u8) error{BadT1v}!?u8 {
-    const p = env orelse return null;
-    return std.fmt.parseInt(u8, p, 10) catch return error.BadT1v;
+/// TURBOEXL3_HY4F_DEC_T1S's value (the routed MUL1 decode's subnormal byte sums, turboexl3 `Config.decode_t1s`): on
+/// when unset or "1"; "0" turns it off (a diagnosis: route 3's texts, the same bytes); anything else is refused.
+pub fn t1sOf(env: ?[]const u8) error{BadT1s}!bool {
+    const p = env orelse return true;
+    if (std.mem.eql(u8, p, "1")) return true;
+    if (std.mem.eql(u8, p, "0")) return false;
+    return error.BadT1s;
 }
 
 // ── tests ──
@@ -211,9 +213,9 @@ test "turboexl3_hy4f config: a claimed pack it cannot serve is refused by name; 
     try testing.expectEqual(@as(?u32, null), layerRate(.{ 0, 0, 0 }));
 }
 
-test "turboexl3_hy4f config: TURBOEXL3_HY4F_DEC_T1V unset is off; a decimal route number is read; anything else is refused" {
-    try testing.expectEqual(@as(?u8, null), try t1vOf(null));
-    try testing.expectEqual(@as(?u8, 0), try t1vOf("0"));
-    try testing.expectEqual(@as(?u8, 20), try t1vOf("20"));
-    for ([_][]const u8{ "", "x", "-1", "256", "5 " }) |bad| try testing.expectError(error.BadT1v, t1vOf(bad));
+test "turboexl3_hy4f config: TURBOEXL3_HY4F_DEC_T1S unset or 1 is on; 0 is off; anything else is refused" {
+    try testing.expect(try t1sOf(null));
+    try testing.expect(try t1sOf("1"));
+    try testing.expect(!try t1sOf("0"));
+    for ([_][]const u8{ "", "x", "16", "on", "0 " }) |bad| try testing.expectError(error.BadT1s, t1sOf(bad));
 }

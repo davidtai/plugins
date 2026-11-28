@@ -164,7 +164,10 @@ test "hy4f gpu: engram warm: the keep-warm read beside the forward on the proof 
     const a = arena.allocator();
     const json = try pe.splice(a, reference.proof_config_json);
     for ([_]bool{ false, true }) |hc_fused| {
-        const off = try open(json, pe, hc_fused, true);
+        engram_hook.warm_test = 0;
+        const opened_off = open(json, pe, hc_fused, true);
+        engram_hook.warm_test = null;
+        const off = try opened_off;
         defer off.deinit();
         engram_hook.warm_test = 200;
         const opened = open(json, pe, hc_fused, true);

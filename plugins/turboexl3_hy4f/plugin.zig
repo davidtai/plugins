@@ -81,25 +81,27 @@ fn open(ctx: *abi.LoadCtx) callconv(.c) Verdict {
     // 9 at 4 output tiles a GEMV threadgroup from two rows; the dense chain at 2 output tiles from 5 rows; the routed
     // GEMVs' 32-bit tile index; the dense chain's lean chunks on the matrix units (reorder-class); the routed prompt
     // GEMMs' 32-bit row and word offsets; and pg2's tabled tiles at the trunk shapes, split K in registers where MLX
-    // splits it. Every one but the matrix-unit chunks gives the same bytes as the engine's defaults.
+    // splits it. Every one but the matrix-unit chunks gives the same bytes as the engine's defaults. The routed MUL1
+    // decode's subnormal byte sums (turboexl3 `Config.decode_t1s`, on by default: the same bytes) stay on unless
+    // TURBOEXL3_HY4F_DEC_T1S=0 (a diagnosis: route 3's texts); any other value is refused.
     var cfg = t3.config.get().*;
     cfg.decode_bt9 = 4;
     cfg.chain_bt = 2;
     cfg.decode_iop = true;
     cfg.dense_mma = true;
     cfg.pf_occ = 1;
-    // TURBOEXL3_HY4F_DEC_T1V=<v> (default off): the routed decode GEMVs' MUL1 byte sums on t route v (turboexl3
-    // `Config.decode_t1v`, 0 to 20: other instruction sequences to the same exact t, so the same bytes); unset keeps the
-    // served route. An unparsable or unserved route is refused.
-    cfg.decode_t1v = config.t1vOf(if (std.c.getenv("TURBOEXL3_HY4F_DEC_T1V")) |p| std.mem.span(p) else null) catch return bad_t1v;
+    cfg.decode_t1s = config.t1sOf(if (std.c.getenv("TURBOEXL3_HY4F_DEC_T1S")) |p| std.mem.span(p) else null) catch return bad_t1s;
     t3.configure(cfg) catch |e| return Verdict.named(.failed, @errorName(e));
     t3.hy4f_pg2.serve(true);
-    if (cfg.decode_t1v) |v| log.info("[turboexl3_hy4f] DEC_T1V engaged: the routed decode GEMVs' MUL1 byte sums on t route {d} (TURBOEXL3_HY4F_DEC_T1V; the same bytes)\n", .{v});
+    if (cfg.decode_t1s and pk.codebook == .mul1)
+        log.info("[turboexl3_hy4f] routed MUL1 decode engaged: the routed decode GEMVs' byte sums as subnormal halves (turboexl3 Config.decode_t1s, EXL3_T1V 16; the same bytes; TURBOEXL3_HY4F_DEC_T1S=0 turns it off)\n", .{})
+    else if (!cfg.decode_t1s)
+        log.info("[turboexl3_hy4f] routed MUL1 decode off (TURBOEXL3_HY4F_DEC_T1S=0): route 3's texts\n", .{});
     log.info("[turboexl3_hy4f] codebook {s}; resident routed experts: {d} x {d} -> {d}, top-{d}, SwiGLU clamped after the SiLU at {d}\n", .{ @tagName(pk.codebook), c.experts, c.routed_hidden, c.inter, c.top_k, c.swiglu_limit });
     return .ok;
 }
 
-const bad_t1v = Verdict.refuse(.failed, "turboexl3_hy4f: TURBOEXL3_HY4F_DEC_T1V is not a t route number (0 to 20)");
+const bad_t1s = Verdict.refuse(.failed, "turboexl3_hy4f: TURBOEXL3_HY4F_DEC_T1S is neither 0 nor 1");
 
 fn close(_: *abi.LoadCtx) callconv(.c) void {}
 

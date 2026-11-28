@@ -489,18 +489,18 @@ test "hy4f gpu: engram warm dfly: drafted greedy rounds with an Engram and the k
     var hidden: [2][]f32 = undefined;
     var dg: [2]Digest = undefined;
     var warm: u64 = 0;
-    for ([_]?u32{ null, 200 }, 0..) |us, i| {
+    for ([_]u32{ 0, 200 }, 0..) |us, i| {
         engram_hook.warm_test = us;
         const made = Proof.initEngram(pe, true);
         engram_hook.warm_test = null;
         const p = try made;
         defer p.deinit();
         const e = p.ld().engram orelse return error.NoEngram;
-        try testing.expectEqual(us != null, e.store.warm != null);
+        try testing.expectEqual(us != 0, e.store.warm != null);
         hidden[i] = (try promptRow(p, ta.allocator(), &p.st)).hidden;
         dg[i] = try roundsDigest(p);
-        try greedyRounds(p, if (us != null) "Engram, keep-warm on" else "Engram, keep-warm off");
-        if (us != null) warm = e.store.warmReads();
+        try greedyRounds(p, if (us != 0) "Engram, keep-warm on" else "Engram, keep-warm off");
+        if (us != 0) warm = e.store.warmReads();
     }
     const differ = try pf_test.bitDiff(hidden[0], hidden[1]);
     std.debug.print("hy4f engram warm dfly: rounds digest on {s} off {s}; source hidden differs {d}/{d}; warm reads {d}\n", .{ dg[1].line(), dg[0].line(), differ, hidden[0].len, warm });
