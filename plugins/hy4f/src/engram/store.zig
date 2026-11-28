@@ -21,6 +21,11 @@
 //! `Options.readers` (the server's: `pool_threads`) is the pool's threads, the forward's own reads in flight;
 //! `Options.ahead_readers` (the server's: `pool_threads`, at most the readers) the read-ahead's reads in flight at once:
 //! its jobs wait in their own queue behind the forward's own. Which thread reads a row moves no value.
+//! `Options.warm_us` (the server's `HY4F_ENGRAM_WARM=1`: `warm_idle_us`; 0, off, by default): the keep-warm read. The
+//! SSD idles between a decode's rounds; a forward's first reads after about 50 ms of idle wait about 3 ms for it to
+//! wake (CONTROL-T1's ABBA: rows that follow one idle round are slow in 80 % of forwards, at a 44 ms round 1 %, at a
+//! 56 ms round 62 %). While a forward ran in the last `warm_active_ms`, the warm thread reads one table row into its
+//! own buffer whenever no read has ended for `warm_us`. What it reads reaches no batch and no LRU: no value moves.
 //! copied_from: src/plugins/deepseek_v41/decode/engram_decode.zig@c60de411 (`Lock` 70-79, `take`
 //! 249-262 and `putMisses` 264-275 as `prefetch`'s hit copy and the workers' put; `Job` 279-296 as the queue's item)
 //! and src/plugins/deepseek_v41/engram.zig@c60de411 (`readDistinct` 535-571 as the coalescing; `Prefetch` 819: a
@@ -53,6 +58,9 @@ const lock_slice = 4096;
 pub const Error = error{ EngramLruSetting, EngramRead };
 /// A table row's bytes (trellis.zig).
 pub const row_bytes = trellis.row_bytes;
+/// `Options.warm_us` under `HY4F_ENGRAM_WARM=1`: well under the about 50 ms of idle after which the SSD's next read
+/// waits about 3 ms (module doc).
+pub const warm_idle_us: u32 = 20_000;
 
 /// The pool and the read-ahead's form.
 pub const Options = struct {
@@ -63,6 +71,10 @@ pub const Options = struct {
     /// The next chunk's read-ahead built on the helper thread and adopted by that chunk (the caller's option, with the
     /// read-ahead).
     adopt: bool = false,
+    /// The keep-warm read (module doc): one row read once no read has ended for this long, while a forward ran in the
+    /// last `warm_active_ms`; 0: off (no warm thread).
+    warm_us: u32 = 0,
+    warm_active_ms: u32 = 1000,
 };
 
 /// Counters. Row counts are per (layer, row).
@@ -174,8 +186,9 @@ pub const Batch = struct {
 /// The planted defects the tests must catch (never set outside them): `.ahead_stale` makes `readAhead` read, under
 /// each later row's key, a row of the forward before it (`stale`), as if one chunk's rows were served to the next;
 /// `.adopt_unchecked` makes `prefetch` adopt a read-ahead without comparing its segment; `.radix_short` makes the radix
-/// sort skip its last needed pass.
-pub const Fault = enum { none, ahead_stale, adopt_unchecked, radix_short };
+/// sort skip its last needed pass; `.warm_clobber` makes each keep-warm read write its row into every LRU slot, as a
+/// warm read that reached the LRU would.
+pub const Fault = enum { none, ahead_stale, adopt_unchecked, radix_short, warm_clobber };
 pub var fault: Fault = .none;
 
 const Job = struct {
@@ -326,6 +339,18 @@ pub const Store = struct {
     preads: [MAX_LAYERS]u64 = @splat(0),
     /// Log a line per `finish` (kit.log.info).
     log_lines: bool = true,
+    /// `Options.warm_us` and `Options.warm_active_ms` in ns (0: off), the warm thread (null: off, or its spawn
+    /// failed), its wake and its stop.
+    warm_ns: u64 = 0,
+    warm_active_ns: u64 = 0,
+    warm: ?std.Thread = null,
+    wcond: std.c.pthread_cond_t = .{},
+    wstop: bool = false,
+    /// Under the lock, with the warm thread: when the last read ended and the last forward began (monotonic ns), and
+    /// the keep-warm reads done.
+    last_io_ns: i128 = 0,
+    last_fwd_ns: i128 = 0,
+    warm_reads: u64 = 0,
 
     /// Takes `tmap` and `tables`. An LRU of `lru_bytes` and the pool's form `opts` (`Options{}` in the server:
     /// `pool_threads` readers).
@@ -344,6 +369,8 @@ pub const Store = struct {
             .readers = readers,
             .ahead_cap = std.math.clamp(opts.ahead_readers, 1, readers),
             .adopt = opts.adopt,
+            .warm_ns = @as(u64, opts.warm_us) * 1000,
+            .warm_active_ns = @as(u64, opts.warm_active_ms) * 1_000_000,
         };
         errdefer s.lru.deinit();
         s.threads = try gpa.alloc(std.Thread, readers);
@@ -361,12 +388,21 @@ pub const Store = struct {
             made += 1;
         }
         if (opts.adopt) s.helper = try std.Thread.spawn(.{}, helperLoop, .{s});
+        // a store without its warm thread reads as it would with the switch off (`warm` null: no engagement line)
+        if (s.warm_ns > 0) s.warm = std.Thread.spawn(.{ .stack_size = 64 << 10 }, warmLoop, .{s}) catch null;
         return s;
     }
 
     /// Stops the helper and the pool (each finishes the work queued) and frees everything (no batch may be live but an
     /// adoptable read-ahead), the token map and the tables included.
     pub fn deinit(s: *Store) void {
+        if (s.warm) |t| {
+            s.lock.lock();
+            s.wstop = true;
+            broadcast(&s.wcond);
+            s.lock.unlock();
+            t.join();
+        }
         s.lock.lock();
         s.hstop = true;
         broadcast(&s.htask);
@@ -468,6 +504,7 @@ pub const Store = struct {
         const n: u64 = if (bad) 0 else j.last - j.first;
         // one pread a row: its 98 bytes, the scale among them
         s.preads[j.layer] += n;
+        if (s.warm_ns > 0) s.last_io_ns = nowNs();
         if (b.from_ahead) {
             s.total.ahead_rows += n;
             s.total.evictions += ev;
@@ -506,6 +543,12 @@ pub const Store = struct {
     /// forward. A `readAhead` still reading is waited for first (its rows then come from the LRU, each read once);
     /// under `Options.adopt` one built from this forward's segment is adopted instead.
     pub fn prefetch(s: *Store, segs: []const Segment) !*Batch {
+        if (s.warm != null) {
+            s.lock.lock();
+            s.last_fwd_ns = nowNs();
+            broadcast(&s.wcond);
+            s.lock.unlock();
+        }
         var waited: u64 = 0;
         if (s.adopt) if (s.takeAhead(segs, &waited)) |a| return a;
         const b = try s.newBatch(segs);
@@ -762,6 +805,59 @@ pub const Store = struct {
         s.lock.unlock();
     }
 
+    /// The keep-warm thread (`Options.warm_us`): while a forward began in the last `warm_active_ns`, one table row read
+    /// into its own buffer whenever no read has ended for `warm_ns` (rows spread over the tables, so each read reaches
+    /// the device); parked on `wcond` while no forward runs. Nothing it reads reaches a batch or the LRU (the fault
+    /// `.warm_clobber` writes it into every LRU slot).
+    fn warmLoop(s: *Store) void {
+        var buf: [row_bytes]u8 = undefined;
+        var k: u64 = 0;
+        s.lock.lock();
+        while (!s.wstop) {
+            const now = nowNs();
+            if (s.last_fwd_ns == 0 or now - s.last_fwd_ns >= @as(i128, s.warm_active_ns)) {
+                _ = std.c.pthread_cond_wait(&s.wcond, &s.lock.m);
+                continue;
+            }
+            const due = s.last_io_ns + @as(i128, s.warm_ns);
+            if (now < due) {
+                s.waitUntil(due);
+                continue;
+            }
+            const layer: usize = @intCast(k % s.tables.n);
+            const row = (k *% 0x9E3779B97F4A7C15) % s.tables.rows[layer];
+            k += 1;
+            s.lock.unlock();
+            const ok = blk: {
+                s.tables.readRow(layer, row, &buf) catch break :blk false;
+                break :blk true;
+            };
+            s.lock.lock();
+            s.last_io_ns = nowNs();
+            if (ok) {
+                s.warm_reads += 1;
+                if (fault == .warm_clobber) for (0..s.lru.used) |x| @memcpy(s.lru.data[x * row_bytes ..][0..row_bytes], &buf);
+            }
+        }
+        s.lock.unlock();
+    }
+
+    /// Under the lock: `wcond` waited on until monotonic time `due`, or a signal.
+    fn waitUntil(s: *Store, due: i128) void {
+        var ts: std.c.timespec = undefined;
+        _ = std.c.clock_gettime(.REALTIME, &ts);
+        const at: i128 = @as(i128, ts.sec) * 1_000_000_000 + ts.nsec + @max(due - nowNs(), 0);
+        const abs: std.c.timespec = .{ .sec = @intCast(@divFloor(at, 1_000_000_000)), .nsec = @intCast(@mod(at, 1_000_000_000)) };
+        _ = std.c.pthread_cond_timedwait(&s.wcond, &s.lock.m, &abs);
+    }
+
+    /// The keep-warm reads done since the open.
+    pub fn warmReads(s: *Store) u64 {
+        s.lock.lock();
+        defer s.lock.unlock();
+        return s.warm_reads;
+    }
+
     /// Preads issued for Engram layer `l` since the open.
     pub fn preadsOf(s: *Store, l: usize) u64 {
         s.lock.lock();
@@ -933,7 +1029,12 @@ pub const Store = struct {
         s.lock.lock();
         while (b.touching) _ = std.c.pthread_cond_wait(&s.done, &s.lock.m);
         s.total.add(b.stats);
-        const line = logLine(&buf, b.stats, s.total, s.lru.used, s.lru.cap, s.lru_mb);
+        var line = logLine(&buf, b.stats, s.total, s.lru.used, s.lru.cap, s.lru_mb);
+        // the keep-warm reads, where its thread runs (the line is the switch off's otherwise)
+        if (s.warm != null) {
+            const tail = std.fmt.bufPrint(buf[line.len..], " total_warm_reads={d}", .{s.warm_reads}) catch "";
+            line = buf[0 .. line.len + tail.len];
+        }
         s.lock.unlock();
         if (s.log_lines) kit.log.info("{s}\n", .{line});
         freeBatch(b);
@@ -1423,6 +1524,70 @@ test "hy4f engram store: a forward's rows per layer are the distinct rows its ha
         };
         try testing.expectEqualSlices(u32, want.items[0..k], b.layers[l].uniq);
     }
+}
+
+fn sleepMs(ms: u64) void {
+    const ts: std.c.timespec = .{ .sec = @intCast(ms / 1000), .nsec = @intCast((ms % 1000) * 1_000_000) };
+    _ = std.c.nanosleep(&ts, null);
+}
+
+/// Waits (at most 2 s) until `s` has done `n` keep-warm reads.
+fn waitWarm(s: *Store, n: u64) !void {
+    var i: usize = 0;
+    while (s.warmReads() < n) : (i += 1) {
+        if (i == 2000) return error.TestNoWarmRead;
+        sleepMs(1);
+    }
+}
+
+test "hy4f engram store: keep-warm: rows read while the store idles after a forward, none into a batch or the LRU (the forwards' rows, counts, preads and LRU those of the store without it); none past the active window; a warm read written into the LRU is caught" {
+    var ids: [48]u32 = undefined;
+    for (&ids, 0..) |*t, i| t.* = @intCast((i * 7 + i / 5) % 9);
+    const segs = [_]Segment{.{ .ids = &ids, .history = &.{} }};
+    var off = try Small.open("warm-off", 1 << 20);
+    defer off.close();
+    var on = try Small.openWith("warm-on", 1 << 20, .{ .readers = 4, .ahead_readers = 4, .warm_us = 200, .warm_active_ms = 50 });
+    defer on.close();
+    try testing.expect(on.s.warm != null and off.s.warm == null);
+    // two forwards of the same segment (the second all hits), the warm thread reading while the store idles after each
+    var warm: u64 = 0;
+    for (0..2) |_| {
+        for ([_]*Store{ off.s, on.s }) |s| {
+            const b = try s.prefetch(&segs);
+            try expectRows(s, b, &segs);
+            s.finish(b);
+        }
+        try waitWarm(on.s, warm + 3);
+        warm = on.s.warmReads();
+    }
+    try testing.expectEqual(@as(u64, 0), off.s.warmReads());
+    const so = off.s.stats();
+    const sn = on.s.stats();
+    inline for (.{ "forwards", "tokens", "lookups", "hits", "misses", "coalesced", "swap_ins", "evictions", "bytes_read" }) |f| {
+        try testing.expectEqual(@field(so, f), @field(sn, f));
+    }
+    for (0..2) |l| try testing.expectEqual(off.s.preadsOf(l), on.s.preadsOf(l));
+    try expectSameLru(off.s, on.s);
+    // past the active window (50 ms after the last forward began) the warm thread parks
+    sleepMs(120);
+    const parked = on.s.warmReads();
+    sleepMs(60);
+    try testing.expectEqual(parked, on.s.warmReads());
+    // red: a warm read written into the LRU (every slot) serves wrong rows to the next forward
+    var red = try Small.openWith("warm-red", 1 << 20, .{ .readers = 4, .ahead_readers = 4, .warm_us = 200, .warm_active_ms = 1000 });
+    defer red.close();
+    {
+        const b = try red.s.prefetch(&segs);
+        try expectRows(red.s, b, &segs);
+        red.s.finish(b);
+    }
+    fault = .warm_clobber;
+    const clobbered = waitWarm(red.s, red.s.warmReads() + 1);
+    fault = .none;
+    try clobbered;
+    const b = try red.s.prefetch(&segs);
+    defer red.s.finish(b);
+    try testing.expect(try rowsOff(red.s, b, &segs) > 0);
 }
 
 test "hy4f engram store: red check, a neighbouring row is not the row" {

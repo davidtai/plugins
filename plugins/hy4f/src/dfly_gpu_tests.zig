@@ -475,6 +475,40 @@ test "hy4f gpu: drafted greedy rounds with an Engram commit exactly plain greedy
     }
 }
 
+// The Engram's keep-warm read (`HY4F_ENGRAM_WARM`, store.zig's module doc) under the drafter, with the tiny Engram at
+// decoder layer 1 and engram_gemv as served: the prompt's source row and the drafted run's decisions (`roundsDigest`)
+// are the switch off's bit for bit, drafted greedy rounds commit plain greedy decode's tokens at every draft count,
+// and the warm thread read rows meanwhile (a 200 us idle). Its red check is engram_gemv_test.zig's `engram warm`.
+test "hy4f gpu: engram warm dfly: drafted greedy rounds with an Engram and the keep-warm read as with it off (the source row and the rounds' digest bit for bit), plain greedy's tokens at every draft count" {
+    if (gt.skip()) return error.SkipZigTest;
+    const pf_test = @import("pf_test.zig");
+    const pe = try eg.ProofEngram.init("dflywarm", &reference.proof_tokens);
+    defer pe.deinit();
+    var ta = std.heap.ArenaAllocator.init(gpa);
+    defer ta.deinit();
+    var hidden: [2][]f32 = undefined;
+    var dg: [2]Digest = undefined;
+    var warm: u64 = 0;
+    for ([_]?u32{ null, 200 }, 0..) |us, i| {
+        engram_hook.warm_test = us;
+        const made = Proof.initEngram(pe, true);
+        engram_hook.warm_test = null;
+        const p = try made;
+        defer p.deinit();
+        const e = p.ld().engram orelse return error.NoEngram;
+        try testing.expectEqual(us != null, e.store.warm != null);
+        hidden[i] = (try promptRow(p, ta.allocator(), &p.st)).hidden;
+        dg[i] = try roundsDigest(p);
+        try greedyRounds(p, if (us != null) "Engram, keep-warm on" else "Engram, keep-warm off");
+        if (us != null) warm = e.store.warmReads();
+    }
+    const differ = try pf_test.bitDiff(hidden[0], hidden[1]);
+    std.debug.print("hy4f engram warm dfly: rounds digest on {s} off {s}; source hidden differs {d}/{d}; warm reads {d}\n", .{ dg[1].line(), dg[0].line(), differ, hidden[0].len, warm });
+    try testing.expectEqual(dg[0].h, dg[1].h);
+    try testing.expectEqual(@as(usize, 0), differ);
+    try testing.expect(warm > 0);
+}
+
 /// The prompt's source row against the float64 target's (`st`): the selections' entries that differ (every draft
 /// layer's, crossed), and the source hidden as f32 on the host (in `a`).
 fn promptRow(p: *Proof, a: std.mem.Allocator, st: *const reference.State) !struct { sel_differ: usize, hidden: []f32 } {

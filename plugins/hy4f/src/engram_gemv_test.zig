@@ -21,6 +21,7 @@ const pf = @import("pf_test.zig");
 const reference = @import("reference.zig");
 const fused = @import("engram/fused.zig");
 const eg = @import("engram/gpu_test.zig");
+const engram_hook = @import("engram_hook.zig");
 
 const testing = std.testing;
 const gpa = std.heap.c_allocator;
@@ -139,6 +140,67 @@ test "hy4f gpu: engram gemv: engram_gemv through the forward on the proof pack w
         try testing.expectEqual(@as(usize, 0), differ);
         try testing.expectEqual(@as(usize, 0), whole_differ);
         if (!tf32) try testing.expect(rn.gap <= gt.tol and ro.gap <= gt.tol);
+        try testing.expect(red > 0);
+    }
+}
+
+fn sleepMs(ms: u64) void {
+    const ts: std.c.timespec = .{ .sec = @intCast(ms / 1000), .nsec = @intCast((ms % 1000) * 1_000_000) };
+    _ = std.c.nanosleep(&ts, null);
+}
+
+// Bar: the Engram's keep-warm read (`HY4F_ENGRAM_WARM`, store.zig's module doc) beside the served Engram path
+// (engram_gemv): in chunks of 1 ..= 6 rows (the verify widths) and token-by-token decode the logits are the switch
+// off's bit for bit while the warm thread reads rows (at a 200 us idle, so it reads between and during the proof's
+// forwards); red: a warm read written into the LRU (`store.fault = .warm_clobber`) moves decode's logits. The drafter's
+// rounds with it are dfly_gpu_tests.zig's `engram warm dfly`.
+test "hy4f gpu: engram warm: the keep-warm read beside the forward on the proof pack with an Engram, hc_fused off and on: 0 differing logits against it off in chunks of 1 ..= 6 rows and decode while the warm thread reads rows; a warm read written into the LRU moves them" {
+    if (gt.skip()) return error.SkipZigTest;
+    const store = engram_hook.engram.store;
+    const pe = try eg.ProofEngram.init("warm", &reference.proof_tokens);
+    defer pe.deinit();
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const json = try pe.splice(a, reference.proof_config_json);
+    for ([_]bool{ false, true }) |hc_fused| {
+        const off = try open(json, pe, hc_fused, true);
+        defer off.deinit();
+        engram_hook.warm_test = 200;
+        const opened = open(json, pe, hc_fused, true);
+        engram_hook.warm_test = null;
+        const on = try opened;
+        defer on.deinit();
+        const eo = gt.loaded(on).engram orelse return error.NoEngram;
+        const ef = gt.loaded(off).engram orelse return error.NoEngram;
+        try testing.expect(eo.store.warm != null and ef.store.warm == null);
+        const arm = if (hc_fused) "hc_fused" else "switches off";
+        const ro = try run(off, a);
+        const w0 = eo.store.warmReads();
+        const rn = try run(on, a);
+        const warm = eo.store.warmReads() - w0;
+        const differ = try pf.bitDiff(ro.logits, rn.logits);
+        // the red check: one warm read with the fault set writes its row into every LRU slot; decode's rows then
+        // come from those slots
+        store.fault = .warm_clobber;
+        const w1 = eo.store.warmReads();
+        var tries: usize = 0;
+        while (eo.store.warmReads() == w1 and tries < 2000) : (tries += 1) sleepMs(1);
+        store.fault = .none;
+        try testing.expect(eo.store.warmReads() > w1);
+        var co: gt.Dense = .{};
+        defer co.deinit();
+        var cr: gt.Dense = .{};
+        defer cr.deinit();
+        var red: usize = 0;
+        for (reference.proof_tokens, 0..) |t, i| {
+            const lo = try off.forward(&co, &.{t}, @intCast(i));
+            const ln = try on.forward(&cr, &.{t}, @intCast(i));
+            red += try pf.bitDiff(lo, ln);
+        }
+        std.debug.print("hy4f engram warm forward {s}: chunks 1..6 + decode logits differ {d}/{d}; warm reads during the run {d}; red (a warm read into the LRU): decode logits differ {d}\n", .{ arm, differ, ro.logits.len, warm, red });
+        try testing.expectEqual(@as(usize, 0), differ);
+        try testing.expect(warm > 0);
         try testing.expect(red > 0);
     }
 }
