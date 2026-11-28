@@ -8,7 +8,7 @@
         // turboexl3 (davidtai/turboexl3): the EXL3 kernels and its plugin-kit launcher.
         // TODO: pin by URL and hash, like turboexl3_qwen38, once turboexl3's Hy4-flash branch is merged; until then the
         // checkout beside this repository.
-        .turboexl3 = .{ .path = "../../../turboexl3-hy4f-td" },
+        .turboexl3 = .{ .path = "../../../td-mul1x-t3" },
     },
     .paths = .{ "build.zig", "build.zig.zon", "plugin.zig", "config.zig", "gpu_test.zig", "src", "tests", "NOTICE", "README.md" },
 }
