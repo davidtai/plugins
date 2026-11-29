@@ -140,6 +140,17 @@ pub fn t1sOf(env: ?[]const u8) error{BadT1s}!bool {
     return error.BadT1s;
 }
 
+/// TURBOEXL3_HY4F_PF_T1S's value (the routed prompt GEMMs' MUL1 byte sums from their subnormal pair sums, turboexl3
+/// `Config.pf_t1s`): unset or "0" off (the served kernels); "1" (t 2^-10 into the matrix units) or "2" (t 2^-24), the same
+/// bytes; anything else is refused (turboexl3's planted fault 3 is the tests' own, never an env value).
+pub fn pfT1sOf(env: ?[]const u8) error{BadPfT1s}!u8 {
+    const p = env orelse return 0;
+    if (std.mem.eql(u8, p, "0")) return 0;
+    if (std.mem.eql(u8, p, "1")) return 1;
+    if (std.mem.eql(u8, p, "2")) return 2;
+    return error.BadPfT1s;
+}
+
 // ── tests ──
 
 const testing = std.testing;
@@ -218,4 +229,12 @@ test "turboexl3_hy4f config: TURBOEXL3_HY4F_DEC_T1S unset or 1 is on; 0 is off; 
     try testing.expect(try t1sOf("1"));
     try testing.expect(!try t1sOf("0"));
     for ([_][]const u8{ "", "x", "16", "on", "0 " }) |bad| try testing.expectError(error.BadT1s, t1sOf(bad));
+}
+
+test "turboexl3_hy4f config: TURBOEXL3_HY4F_PF_T1S unset or 0 is off; 1 and 2 are its variants; anything else (3 included) is refused" {
+    try testing.expectEqual(@as(u8, 0), try pfT1sOf(null));
+    try testing.expectEqual(@as(u8, 0), try pfT1sOf("0"));
+    try testing.expectEqual(@as(u8, 1), try pfT1sOf("1"));
+    try testing.expectEqual(@as(u8, 2), try pfT1sOf("2"));
+    for ([_][]const u8{ "", "3", "x", "on", "1 " }) |bad| try testing.expectError(error.BadPfT1s, pfT1sOf(bad));
 }

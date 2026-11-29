@@ -91,17 +91,23 @@ fn open(ctx: *abi.LoadCtx) callconv(.c) Verdict {
     cfg.dense_mma = true;
     cfg.pf_occ = 1;
     cfg.decode_t1s = config.t1sOf(if (std.c.getenv("TURBOEXL3_HY4F_DEC_T1S")) |p| std.mem.span(p) else null) catch return bad_t1s;
+    // The routed prompt GEMMs' MUL1 byte sums from their subnormal pair sums (turboexl3 `Config.pf_t1s`, off by default;
+    // the same bytes): TURBOEXL3_HY4F_PF_T1S=1 or 2; any other value but 0 is refused.
+    cfg.pf_t1s = config.pfT1sOf(if (std.c.getenv("TURBOEXL3_HY4F_PF_T1S")) |p| std.mem.span(p) else null) catch return bad_pf_t1s;
     t3.configure(cfg) catch |e| return Verdict.named(.failed, @errorName(e));
     t3.hy4f_pg2.serve(true);
     if (cfg.decode_t1s and pk.codebook == .mul1)
         log.info("[turboexl3_hy4f] routed MUL1 decode engaged: the routed decode GEMVs' byte sums as subnormal halves (turboexl3 Config.decode_t1s, EXL3_T1V 16; the same bytes; TURBOEXL3_HY4F_DEC_T1S=0 turns it off)\n", .{})
     else if (!cfg.decode_t1s)
         log.info("[turboexl3_hy4f] routed MUL1 decode off (TURBOEXL3_HY4F_DEC_T1S=0): route 3's texts\n", .{});
+    if (cfg.pf_t1s != 0 and pk.codebook == .mul1)
+        log.info("[turboexl3_hy4f] routed prompt GEMM t1s engaged: the MUL1 byte sums from their subnormal pair sums (turboexl3 Config.pf_t1s {d}; the same bytes; TURBOEXL3_HY4F_PF_T1S)\n", .{cfg.pf_t1s});
     log.info("[turboexl3_hy4f] codebook {s}; resident routed experts: {d} x {d} -> {d}, top-{d}, SwiGLU clamped after the SiLU at {d}\n", .{ @tagName(pk.codebook), c.experts, c.routed_hidden, c.inter, c.top_k, c.swiglu_limit });
     return .ok;
 }
 
 const bad_t1s = Verdict.refuse(.failed, "turboexl3_hy4f: TURBOEXL3_HY4F_DEC_T1S is neither 0 nor 1");
+const bad_pf_t1s = Verdict.refuse(.failed, "turboexl3_hy4f: TURBOEXL3_HY4F_PF_T1S is not 0, 1 or 2");
 
 fn close(_: *abi.LoadCtx) callconv(.c) void {}
 
