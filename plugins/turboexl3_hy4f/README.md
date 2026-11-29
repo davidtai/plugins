@@ -49,6 +49,24 @@ packs the routed decode GEMVs and the routed prompt GEMMs read the MUL1 byte sum
 Its diagnosis switches turn those off: `TURBOEXL3_HY4F_DEC_T1S=0` (decode) and `TURBOEXL3_HY4F_PF_T1S=0` (prompt rows;
 `1` is the t 2^-10 variant, also the same bytes).
 
+## Lossy option: int8 prefill (not exact, off by default)
+
+`TURBOEXL3_HY4F_PF_INT8` (an option, read at load; `0` or unset, the default: the exact prefill) puts turboexl3's int8
+GEMMs on for the routed experts' gate, up and down at prompt rows. Each activation goes in as int8, the products are
+int8 matrix-unit sums, and each GEMM's epilogue rebuilds the weight. On a MUL1 pack (turboderp/Hy4-flash-exl3) the
+deferred map's byte sum t is the int8 q = round((t - 510) / 4), rebuilt at the centered 509.5 (turboexl3's
+`Config.pf_int8_c2` 1019). On an MCG pack the codeword's weight w is the int8 rint(w x 127 / 3.94921875) at that one scale.
+
+| Value | What runs on int8 at prompt rows |
+|---|---|
+| `1` | the routed experts' gate, up and down GEMMs, a scale for each 128-wide activation block |
+| `2` | the routed experts, one scale for each row |
+
+Any other value refuses the load by name (`Hy4fPfInt8Switch`). Trunk linears, decode and verify rows stay exact. Where it is on, its GEMMs take the place of the byte-sum GEMMs (`TURBOEXL3_HY4F_PF_T1S`) at prompt rows. A line
+at load names the level; turboexl3 logs an engage line where the int8 path first runs. turboexl3's
+`src/models/hy4f/hy4f_int8_test.zig` holds each scheme to the exact chain at Hy4's routed geometry under both codebooks,
+with a red check that must miss the bar.
+
 ## Tests
 
 `zig build test`: the claim and validation (MLX-free), at both codebooks. `zig build gpu-test -Dmlx-lib=<dir>`: the table
