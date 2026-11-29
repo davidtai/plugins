@@ -23,6 +23,8 @@
 //!    taken). Red at those sizes, in the branches they run (whole and partial blocks): the head stride, the first two
 //!    K slabs swapped (a pure reorder, inside the float64 bound), fp16 accumulation, the roped part from the next row
 //!    and at a row stride one short. The forward (3.) with the tile kernel too.
+//! 6. HY4F_PF_KVB_HALF (kvbhalf; NOT EXACT): the tile kernel on fp16 operands within the TF32 float64 bound at Hy4's
+//!    sizes, the head stride past it.
 //! 5. The tile kernel's 32-bit offset form (`Config.kvb_occ`; kvbocc): at Hy4's sizes the un-absorb in it gives the
 //!    base tile kernel's words, 0 differing, the staged rows one row over moving them; and through the forward of (3.)
 //!    at Hy4's attention geometry it gives the option-off logits word for word, the staged rows one row over moving
@@ -507,6 +509,67 @@ test "hy4f gpu: kvbmix: the tile kernel's red checks at Hy4's sizes, whole and p
             };
         };
     }
+}
+
+const pf_tile_half: kvb_mix.Switches = .{ .mix = true, .pf = true, .tile = true, .half = true };
+
+// HY4F_PF_KVB_HALF (`Switches.half`, kernels/kvb_tile.metal's HM 1; NOT EXACT): the tile kernel on fp16 operands, f32
+// accumulators. At Hy4's sizes (32 and 64 heads, the absorb and the un-absorb, the one-launch query) and rows 33, 3125
+// and 3584, sampled rows lie within the TF32 float64 bound the served kernel is held to (2^-10 of sum |x w|: TF32's and
+// fp16's operands both keep 10 mantissa bits), the words differ from the served kernel's (it ran), and the head stride
+// one row short (red) is past the bound. TF32 on (the tile kernel's only mode).
+test "hy4f gpu: kvbmix kvbhalf: the tile kernel on fp16 operands lies within the TF32 float64 bound at Hy4's sizes, 33 to 3584 rows, the product and the one-launch query; red: the head stride past it" {
+    if (gt.skip()) return error.SkipZigTest;
+    if (!try tf32()) {
+        try testing.expect(!kvb_mix.tileServes(3584, 64, nope, lat, false, pf_tile_half));
+        return;
+    }
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var g = Graph.init(gpa, stream());
+    defer g.deinit();
+    defer kvb_mix.fault = .none;
+    var worst: f64 = 0;
+    for ([_]c_int{ 32, 64 }) |heads| {
+        const kv = try Kvb.init(a, &g, heads, @intCast(900 + heads), false);
+        for ([_]c_int{ 33, 3125, 3584 }) |rows| for ([_]Kind{ .absorb, .unabsorb }) |kind| {
+            var t = g.scope();
+            defer t.deinit();
+            const in = try input(&t, kind, heads, rows, @intCast(77 * rows + @intFromEnum(kind) + heads));
+            const w = weight(&kv, kind);
+            var rb: [3]c_int = undefined;
+            const rs = sampleRows(rows, &rb);
+            const yt = (try kvb_mix.matmul(&t, in.x, w, pf_tile)).?;
+            const h0 = kvb_mix.tile_half_runs;
+            const yh = (try kvb_mix.matmul(&t, in.x, w, pf_tile_half)).?;
+            try testing.expect(kvb_mix.tile_half_runs > h0);
+            const bh = try bits(&t, yt, yh);
+            const et = try refErr(a, &t, &kv, kind, in, yt, rs, true);
+            const eh = try refErr(a, &t, &kv, kind, in, yh, rs, true);
+            kvb_mix.fault = .head_stride;
+            const yr = (try kvb_mix.matmul(&t, in.x, w, pf_tile_half)).?;
+            kvb_mix.fault = .none;
+            const er = try refErr(a, &t, &kv, kind, in, yr, rs, true);
+            const ok = bh.differ > 0 and eh.ratio <= 1 and er.ratio > 1;
+            worst = @max(worst, eh.ratio);
+            std.debug.print("HY4F_PF_KVB_HALF {s} heads={d} rows={d}: {d} of {d} words differ from the served tile kernel (max {e}); float64 {e} of the bound (served {e}); red head_stride {e} {s}\n", .{ @tagName(kind), heads, rows, bh.differ, bh.n, bh.max, eh.ratio, et.ratio, er.ratio, if (ok) "PASS" else "FAIL" });
+            try testing.expect(ok);
+            if (kind != .absorb) continue;
+            const pe = try ropedView(&t, in);
+            const qt = (try kvb_mix.absorbCat(&t, in.x, w, pe, pf_tile)).?;
+            const c0 = kvb_mix.tile_half_runs;
+            const qh = (try kvb_mix.absorbCat(&t, in.x, w, pe, pf_tile_half)).?;
+            try testing.expect(kvb_mix.tile_half_runs > c0);
+            const bq = try bits(&t, qt, qh);
+            const ep = try refErr(a, &t, &kv, kind, in, try t.sliceAxis(qh, 3, 0, lat), rs, true);
+            const bpe = try bits(&t, try t.sliceAxis(qt, 3, lat, lat + qk - nope), try t.sliceAxis(qh, 3, lat, lat + qk - nope));
+            const okq = bq.differ > 0 and ep.ratio <= 1 and bpe.differ == 0;
+            std.debug.print("HY4F_PF_KVB_HALF query heads={d} rows={d}: {d} of {d} words differ (the roped part {d}); float64 {e} of the bound {s}\n", .{ heads, rows, bq.differ, bq.n, bpe.differ, ep.ratio, if (okq) "PASS" else "FAIL" });
+            try testing.expect(okq);
+        };
+    }
+    std.debug.print("HY4F_PF_KVB_HALF worst float64 share of the TF32 bound {e}\n", .{worst});
 }
 
 // ── the forward on the proof packs, kv_b in fp16 ──

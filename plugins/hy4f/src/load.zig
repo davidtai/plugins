@@ -138,7 +138,17 @@ pub fn load(ctx: *const abi.LoadCtx) !*Loaded {
         kit.log.err("hy4f: the host hands no stream kind (LoadCtx.stream_kind): it cannot price this load\n", .{});
         return error.Hy4fHostWithoutStreamKind;
     };
-    const c = config.configFor(config.of(ctx.parsed).*, kind);
+    var c = config.configFor(config.of(ctx.parsed).*, kind);
+    // HY4F_PF_KVB_HALF (NOT EXACT, off by default; config.pfFlag): kv_b's prompt tile launches on fp16 operands
+    c.pf_kvb_half = config.pfFlag(if (std.c.getenv("HY4F_PF_KVB_HALF")) |v| std.mem.span(v) else null) catch |e| {
+        kit.log.err("hy4f: {s}: HY4F_PF_KVB_HALF takes 1 (unset or 0: off); the load is refused\n", .{@errorName(e)});
+        return e;
+    };
+    if (c.pf_kvb_half and !c.kvb_tile) {
+        kit.log.err("hy4f: HY4F_PF_KVB_HALF needs kv_b's tile kernel (Config.kvb_tile); the load is refused\n", .{});
+        return error.Hy4fPfKvbHalfNeedsTile;
+    }
+    if (c.pf_kvb_half) kit.log.info("hy4f: HY4F_PF_KVB_HALF=1: a prompt chunk's kv_b tile launches on fp16 operands, f32 accumulation (NOT EXACT)\n", .{});
     const o = c.opts;
     const ld = try gpa.create(Loaded);
     errdefer gpa.destroy(ld);
