@@ -44,8 +44,10 @@ once and the plugin's bill is the stored bytes.
 
 At open the plugin sets turboexl3's configuration for Hy4-flash: the routed decode GEMVs at 4 output tiles a
 threadgroup from two rows (form 9) with a 32-bit tile index, the dense chain at 2 output tiles from 5 rows with its lean
-chunks on the matrix units, the routed prompt GEMMs' 32-bit offsets, and pg2's tabled tiles at the trunk shapes. It has
-no environment switches.
+chunks on the matrix units, the routed prompt GEMMs' 32-bit offsets, and pg2's tabled tiles at the trunk shapes. On MUL1
+packs the routed decode GEMVs and the routed prompt GEMMs read the MUL1 byte sums as subnormal halves (the same bytes).
+Its diagnosis switches turn those off: `TURBOEXL3_HY4F_DEC_T1S=0` (decode) and `TURBOEXL3_HY4F_PF_T1S=0` (prompt rows;
+`1` is the t 2^-10 variant, also the same bytes).
 
 ## Tests
 
