@@ -291,6 +291,9 @@ pub const Options = struct {
     verify_gemm: bool = false,
     kvb_mix: bool = false,
     kvb_pf: bool = false,
+    // The lossy decode profile (opt-in; never in `served`): `Dfly.typical`. The plugin's parse reads it from the
+    // environment (`lossyFromEnv`).
+    dfly_typical: f32 = 0,
 
     /// The configuration the plugin serves.
     pub const served: Options = .{
@@ -350,6 +353,7 @@ pub fn optionsConflict(o: *const Options) ?[]const u8 {
     if (o.kvb_occ and !o.kvb_tile) return "hy4f: kv_b's 32-bit offset tile variant needs kv_b's tile kernel";
     if (o.sw.sel_depth < 1 or o.sw.sel_depth > max_sel_depth) return "hy4f: the selection depth is outside 1 to 8";
     if (o.sw.cadence > 1 or (o.sw.reuse != 0 and o.sw.reuse != 3)) return "hy4f: a prompt pass level outside its range";
+    if (!std.math.isFinite(o.dfly_typical) or o.dfly_typical < 0) return "hy4f: the typical acceptance delta is not a finite number of 0 or more";
     return null;
 }
 
@@ -390,7 +394,7 @@ pub const StreamKind = abi.StreamKind;
 pub fn effective(o: Options, kind: StreamKind) Options {
     return switch (kind) {
         .gpu => o,
-        .cpu => .{ .idx_cache = o.idx_cache, .dfly = o.dfly },
+        .cpu => .{ .idx_cache = o.idx_cache, .dfly = o.dfly, .dfly_typical = o.dfly_typical },
     };
 }
 
@@ -405,6 +409,7 @@ pub fn configFor(c: Config, kind: StreamKind) Config {
         d.lean = e.dfly_lean;
         d.kvb16 = e.dfly_kvb16;
         d.rows = e.dfly_rows;
+        d.typical = e.dfly_typical;
     }
     r.opts = e;
     return r;
@@ -484,6 +489,12 @@ pub const Dfly = struct {
     /// (Exact) each draft layer's selected history rows in one launch (`src/dfly_rows.zig`) in place of MLX's
     /// ArgPartition (its full merge sort); the same words.
     rows: bool = false,
+    /// LOSSY (`Options.dfly_typical`; the lossy decode profile, opt-in): a round's typical acceptance at this delta. A
+    /// draft the verify row's argmax disagrees with is kept when its probability there exceeds min(1, delta x
+    /// exp(-H)), p and H the row's softmax at temperature 1 under the suppress mask (mlx-serve's `--mtp-typical` rule,
+    /// `sdk/spec/mtp_acceptance.zig` `typicalThreshold`, on a greedy request's own row); the bonus token stays the
+    /// argmax after the last kept draft. 0 = the exact greedy accept.
+    typical: f32 = 0,
     /// `dfly.safetensors` sits beside an index (which names the shards only): the engine's walk reads it as an extra
     /// file (`storedOf`). Without an index the walk reads every `.safetensors`, this one too.
     own_file: bool = false,
@@ -737,8 +748,21 @@ fn theta(t: Obj, layer_type: []const u8, dflt: f32) ?f32 {
     return float(field(d.object, "rope_theta")) orelse dflt;
 }
 
+/// `options` with the lossy decode profile's switch from the process's environment (`lossyFromEnv`).
 pub fn parse(dir: *const abi.PackDir, config_json: abi.Str, settings_json: abi.Str, span: ?*const abi.LayerSpan, stub: bool, out: *abi.Parsed) callconv(.c) abi.Verdict {
-    return parseWith(dir, config_json, settings_json, span, stub, options, out);
+    var o = options;
+    if (lossyFromEnv(&o)) |why| return abi.Verdict.named(.failed, why);
+    return parseWith(dir, config_json, settings_json, span, stub, o, out);
+}
+
+/// The lossy decode profile (opt-in, off unless set; never the served default): `HY4F_LOSSY_TYPICAL=<delta>`
+/// (`Options.dfly_typical`, the rounds' typical acceptance). The reason a value does not parse, or null.
+pub fn lossyFromEnv(o: *Options) ?[]const u8 {
+    if (std.c.getenv("HY4F_LOSSY_TYPICAL")) |v| {
+        o.dfly_typical = std.fmt.parseFloat(f32, std.mem.span(v)) catch return "hy4f: HY4F_LOSSY_TYPICAL is not a number";
+        if (!std.math.isFinite(o.dfly_typical) or !(o.dfly_typical > 0)) return "hy4f: HY4F_LOSSY_TYPICAL is not a delta above 0";
+    }
+    return null;
 }
 
 /// `parse` with the options given (the tests set them).

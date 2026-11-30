@@ -175,6 +175,13 @@ fn load(ctx: *const abi.LoadCtx, out: *Verdict) callconv(.c) ?*anyopaque {
         return null;
     };
     if (ld.dfly != null) spec_hooks.native_drafter = &native_drafter;
+    // the lossy decode profile's engagement lines
+    const c = &ld.m.cfg;
+    if (c.opts.dfly_typical > 0) {
+        if (ld.dfly) |d| {
+            kit.log.info("hy4f: LOSSY HY4F_LOSSY_TYPICAL={d}: draft rounds keep a draft its verify row's argmax disagrees with when its probability there exceeds min(1, {d} x exp(-H)) (temperature 1, the suppress mask applied); the bonus token stays the argmax\n", .{ d.cfg.typical, d.cfg.typical });
+        } else kit.log.warn("hy4f: HY4F_LOSSY_TYPICAL is set but no drafter is served: it changes nothing\n", .{});
+    }
     return ld;
 }
 
@@ -328,6 +335,7 @@ test {
     _ = @import("src/engram_ahead_test.zig");
     _ = @import("src/dfly_reference.zig");
     _ = @import("src/dfly_gpu_tests.zig");
+    _ = @import("src/lossy_dec_test.zig");
     _ = @import("src/dfly_rows_test.zig");
     _ = @import("src/dfly_hy4_test.zig");
     _ = @import("src/small_gemv_test.zig");

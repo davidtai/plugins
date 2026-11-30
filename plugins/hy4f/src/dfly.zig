@@ -66,6 +66,8 @@ pub const Tail = struct {
     rounds: u64 = 0,
     drafted: u64 = 0,
     accepted: u64 = 0,
+    /// Of `accepted`, the drafts kept under `Dfly.typical` that were not their row's argmax.
+    lossy: u64 = 0,
 
     pub fn clear(t: *Tail) void {
         free(&t.hidden);

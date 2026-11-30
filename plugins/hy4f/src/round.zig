@@ -35,7 +35,44 @@ pub const Plant = struct {
     drafts: ?[]const u32 = null,
     /// Keeps one draft past the first the target rejects.
     accept_wrong: bool = false,
+    /// (`Dfly.typical`'s red check) a typical keep compares the threshold with the wrong row's probability.
+    typical_shift: bool = false,
 };
+
+/// `Dfly.typical`'s operands for a verify of `rows` rows whose row `i` checks draft `ids[1 + i]`: each row's probability
+/// of its draft `[rows]` and its keep threshold min(1, delta x exp(-H)) `[rows]`, f32, from the rows' logits `[rows, V]`
+/// (the suppress mask already applied, as -inf) at temperature 1. The last row checks no draft: its `ids[0]` entry is
+/// a pad.
+pub fn typicalRows(g: *ops.Graph, logits: ops.Array, ids: []const u32, rows: u32, delta: f32) !struct { p: ops.Array, thr: ops.Array } {
+    var pick: [max_rows]u32 = undefined;
+    for (0..rows) |i| pick[i] = if (i + 1 < rows) ids[1 + i] else ids[0];
+    const lg = if (ops.dtype(logits) == .float32) logits else try g.astype(logits, .float32);
+    const lse = try g.call(mlx.mlx_logsumexp_axis, .{ lg, @as(c_int, -1), true });
+    const lp = try g.sub(lg, lse);
+    // H = -sum p log p; a masked id's log p (-inf) clamped so its p (0) adds 0, as mlx-serve's entropy graph does
+    const lpc = try g.maximum(lp, try g.scalar(-1e30, .float32));
+    const neg_h = try g.sum(try g.mul(try g.exp(lp), lpc), -1, false);
+    const thr = try g.minimum(try g.mulScalar(try g.exp(neg_h), delta), try g.scalar(1, .float32));
+    const idx = try g.fromSlice(u32, pick[0..rows], &.{ @intCast(rows), 1 });
+    const p = try g.reshape(try g.exp(try g.takeAlong(lp, idx, -1)), &.{@intCast(rows)});
+    return .{ .p = p, .thr = thr };
+}
+
+/// The drafts a round keeps (`a`): the first `k` drafts' prefix whose each draft is its row's argmax (`arg`), or, under
+/// `Dfly.typical` (`p`, `thr` from `typicalRows`), whose probability there exceeds the row's threshold (mlx-serve's
+/// strict floor, `typicalAccept`). `lossy` counts the kept drafts that are not their row's argmax.
+pub fn keptPrefix(drafts: []const u32, arg: []const u32, p: ?[]const f32, thr: ?[]const f32, shift: bool, lossy: *u32) u32 {
+    var a: u32 = 0;
+    lossy.* = 0;
+    while (a < drafts.len) : (a += 1) {
+        if (drafts[a] == arg[a]) continue;
+        const pp = p orelse break;
+        const pi = if (shift) @min(a + 1, @as(u32, @intCast(drafts.len))) else a;
+        if (!(pp[pi] > thr.?[a])) break;
+        lossy.* += 1;
+    }
+    return a;
+}
 
 /// Whether the host settles the slot's caches after the round (`Forward.settles_round`; an older host's `Forward` ends
 /// before it).
@@ -117,10 +154,14 @@ pub fn meterLine(d: *dfly.Dfly, slot: u32, buf: []u8) []const u8 {
     const r: f64 = @floatFromInt(t.rounds);
     const acc: f64 = @floatFromInt(t.accepted);
     const head = std.fmt.bufPrint(buf, "[dfly-stats] mode=dfly attempts={d} accepts={d} drafted={d} avg_per_round={d:.3} tokens_per_round={d:.3} drafts={d}", .{ t.rounds, t.accepted, t.drafted, acc / r, (acc + r) / r, d.cfg.drafts }) catch "";
+    // `Dfly.typical`: the delta, and the kept drafts that were not their row's argmax (the tokens that differ from
+    // the exact accept's choice at their own prefix)
+    const tail = if (d.cfg.typical > 0) std.fmt.bufPrint(buf[head.len..], " typical={d:.3} lossy_accepts={d}", .{ d.cfg.typical, t.lossy }) catch "" else "";
     t.rounds = 0;
+    t.lossy = 0;
     t.drafted = 0;
     t.accepted = 0;
-    return head;
+    return buf[0 .. head.len + tail.len];
 }
 
 /// One greedy round (`NativeDrafter.step`): at most `min(drafts, accept_cap)` drafts, none while the slot's source row
@@ -179,10 +220,17 @@ pub fn round(ld: *load_mod.Loaded, f: *const abi.Forward, plant: Plant, res: *Re
         }
     }
     const best = try g.astype(try g.argmax(logits, -1, false), .uint32);
-    try ops.eval(best);
+    // `Dfly.typical`: each row's probability of its draft and its keep threshold, evaluated with the argmax
+    const typ = if (d.cfg.typical > 0 and k > 0) try typicalRows(&g, logits, ids[0..rows], rows, d.cfg.typical) else null;
+    if (typ) |tr| try ops.evalMany(&.{ best, tr.p, tr.thr }) else try ops.eval(best);
     const arg = mlx.mlx_array_data_uint32(best) orelse return error.NoData;
+    var lossy: u32 = 0;
     var a: u32 = 0;
-    while (a < k and ids[1 + a] == arg[a]) a += 1;
+    if (typ) |tr| {
+        const pp = mlx.mlx_array_data_float32(tr.p) orelse return error.NoData;
+        const th = mlx.mlx_array_data_float32(tr.thr) orelse return error.NoData;
+        a = keptPrefix(ids[1 .. 1 + k], arg[0..k], pp[0..rows], th[0..rows], plant.typical_shift, &lossy);
+    } else a = keptPrefix(ids[1 .. 1 + k], arg[0..k], null, null, false, &lossy);
     if (plant.accept_wrong and a < k) a += 1;
     // the rewind (the host settles the KV to p0 + 1 + a)
     if (ld.engram != null) try rewindHistory(cops, cache, hist0[0..nh], ids[0..rows], a);
@@ -191,6 +239,7 @@ pub fn round(ld: *load_mod.Loaded, f: *const abi.Forward, plant: Plant, res: *Re
     t.rounds += 1;
     t.drafted += k;
     t.accepted += a;
+    t.lossy += lossy;
     res.round = .{ .n = 1 + a, .accepted = a, .next_token = arg[a], .rows = rows, .position = p0 + 1 + a };
     @memcpy(res.round.tokens[0 .. 1 + a], ids[0 .. 1 + a]);
     @memcpy(res.drafts[0..k], ids[1..rows]);
