@@ -18,6 +18,7 @@ const engram = @import("engram_hook.zig");
 const idx_sel = @import("idx_sel.zig");
 const hc_mod = @import("hc.zig");
 const dfly = @import("dfly.zig");
+const round = @import("round.zig");
 const kvb_mix = @import("kvb_mix.zig");
 const gate_fused = @import("gate_fused.zig");
 const swiglu_fused = @import("swiglu_fused.zig");
@@ -45,8 +46,11 @@ pub const Loaded = struct {
     dfly: ?*dfly.Dfly = null,
     /// `Config.engram_ahead`: the prompt being prefilled (`engram_hook.Ahead`).
     ahead: engram.Ahead = .{},
+    /// A sampled round's open verify (`NativeDrafter.verify` until `finish`; `round.Pending`).
+    pending: round.Pending = .{},
 
     pub fn deinit(self: *Loaded) void {
+        self.pending.clear();
         self.ahead.clear();
         if (self.dfly) |d| d.deinit();
         if (self.engram) |e| e.close();
@@ -156,6 +160,7 @@ pub fn load(ctx: *const abi.LoadCtx) !*Loaded {
     ld.engram = null;
     ld.dfly = null;
     ld.ahead = .{};
+    ld.pending = .{};
     ld.store = Graph.init(gpa, s);
     errdefer ld.store.deinit();
     ld.quant = try outside_model.Load.open(gpa, ctx, src.*, s);
