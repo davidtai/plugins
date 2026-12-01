@@ -74,6 +74,12 @@ pub const Config = struct {
     codebook: ?Codebook = null,
     /// The options the parse took (`parseWith`); `configFor` derives a load's from them.
     opts: Options = .{},
+    /// HY4F_PF_RESIDENT_WHAT (a memory-for-compute trade, exact; read at parse, `residentWhatOf`): every layer's
+    /// linear_gate and o_proj W_hat decoded once at the load and kept (turboexl3's resident trunk, `dense.residentArm` in
+    /// this plugin's turboexl3: the per-call dequantize's bytes, so every output's), billed in the resident bytes
+    /// (`whatResidentBytes`). On by default on a machine of `resident_what_min_ram` physical RAM or more (David,
+    /// 2026-12-01: a machine rule, keyed on hw.memsize, never on the prompt), off below; =1 forces it on, =0 off.
+    pf_resident_what: bool = false,
     /// The pack's activation dtype (`kit.json.actDtype`: the config's `torch_dtype` or `dtype`, bf16 when it names
     /// none): `Shell.act_dtype`, and the element size of a KV width that follows it (`kvStore`).
     act_dtype: abi.DType = .bf16,
@@ -415,7 +421,42 @@ pub fn residentFor(c: *const Config, kind: StreamKind, s: *const Stored, lru: u6
     const k = derivedHeld(&r, s);
     const d = dflyHeld(&r, s);
     const engram_lru: u64 = if (r.engramCount() > 0) lru else 0;
-    return (s.all.a_stored + k.plus + d.plus + engram_lru) -| (k.minus + d.minus);
+    const what: u64 = if (r.pf_resident_what and kind == .gpu) whatResidentBytes(&r) else 0;
+    return (s.all.a_stored + k.plus + d.plus + engram_lru + what) -| (k.minus + d.minus);
+}
+
+/// The physical RAM `pf_resident_what`'s default keys on: 96 GiB (a 96 GB Mac's hw.memsize).
+pub const resident_what_min_ram: u64 = 96 << 30;
+
+/// HY4F_PF_RESIDENT_WHAT's value on a machine of `ram` bytes of physical RAM: `1` on, `0` off; unset or empty the
+/// machine rule (on at `resident_what_min_ram` or more); anything else is refused.
+pub fn residentWhatOf(env: ?[]const u8, ram: u64) error{BadResidentWhat}!bool {
+    const v = env orelse "";
+    if (v.len == 0) return ram >= resident_what_min_ram;
+    if (std.mem.eql(u8, v, "0")) return false;
+    if (std.mem.eql(u8, v, "1")) return true;
+    return error.BadResidentWhat;
+}
+
+/// The machine's physical RAM in bytes (hw.memsize, the kit's `system` reading of total RAM on Darwin); 0 elsewhere or
+/// on a failed query (so the default stays off).
+pub fn physicalRam() u64 {
+    if (comptime !@import("builtin").os.tag.isDarwin()) return 0;
+    var v: u64 = 0;
+    var len: usize = @sizeOf(u64);
+    if (std.c.sysctlbyname("hw.memsize", @ptrCast(&v), &len, null, 0) != 0) return 0;
+    return v;
+}
+
+/// The kept W_hat of `pf_resident_what`: each layer's linear_gate (hidden -> H v) and o_proj (H v -> hidden) as f16
+/// [in, out], one MLX buffer each.
+pub fn whatResidentBytes(c: *const Config) u64 {
+    var n: u64 = 0;
+    for (0..c.num_hidden_layers) |l| {
+        const w: u64 = @as(u64, c.hidden_size) * c.headsOf(@intCast(l)) * c.v_head * 2;
+        n += 2 * alloc(w);
+    }
+    return n;
 }
 
 
@@ -880,6 +921,13 @@ pub fn parseWith(dir: *const abi.PackDir, config_json: abi.Str, settings_json: a
     if (optionsConflict(&o)) |why| return abi.Verdict.named(.failed, why);
     applyOptions(&c, o);
     c.opts = o;
+    // the machine rule reads the box's RAM in the plugin; a test binary (every option off, as `options`) reads none, so
+    // only HY4F_PF_RESIDENT_WHAT=1 turns it on there
+    const ram: u64 = if (@import("builtin").is_test) 0 else physicalRam();
+    const rw = residentWhatOf(if (std.c.getenv("HY4F_PF_RESIDENT_WHAT")) |v| std.mem.span(v) else null, ram) catch
+        return abi.Verdict.refuse(.failed, "hy4f: HY4F_PF_RESIDENT_WHAT takes 1 or 0 (unset: on at 96 GiB of RAM or more)");
+    // an EXL3 pack's alone (its linear_gate and o_proj are turboexl3_hy4f trellises); a dense pack keeps no W_hat
+    c.pf_resident_what = rw and c.codebook != null;
     p.cache.sliding_ring = c.ring();
     c.idx_cache = o.idx_cache;
     // The Engram's id history rides layer 0's recurrent entry (`engram_hook.history_layer`); the indexer's kept group
@@ -2580,4 +2628,19 @@ test "hy4f config: the parse refuses a drafter the config or the header does not
     // a pack without the file
     var p: abi.Parsed = .{};
     try testing.expectEqual(abi.Verdict.Code.unsupported, (try dflyParse(a, pack_config, null, true, &p)).code);
+}
+
+test "hy4f config: HY4F_PF_RESIDENT_WHAT: unset or empty is the machine rule (on at 96 GiB of RAM or more, off below), 1 on, 0 off, anything else refuses" {
+    const gib: u64 = 1 << 30;
+    for ([_]u64{ 0, 16 * gib, 64 * gib, 96 * gib - 1 }) |ram| {
+        try testing.expect(!try residentWhatOf(null, ram));
+        try testing.expect(!try residentWhatOf("", ram));
+        try testing.expect(try residentWhatOf("1", ram));
+    }
+    for ([_]u64{ 96 * gib, 128 * gib, 512 * gib }) |ram| {
+        try testing.expect(try residentWhatOf(null, ram));
+        try testing.expect(try residentWhatOf("", ram));
+        try testing.expect(!try residentWhatOf("0", ram));
+    }
+    for ([_][]const u8{ "2", "on", "1 " }) |bad| try testing.expectError(error.BadResidentWhat, residentWhatOf(bad, 128 * gib));
 }
