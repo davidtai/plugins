@@ -1,13 +1,22 @@
-//! The DFly2 round on the slot's engine cache (`NativeDrafter.step`): the drafter's proposals from the committed token
-//! `t1` (`dfly.draft`), one target forward over `t1` and them (`dfly_block` rows at most), the greedy accept against each
-//! verify row's argmax under the sampler's suppress mask, and the rewind. The verify appends every row it checks; the
-//! host settles the KV (every indexed layer's latent and token keys, every sliding ring) to the round's position after
-//! it (`NativeDrafter`'s rows rule, `Forward.settles_round`). A host that does not say so gets rounds with no drafts,
-//! which append exactly the row they commit. The round rewinds the rest of the slot's state itself: the Engram id
-//! history (layer 0's `.conv`) to the kept rows', and the drafter's source row to the last kept row (its final hidden
-//! and selections). No draft from a stop id on is verified (`Forward.stop_ids`): the turn ends there.
+//! The DFly2 round on the slot's engine cache: the drafter's proposals from the committed token `t1` (`dfly.draft`) and
+//! one target forward over `t1` and them (`dfly_block` rows at most; `verifyRows`), then the accept and the settle
+//! (`settle`). Two forms share that one verify and that one settle:
+//! - `round` (`NativeDrafter.step`, a greedy request): the accept against each verify row's argmax under the sampler's
+//!   suppress mask, settled at once;
+//! - `verify` + `finish` (`NativeDrafter.verify` and `finish`, a sampled request): the verified rows' ids and f32 logits
+//!   go to the engine, which accepts under the request's sampling (the one-hot Leviathan rule over its filtered target
+//!   probs: the drafts are the drafter's argmax, point masses, so `ForwardOut.draft_probs` stays unset whatever
+//!   `Forward.draft_temperature` asks; mlx-serve src/engines/mlx/spec/dspark.zig `stochasticVerdict`); the verify stays
+//!   open in the load (`Pending`, `Loaded.pending`) until `finish` settles the drafts the engine kept.
+//! The verify appends every row it checks; the host settles the KV (every indexed layer's latent and token keys, every
+//! sliding ring) to the round's position after it (`NativeDrafter`'s rows rule, `Forward.settles_round`). A host that
+//! does not say so gets rounds with no drafts, which append exactly the row they commit. The settle rewinds the rest of
+//! the slot's state itself: the Engram id history (layer 0's `.conv`) to the kept rows', and the drafter's source row
+//! to the last kept row (its final hidden and selections). No draft from a stop id on is verified (`Forward.stop_ids`):
+//! the turn ends there.
 //! copied_from: CommunityServe/plugins plugins/inkling2/src/round.zig (`Result`, `slotOf`, the accept loop, the
-//! suppress mask, `Round`'s fill); edits: the DFly2 draft, no conv windows, the Engram history, no sampled half.
+//! suppress mask, `Round`'s fill); edits: the DFly2 draft, no conv windows, the Engram history, the sampled half's
+//! verify and finish over the same verify and settle (as hy4f-rules c6899bbb, on this line's per-load source rows).
 
 const std = @import("std");
 const kit = @import("mlx_serve");
@@ -35,6 +44,8 @@ pub const Plant = struct {
     drafts: ?[]const u32 = null,
     /// Keeps one draft past the first the target rejects.
     accept_wrong: bool = false,
+    /// `verify` hands each row the logits of the row after it (the sampled proof's red check).
+    shift_logits: bool = false,
 };
 
 /// Whether the host settles the slot's caches after the round (`Forward.settles_round`; an older host's `Forward` ends
@@ -123,9 +134,51 @@ pub fn meterLine(d: *dfly.Dfly, slot: u32, buf: []u8) []const u8 {
     return head;
 }
 
-/// One greedy round (`NativeDrafter.step`): at most `min(drafts, accept_cap)` drafts, none while the slot's source row
-/// is not at `p0` (then the round is a plain decode step that sets it).
-pub fn round(ld: *load_mod.Loaded, f: *const abi.Forward, plant: Plant, res: *Result) !void {
+/// One verify: its rows and what its settle reads (graph arrays in `round`; in `Pending`, references the load holds
+/// between `verify` and `finish`).
+pub const Verified = struct {
+    cops: *const abi.CacheOps,
+    cache: abi.Handle,
+    p0: u32,
+    /// The engine's slot id (`slotOf`): whose source row the settle moves.
+    slot: u32 = 0,
+    /// The drafts verified (`rows - 1`).
+    k: u32 = 0,
+    rows: u32 = 1,
+    ids: [max_rows]u32 = @splat(0),
+    /// The Engram id history before the round (`nh` ids; none without an Engram): the rewind writes the kept rows' after it.
+    hist: [2]u32 = @splat(0),
+    nh: usize = 0,
+    /// The verify's final hidden `[rows, H]` and each draft layer's selections from row 0 (`sel[0..n_sel]`).
+    hidden: ops.Array = .{ .ctx = null },
+    sel: [config.max_dfly_layers]ops.Array = @splat(.{ .ctx = null }),
+    n_sel: usize = 0,
+};
+
+/// A sampled round's open verify (`verify` until `finish`; the ABI's `finish` names no slot, and a `verify` while one
+/// is open discards the open one), in the load (`Loaded.pending`).
+pub const Pending = struct {
+    open: bool = false,
+    v: Verified = .{ .cops = undefined, .cache = null, .p0 = 0 },
+    /// The sampled verify's engagement line, once a load.
+    said: bool = false,
+
+    /// Its references dropped (a `finish`, a new `verify`, the slot's release, the unload).
+    pub fn clear(p: *Pending) void {
+        if (!p.open) return;
+        if (p.v.hidden.ctx != null) _ = mlx.mlx_array_free(p.v.hidden);
+        for (p.v.sel[0..p.v.n_sel]) |x| if (x.ctx != null) {
+            _ = mlx.mlx_array_free(x);
+        };
+        p.* = .{ .said = p.said };
+    }
+};
+
+/// The verify both forms share: from the slot's source row (at `p0`), at most `min(drafts, accept_cap)` drafts (the
+/// planted ones in a proof), none while the source row is not at `p0` (then the round is a plain decode step that sets
+/// it) nor on a host that does not settle, none from a stop id on; then one forward over `t1` and them in `g` (the
+/// selections into `sel_out`). Returns the verify and its logits `[rows, vocab]` (the head's dtype).
+fn verifyRows(ld: *load_mod.Loaded, f: *const abi.Forward, plant: Plant, g: *ops.Graph, sel_out: *[config.max_dfly_layers]ops.Array) !struct { v: Verified, logits: ops.Array } {
     const m = &ld.m;
     const d = ld.dfly orelse return error.Hy4fNoDrafter;
     // A host without the native round's cache hands a native round none: this model's KV is the engine's.
@@ -144,34 +197,58 @@ pub fn round(ld: *load_mod.Loaded, f: *const abi.Forward, plant: Plant, res: *Re
         k = 0;
         if (!told_unsettled.swap(true, .monotonic)) kit.log.warn("hy4f: this mlx-serve does not settle the caches after a draft round (Forward.settles_round): the drafter stays off\n", .{});
     }
-    var g = ops.Graph.init(gpa, m.s);
-    defer g.deinit();
-    var ids: [max_rows]u32 = undefined;
-    ids[0] = t1;
+    var v: Verified = .{ .cops = cops, .cache = cache, .p0 = p0, .slot = slot };
+    v.ids[0] = t1;
     if (plant.drafts) |pd| {
-        @memcpy(ids[1 .. 1 + k], pd[0..k]);
+        @memcpy(v.ids[1 .. 1 + k], pd[0..k]);
     } else if (k > 0) {
-        const dr = try dfly.draft(d, m, &g, cops, cache, tail, t1, p0, k);
+        const dr = try dfly.draft(d, m, g, cops, cache, tail, t1, p0, k);
         try ops.eval(dr.tokens);
         const toks = mlx.mlx_array_data_uint32(dr.tokens) orelse return error.NoData;
-        @memcpy(ids[1 .. 1 + k], toks[0..k]);
+        @memcpy(v.ids[1 .. 1 + k], toks[0..k]);
     }
-    k = draftsBeforeStop(ids[1 .. 1 + k], stopIds(f));
-    const rows = k + 1;
-    // The Engram history before the round: the rewind writes the kept rows' after it.
-    var hb: [2]u32 = undefined;
-    var hist0: [2]u32 = undefined;
-    var nh: usize = 0;
+    k = draftsBeforeStop(v.ids[1 .. 1 + k], stopIds(f));
+    v.k = k;
+    v.rows = k + 1;
     if (ld.engram != null) {
+        var hb: [2]u32 = undefined;
         const h = try engram_hook.history(cops, cache, p0, &hb);
-        @memcpy(hist0[0..h.len], h);
-        nh = h.len;
+        @memcpy(v.hist[0..h.len], h);
+        v.nh = h.len;
     }
+    var cap = capture(d, g, 0, sel_out);
+    const id_arr = try g.fromSlice(u32, v.ids[0..v.rows], &.{@intCast(v.rows)});
+    v.hidden = try forwardSlot(ld, g, cops, cache, id_arr, v.ids[0..v.rows], p0, &cap);
+    v.n_sel = cap.out.len;
+    @memcpy(v.sel[0..v.n_sel], cap.out);
+    return .{ .v = v, .logits = try model.head(m, g, v.hidden) };
+}
+
+/// The settle both forms share, after a verify `v` that kept `t1` and its first `a` drafts (the host settles the KV to
+/// `p0 + 1 + a`): the Engram history rewound to the kept rows', the slot's source row moved to the last kept row, the
+/// slot's counters.
+fn settle(ld: *load_mod.Loaded, g: *ops.Graph, v: *const Verified, a: u32) !void {
+    const d = ld.dfly orelse return error.Hy4fNoDrafter;
+    if (ld.engram != null) try rewindHistory(v.cops, v.cache, v.hist[0..v.nh], v.ids[0..v.rows], a);
+    const cap: model.SelCap = .{ .g = g, .layers = d.cfg.index_layers[0..d.cfg.layers], .from = 0, .out = @constCast(v.sel[0..v.n_sel]) };
+    try keepTail(d, g, v.slot, v.hidden, &cap, v.p0, @intCast(a));
+    const t = d.tailFor(v.slot);
+    t.rounds += 1;
+    t.drafted += v.k;
+    t.accepted += a;
+}
+
+/// One greedy round (`NativeDrafter.step`): the verify (`verifyRows`), the accept against each row's argmax under the
+/// sampler's suppress mask, the settle. At most `min(drafts, accept_cap)` drafts, none while the slot's source row is
+/// not at `p0` (then the round is a plain decode step that sets it).
+pub fn round(ld: *load_mod.Loaded, f: *const abi.Forward, plant: Plant, res: *Result) !void {
+    const m = &ld.m;
+    var g = ops.Graph.init(gpa, m.s);
+    defer g.deinit();
     var sel_out: [config.max_dfly_layers]ops.Array = undefined;
-    var cap = capture(d, &g, 0, &sel_out);
-    const id_arr = try g.fromSlice(u32, ids[0..rows], &.{@intCast(rows)});
-    const hidden = try forwardSlot(ld, &g, cops, cache, id_arr, ids[0..rows], p0, &cap);
-    var logits = try model.head(m, &g, hidden);
+    const vr = try verifyRows(ld, f, plant, &g, &sel_out);
+    const v = &vr.v;
+    var logits = vr.logits;
     if (f.suppress_mask.ctx) |mp| {
         const mask: ops.Array = .{ .ctx = mp };
         if (ops.shape(mask)[0] == ops.shape(logits)[1]) {
@@ -181,18 +258,59 @@ pub fn round(ld: *load_mod.Loaded, f: *const abi.Forward, plant: Plant, res: *Re
     const best = try g.astype(try g.argmax(logits, -1, false), .uint32);
     try ops.eval(best);
     const arg = mlx.mlx_array_data_uint32(best) orelse return error.NoData;
+    const k = v.k;
     var a: u32 = 0;
-    while (a < k and ids[1 + a] == arg[a]) a += 1;
+    while (a < k and v.ids[1 + a] == arg[a]) a += 1;
     if (plant.accept_wrong and a < k) a += 1;
     // the rewind (the host settles the KV to p0 + 1 + a)
-    if (ld.engram != null) try rewindHistory(cops, cache, hist0[0..nh], ids[0..rows], a);
-    try keepTail(d, &g, slot, hidden, &cap, p0, @intCast(a));
-    const t = d.tailFor(slot);
-    t.rounds += 1;
-    t.drafted += k;
-    t.accepted += a;
-    res.round = .{ .n = 1 + a, .accepted = a, .next_token = arg[a], .rows = rows, .position = p0 + 1 + a };
-    @memcpy(res.round.tokens[0 .. 1 + a], ids[0 .. 1 + a]);
-    @memcpy(res.drafts[0..k], ids[1..rows]);
-    @memcpy(res.argmax[0..rows], arg[0..rows]);
+    try settle(ld, &g, v, a);
+    res.round = .{ .n = 1 + a, .accepted = a, .next_token = arg[a], .rows = v.rows, .position = v.p0 + 1 + a };
+    @memcpy(res.round.tokens[0 .. 1 + a], v.ids[0 .. 1 + a]);
+    @memcpy(res.drafts[0..k], v.ids[1..v.rows]);
+    @memcpy(res.argmax[0..v.rows], arg[0..v.rows]);
+}
+
+/// The first half of a sampled round (`NativeDrafter.verify`): the verify (`verifyRows`, the same as `round`'s), its
+/// rows' ids in `out.round.tokens[0..n]` (`t1` first; `n` = `rows`) and their logits `[n, vocab]` f32 in `out.logits`
+/// (unmasked: the engine's filter applies the request's suppress mask, temperature, top-k, top-p and min-p), the verify
+/// kept open in the load until `finish`. A verify while one is open discards the open one. `plant.shift_logits` (a
+/// proof's red check) hands each row the logits of the row after it.
+pub fn verify(ld: *load_mod.Loaded, f: *const abi.Forward, plant: Plant, out: *abi.ForwardOut) !void {
+    const m = &ld.m;
+    ld.pending.clear();
+    var g = ops.Graph.init(gpa, m.s);
+    defer g.deinit();
+    var sel_out: [config.max_dfly_layers]ops.Array = undefined;
+    const vr = try verifyRows(ld, f, plant, &g, &sel_out);
+    const v = vr.v;
+    var logits = if (ops.dtype(vr.logits) == .float32) vr.logits else try g.astype(vr.logits, .float32);
+    if (plant.shift_logits and v.rows > 1) {
+        const r: c_int = @intCast(v.rows);
+        logits = try g.concat(&.{ try g.sliceAxis(logits, 0, 1, r), try g.sliceAxis(logits, 0, r - 1, r) }, 0);
+    }
+    // what `finish` settles: the verify's rows and references on its hidden and selections, past this graph
+    ld.pending = .{ .open = true, .v = v, .said = ld.pending.said };
+    ld.pending.v.hidden = g.escape(v.hidden);
+    for (v.sel[0..v.n_sel], ld.pending.v.sel[0..v.n_sel]) |x, *o| o.* = if (x.ctx == null) .{ .ctx = null } else g.escape(x);
+    out.logits = .{ .ctx = g.escape(logits).ctx };
+    out.round = .{ .n = v.rows, .rows = v.rows, .position = v.p0 };
+    @memcpy(out.round.tokens[0..v.rows], v.ids[0..v.rows]);
+    if (!ld.pending.said) {
+        ld.pending.said = true;
+        kit.log.info("hy4f: the drafter serves a sampled request: NativeDrafter.verify verified {d} drafts in {d} rows, the engine accepts under the request's sampling and finish keeps what it accepts\n", .{ v.k, v.rows });
+    }
+}
+
+/// The second half (`NativeDrafter.finish`): keeps `t1` and the first `accepted` drafts of the open verify (`settle`, as
+/// `round` does), the model's position after them in `out.round.position`; the open verify closed.
+pub fn finish(ld: *load_mod.Loaded, accepted: u32, out: *abi.ForwardOut) !void {
+    if (!ld.pending.open) return error.Hy4fFinishWithoutVerify;
+    defer ld.pending.clear();
+    const v = &ld.pending.v;
+    if (accepted > v.k) return error.Hy4fFinishPastTheVerify;
+    var g = ops.Graph.init(gpa, ld.m.s);
+    defer g.deinit();
+    try settle(ld, &g, v, accepted);
+    out.round = .{ .n = 1 + accepted, .accepted = accepted, .rows = v.rows, .position = v.p0 + 1 + accepted };
+    @memcpy(out.round.tokens[0 .. 1 + accepted], v.ids[0 .. 1 + accepted]);
 }

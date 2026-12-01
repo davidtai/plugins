@@ -2,10 +2,11 @@
 //! EXL3 pack's projections and resident routed experts are the quant plugin's that claims the pack (turboexl3_hy4f),
 //! reached through the host (`kit.outside_model`). A dense pack (the fixture) runs alone. Serial (one slot a forward).
 //! Speculative decoding is the engine's PLD, or, where the pack carries one, its DFly2 drafter (`src/dfly.zig`) as the
-//! engine's native drafter (`step`, greedy rounds; `src/round.zig`), which needs a host that hands a native round the
-//! slot's engine cache and settles its KV after it (`Forward.settles_round`; `SpecHooks.native_drafter`).
+//! engine's native drafter (`step` for a greedy request; `verify` and `finish` for a sampled one, which the engine
+//! accepts itself; `src/round.zig`), which needs a host that hands a native round the slot's engine cache and settles
+//! its KV after it (`Forward.settles_round`; `SpecHooks.native_drafter`).
 //! copied_from: CommunityServe/plugins plugins/inkling2/plugin.zig (the table, `forward`'s checks, `run`,
-//! `conformanceFixture`, the native drafter's `step`); edits: no streamed bank, no meters, no sampled rounds.
+//! `conformanceFixture`, the native drafter's `step`); edits: no streamed bank, no meters, the sampled rounds' hooks.
 
 const std = @import("std");
 const kit = @import("mlx_serve");
@@ -74,8 +75,9 @@ var meters_buf: [256]u8 = undefined;
 /// The drafter as the engine's native drafter. Its pointer is set only while a loaded model serves the drafter
 /// (`Config.dfly`; `load`, `unload`): a host that sees any native drafter turns PLD off, so a pack without a drafter
 /// leaves the engine's PLD on. The host reads it per request, after the load.
-// Hy4's DFly2 rounds pay at every draft count it serves: no drafting backoff.
-const native_drafter: abi.NativeDrafter = .{ .step = &step, .every_round = true };
+// Hy4's DFly2 rounds pay at every draft count it serves: no drafting backoff. A sampled request's rounds go through
+// `verify` and `finish` (the engine's accept), a greedy one's through `step`.
+pub const native_drafter: abi.NativeDrafter = .{ .step = &step, .verify = &verify, .finish = &finish, .every_round = true };
 var spec_hooks: abi.SpecHooks = .{ .warmup_shapes = &warmupShapes };
 
 /// The verify width a round runs (`Dfly.drafts` + 1) when the drafter is served.
@@ -95,6 +97,26 @@ fn step(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv(.c
         return Verdict.named(.failed, @errorName(e));
     };
     out.round = res.round;
+    return .ok;
+}
+
+/// `NativeDrafter.verify`: a sampled round's draft and verify on the slot's engine cache, left open (`round_mod.verify`).
+fn verify(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv(.c) Verdict {
+    const ld: *load_mod.Loaded = @ptrCast(@alignCast(mp));
+    round_mod.verify(ld, f, .{}, out) catch |e| {
+        kit.log.err("hy4f: draft verify failed: {s}\n", .{@errorName(e)});
+        return Verdict.named(.failed, @errorName(e));
+    };
+    return .ok;
+}
+
+/// `NativeDrafter.finish`: the open verify's first `accepted` drafts kept (`round_mod.finish`).
+fn finish(mp: *anyopaque, accepted: u32, out: *abi.ForwardOut) callconv(.c) Verdict {
+    const ld: *load_mod.Loaded = @ptrCast(@alignCast(mp));
+    round_mod.finish(ld, accepted, out) catch |e| {
+        kit.log.err("hy4f: draft finish failed: {s}\n", .{@errorName(e)});
+        return Verdict.named(.failed, @errorName(e));
+    };
     return .ok;
 }
 
@@ -186,8 +208,10 @@ fn unload(mp: *anyopaque) callconv(.c) void {
 }
 
 /// A request's slot is gone: `Switches.reuse`'s run carried from its prompt (a request that ends inside its prompt)
-/// is put back. The drafter's per-slot tails stay as before.
-fn releaseSlot(_: *anyopaque, _: u32) callconv(.c) void {
+/// is put back, and a sampled round's open verify of that slot is dropped. The drafter's per-slot tails stay as before.
+fn releaseSlot(mp: *anyopaque, slot: u32) callconv(.c) void {
+    const ld: *load_mod.Loaded = @ptrCast(@alignCast(mp));
+    if (ld.pending.open and ld.pending.v.slot == slot) ld.pending.clear();
     pf_reuse.release();
 }
 
@@ -330,6 +354,7 @@ test {
     _ = @import("src/dfly_gpu_tests.zig");
     _ = @import("src/dfly_rows_test.zig");
     _ = @import("src/dfly_hy4_test.zig");
+    _ = @import("src/sampled_test.zig");
     _ = @import("src/small_gemv_test.zig");
     _ = @import("src/engram_gemv_test.zig");
     _ = @import("src/f32t_test.zig");

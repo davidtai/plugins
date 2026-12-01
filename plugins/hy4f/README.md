@@ -29,8 +29,9 @@ decline and the composed MLX ops run.
 - The 4-stream hyper-connections, gated MLA with one learned sink per head on a latent KV cache, the compressed indexer
   past 2048 keys, the 512-key sliding layers, the latent 512-expert MoE and the Engram memories (read from the pack's
   tables on the SSD through a 256 MiB LRU).
-- The pack's DFly2 drafter, where the pack carries one (`dfly.safetensors`), as the engine's native drafter: greedy
-  rounds of 5 drafts. A pack without one runs the engine's PLD.
+- The pack's DFly2 drafter, where the pack carries one (`dfly.safetensors`), as the engine's native drafter: rounds of
+  5 drafts, for greedy requests (`step`, the drafter's argmax accept) and sampled ones (`verify` and `finish`: the
+  engine accepts the drafts, point masses, under the request's sampling). A pack without one runs the engine's PLD.
 - One configuration, `config.Options.served`: the fused paths for the prompt and decode (hyper-connections, sparse
   attention and its kernels, the indexer's kernels and kept group keys, kv_b as stored, the fused EXL3 finishes with
   pg2, the fp16 router, the Engram's kernels and read-ahead, the drafter's kernels). It has no environment switches.
