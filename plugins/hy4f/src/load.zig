@@ -50,6 +50,8 @@ pub const Loaded = struct {
     pending: round.Pending = .{},
 
     pub fn deinit(self: *Loaded) void {
+        // HY4F_PF_RESIDENT_WHAT: the kept W_hat dropped with the load
+        if (self.m.cfg.pf_resident_what) t3.dense.residentRelease();
         self.pending.clear();
         self.ahead.clear();
         if (self.dfly) |d| d.deinit();
@@ -130,6 +132,37 @@ pub fn f32TOf(g: *Graph, t: Array) !Array {
     var s = g.scope();
     defer s.deinit();
     return g.keep(try s.contiguous(try s.transpose(try f32Copy(&s, t), &.{ 1, 0 })));
+}
+
+/// HY4F_PF_RESIDENT_WHAT (`Config.pf_resident_what`, exact, a memory-for-compute trade; on by default at 96 GiB of RAM
+/// or more): every layer's linear_gate and o_proj trellis admitted to this plugin's turboexl3 resident table
+/// (`dense.residentArm`), and each W_hat decoded now by the per-call dequantize launch and kept (`Dense.dequantize` on
+/// the armed table), so the load holds them and every prompt call's dequantize is a reference to the kept bytes. A W_hat
+/// that cannot be kept leaves its linear on the per-call path (turboexl3 says so once).
+fn residentWhat(m: *const model.Model, s: ops.Stream) !void {
+    const cb = gate_fused.dec orelse return error.Hy4CodebookUnread;
+    var ts: [2 * config.max_layers]mlx.mlx_array = undefined;
+    var bs: [2 * config.max_layers]u64 = undefined;
+    var ps: [2 * config.max_layers]t3.Proj = undefined;
+    var n: usize = 0;
+    for (m.layers) |*ly| for ([_]*const gate_fused.Linear{ &ly.attn.gate, &ly.attn.o }) |lin| {
+        const p = gate_fused.trellisOf(lin) orelse return error.Hy4ResidentWhatNotExl3;
+        ts[n] = p.trellis;
+        bs[n] = t3.dense.residentBytesOf(mlx.getShape(p.trellis));
+        ps[n] = p;
+        n += 1;
+    };
+    try t3.dense.residentArm(ts[0..n], bs[0..n]);
+    const ms: mlx.mlx_stream = .{ .ctx = s.ctx };
+    for (ps[0..n]) |p| {
+        const in_dim: u32 = @intCast(mlx.getShape(p.trellis)[0] * 16);
+        const d = try t3.denseOf(p, in_dim, .bfloat16, cb);
+        const w = try d.dequantize(ms, p.trellis);
+        _ = mlx.mlx_array_free(w);
+    }
+    const st = t3.dense.residentStats();
+    const why: []const u8 = if (std.c.getenv("HY4F_PF_RESIDENT_WHAT")) |v| (if (std.mem.span(v).len > 0) "HY4F_PF_RESIDENT_WHAT=1" else "on by default") else "on by default";
+    kit.log.info("hy4f: resident W_hat engaged ({s}; {d} GiB of RAM, the rule's 96): {d} of {d} linear_gate and o_proj W_hat kept, {d} B (decoded once at the load; the per-call bytes)\n", .{ why, config.physicalRam() >> 30, st.kept, st.modules, st.held });
 }
 
 pub fn load(ctx: *const abi.LoadCtx) !*Loaded {
@@ -339,6 +372,7 @@ pub fn load(ctx: *const abi.LoadCtx) !*Loaded {
     if (c.router_nax) kit.log.info("hy4f: {d} of {d} MoE routers fp16 as stored (no f32 copy), their logits in MLX's kernels reading the fp16, bit for bit; {d} kept the f32 copy (not fp16 or not 16-byte aligned)\n", .{ nax_layers - nax_kept, nax_layers, nax_kept });
     try evalStore(g);
     try ld.quant.eval();
+    if (c.pf_resident_what) try residentWhat(&ld.m, s);
     // The drafter (`Config.dfly`): a fixture's tensors ride its shards, a pack's are `dfly.safetensors`.
     if (c.dfly) |dc| {
         ld.dfly = if (src.tensor(config.dfly_prefix ++ "final_norm.weight").ctx != null) try dfly.load(&ld.m, src) else try dfly.loadFile(&ld.m, ctx.model_dir.slice());
