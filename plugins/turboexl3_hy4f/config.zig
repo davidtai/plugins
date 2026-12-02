@@ -82,14 +82,15 @@ pub fn hy4Of(config_json: []const u8) ParseError!Hy4 {
     return c;
 }
 
-/// A layer's one rate (K) from its gate, up and down trellis widths (the last axis: 16 K halfwords a tile): turboexl3
-/// runs a bank at one rate, so a layer whose three projections differ, or a width that is not a whole K from 1 to 8, is
-/// null.
+/// A layer's one rate as turboexl3 carries it, n (the trellis's last axis: 16 K halfwords a tile), from its gate, up and
+/// down trellis widths: turboexl3 runs a bank at one rate, so a layer whose three projections differ, or a width
+/// turboexl3's `format.Rate.fromN` does not admit (an even n from 16 to 128: K1 to K8, whole or fractional, e.g. n 40 =
+/// K2.5), is null.
 pub fn layerRate(widths: [3]u64) ?u32 {
     const n = widths[0];
-    if (n == 0 or n % 16 != 0 or n > 128) return null;
+    if (n % 2 != 0 or n < 16 or n > 128) return null;
     for (widths[1..]) |w| if (w != n) return null;
-    return @intCast(n / 16);
+    return @intCast(n);
 }
 
 /// By marker: an mcg or mul1 exllamav3 block on a Hy4-flash config. The rest of the config is `validate`'s, so a pack
@@ -204,7 +205,7 @@ test "turboexl3_hy4f config: claims an mcg or mul1 exllamav3 block on a Hy4-flas
     }) |c| try testing.expectEqual(abi.Claim.no, claims(.of(c[0]), .of(c[1])));
 }
 
-test "turboexl3_hy4f config: a claimed pack it cannot serve is refused by name; a layer's rate is one whole K" {
+test "turboexl3_hy4f config: a claimed pack it cannot serve is refused by name; a layer's rate is one n turboexl3 admits" {
     const fixture = @import("mlx_serve").sdk.fixture;
     const none: fixture.MemDir = .{ .files = &.{} };
     const nd = none.packDir();
@@ -218,10 +219,17 @@ test "turboexl3_hy4f config: a claimed pack it cannot serve is refused by name; 
     try testing.expectEqualStrings("turboexl3_hy4f: Hy4ConfigField", validate(.of(fixture_block), .of(lim), &nd).why.slice());
     try testing.expect(validate(.of(fixture_block_mul1), .of(fixture_config_mul1), &nd).isOk());
     try testing.expectEqualStrings("turboexl3_hy4f: Exl3CodebookUnsupported", validate(.of("{\"quant_method\": \"exl3\", \"codebook\": \"mul2\"}"), .of(fixture_config), &nd).why.slice());
-    try testing.expectEqual(@as(?u32, 1), layerRate(.{ 16, 16, 16 }));
-    try testing.expectEqual(@as(?u32, 4), layerRate(.{ 64, 64, 64 }));
+    try testing.expectEqual(@as(?u32, 16), layerRate(.{ 16, 16, 16 }));
+    try testing.expectEqual(@as(?u32, 32), layerRate(.{ 32, 32, 32 }));
+    try testing.expectEqual(@as(?u32, 64), layerRate(.{ 64, 64, 64 }));
+    try testing.expectEqual(@as(?u32, 128), layerRate(.{ 128, 128, 128 }));
+    try testing.expectEqual(@as(?u32, 40), layerRate(.{ 40, 40, 40 })); // K2.5, turboderp's sc_2.50bpw routed experts
+    try testing.expectEqual(@as(?u32, 36), layerRate(.{ 36, 36, 36 })); // K2.25
     try testing.expectEqual(@as(?u32, null), layerRate(.{ 32, 32, 48 }));
-    try testing.expectEqual(@as(?u32, null), layerRate(.{ 40, 40, 40 }));
+    try testing.expectEqual(@as(?u32, null), layerRate(.{ 40, 40, 32 }));
+    try testing.expectEqual(@as(?u32, null), layerRate(.{ 49, 49, 49 })); // odd: a tile short of a whole word
+    try testing.expectEqual(@as(?u32, null), layerRate(.{ 14, 14, 14 }));
+    try testing.expectEqual(@as(?u32, null), layerRate(.{ 130, 130, 130 }));
     try testing.expectEqual(@as(?u32, null), layerRate(.{ 0, 0, 0 }));
 }
 

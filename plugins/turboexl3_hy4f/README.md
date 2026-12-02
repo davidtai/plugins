@@ -36,7 +36,7 @@ The routed SwiGLU is exllamav3's: `min(silu(g), L) * clamp(u, -L, L)` with `L` =
 call must pass it as `Swiglu.limit_out`; a clamp before the SiLU (`Swiglu.limit`) is refused by name.
 
 `load_bank` stacks `model.layers.L.mlp.experts.E.{gate,up,down}_proj.{trellis,suh,svh}` for E = 0 up to the router's
-expert count (`model.layers.L.mlp.gate.weight` rows). Each layer's gate, up and down must have one whole K; different
+expert count (`model.layers.L.mlp.gate.weight` rows). Each layer's gate, up and down must have one rate turboexl3 admits (an even trellis width n from 16 to 128: K1 to K8, whole or fractional such as K2.5); different
 layers may differ. Once stacked, each expert's own arrays are released from the source, so the experts are resident
 once and the plugin's bill is the stored bytes.
 

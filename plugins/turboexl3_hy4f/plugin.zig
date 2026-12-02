@@ -76,6 +76,7 @@ fn open(ctx: *abi.LoadCtx) callconv(.c) Verdict {
     codebook = pk.codebook;
     routed_limit = c.swiglu_limit;
     rates = .{};
+    frac_logged = false;
     // Kernels from the server's cache, launched through its launcher; MLX's matrix units only where its NAX gate holds.
     tkit.bind(h.t);
     log.use(h);
@@ -158,7 +159,7 @@ const not_shaped = Verdict.refuse(.unsupported, "turboexl3_hy4f: not an EXL3 lin
 const no_marker = Verdict.refuse(.unsupported, "turboexl3_hy4f: Exl3CodebookUnsupported (a linear without a codebook marker this plugin serves)");
 const marker_mismatch = Verdict.refuse(.unsupported, "turboexl3_hy4f: Exl3CodebookMarkerMismatch (a linear's codebook marker is not the config's quantization_config.codebook)");
 const before_open = Verdict.refuse(.failed, "turboexl3_hy4f: Exl3CodebookUnread (a linear loaded before open read the pack's codebook)");
-const rates_differ = Verdict.refuse(.unsupported, "turboexl3_hy4f: Hy4LayerRatesDiffer (the layer's gate, up and down projections are not at one whole K)");
+const rates_differ = Verdict.refuse(.unsupported, "turboexl3_hy4f: Hy4LayerRatesDiffer (the layer's gate, up and down projections are not at one rate turboexl3 admits: one even trellis width n from 16 to 128)");
 
 /// `p` (trellis, suh, svh) as exllamav3 stores a linear of `in_dim` inputs (0: any).
 fn shaped(p: [3]A, in_dim: u32) bool {
@@ -205,12 +206,15 @@ const Rates = struct {
     }
 };
 var rates: Rates = .{};
+/// Whether this load logged its fractional routed rate (one line a load)
+var frac_logged = false;
 
 /// The routed experts `<prefix>.<proj>` (the model asks `model.layers.L.mlp.experts.{gate,up,down}_proj` through
 /// `outside_model.Load.experts`) as one resident bank: the pack's per-expert linears `<prefix>.<e>.<proj>`, e = 0 until
 /// the first missing one, stacked on a new first axis, the trellis viewed as u16 (the same bits). Every expert must carry
 /// the pack's codebook marker, the count must be the experts the layer's router scores (`<layer>.mlp.gate.weight` [E, hidden]), and
-/// the layer's three projections must share one whole K (turboexl3 runs a bank at one rate). Each expert's arrays are
+/// the layer's three projections must share one rate n that turboexl3 admits (it runs a bank at one rate; at a fractional
+/// K such as 2.5 the routed prompt GEMMs run without turboexl3's integer-rate reader, logged once a load). Each expert's arrays are
 /// dropped from the source once stacked, so the experts are resident once.
 fn loadBank(ctx: *const abi.LoadCtx, name: abi.Str, in_dim: u32, out: *abi.Weight) callconv(.c) Verdict {
     const full = name.slice();
@@ -231,6 +235,10 @@ fn loadBank(ctx: *const abi.LoadCtx, name: abi.Str, in_dim: u32, out: *abi.Weigh
     }
     if (count == 0) return missing;
     if (config.layerRate(.{ n0, n0, n0 }) == null or !rates.hold(prefix, n0)) return rates_differ;
+    if (n0 % 16 != 0 and !frac_logged) {
+        frac_logged = true;
+        log.info("[turboexl3_hy4f] routed rate K{d}.{d:0>2} (trellis n {d}, fractional): the routed prompt GEMMs without turboexl3's integer-rate codeword reader (it needs whole bits per weight; the general reader decodes the same codewords; '[turboexl3] prefill engaged' shows intr=false)\n", .{ n0 / 16, (n0 % 16) * 100 / 16, n0 });
+    }
     const routed = routerRows(ctx, prefix);
     if (routed == null or routed.? != count) return Verdict.refuse(.unsupported, "turboexl3_hy4f: the bank holds another count of experts than its router scores");
     return stackParts(ctx, prefix, suffix, count, out);
