@@ -34,16 +34,34 @@ decline and the composed MLX ops run.
   engine accepts the drafts, point masses, under the request's sampling). A pack without one runs the engine's PLD.
 - One configuration, `config.Options.served`: the fused paths for the prompt and decode (hyper-connections, sparse
   attention and its kernels, the indexer's kernels and kept group keys, kv_b as stored, the fused EXL3 finishes with
-  pg2, the fp16 router, the Engram's kernels and read-ahead, the drafter's kernels). It has no environment switches.
+  pg2, the fp16 router, the Engram's kernels and read-ahead, the drafter's kernels). The options below change it.
   Each fused path is proved against the composed MLX op chain it replaces, in the GPU tests: bit for bit where the path
   keeps the words, within the float64 reference's bar where it reorders a sum.
 
-`HY4F_DUMP=<dir>` (with `HY4F_DUMP_EVERY=1` and `HY4F_DUMP_LAYERS=<list>`) writes a forward's hidden states and logits
-to a folder, for comparing two builds byte for byte. It is a diagnostic and costs one check a forward when unset.
+## Options
 
-The Engram store's keep-warm read (`src/engram/store.zig`, on by default; `HY4F_ENGRAM_WARM=0` turns it off for a
-diagnosis): while forwards run, one table row is read into the store's own buffer whenever no read has ended for 20 ms,
-so the SSD does not idle between a decode's rounds. It moves no value the forward reads.
+Each option is an environment variable of the server's process, read at load. A value that the table does not list
+refuses the load and names the option, unless the table says otherwise. This line has no lossy option: none of them
+changes the output.
+
+With no option set, the forward follows exllamav3's on the pack's weights with rounding differences: each EXL3
+linear's input is rounded to bf16 (exllamav3 uses fp16), some f32 products use TF32, and some fused paths add in
+another order.
+
+| Option | Default | Values | What it does |
+|---|---|---|---|
+| `HY4F_PF_RESIDENT_WHAT` | unset or empty: on with 96 GiB of physical RAM or more (`hw.memsize`), off below | `1` on, `0` off | Exact. Every layer's `linear_gate` and `o_proj` W_hat is decoded once at load and kept in this plugin's turboexl3 resident table, so the prompt pass does not decode it again for each chunk. The same output bits. It costs 7.25 GB on turboderp's sc_2.00bpw, billed in the resident bytes. Off on a pack without an EXL3 codebook. Its load line starts `hy4f: resident W_hat engaged`. |
+| `HY4F_ENGRAM_WARM` | unset: on | `0` off; any other value keeps it on | The Engram store's keep-warm read (`src/engram/store.zig`): while forwards run, one table row is read into the store's own buffer whenever no read has ended for 20 ms, so the SSD does not idle between a decode's rounds. It moves no value that the forward reads. `0` is for a diagnosis. |
+| `HY4F_DUMP` | unset: off | a folder | A diagnosis: writes the first forward's hidden states and logits for the layers `HY4F_DUMP_LAYERS` names to the folder, to compare two builds byte for byte. Unset, it costs one check a forward. |
+| `HY4F_DUMP_EVERY` | unset: off | `1` | With `HY4F_DUMP`: every forward writes, each in its own folder. |
+| `HY4F_DUMP_LAYERS` | `0,1,2,5,11,21,31,41` | a comma list of layer numbers | With `HY4F_DUMP`: the layers written. |
+
+The quant plugin turboexl3_hy4f has its own options; its README gives them in full:
+
+| Option | Default | What it does |
+|---|---|---|
+| `TURBOEXL3_HY4F_PF_T1S` | `2` | The routed prompt GEMMs read MUL1 byte sums from their subnormal pair sums (`1` or `2`, the same bytes). `0` turns it off, for a diagnosis. |
+| `TURBOEXL3_HY4F_DEC_T1S` | `1` | The routed MUL1 decode reads the byte sums as subnormal halves (the same bytes). `0` turns it off, for a diagnosis. |
 
 ## Tests
 
@@ -54,5 +72,7 @@ so the SSD does not idle between a decode's rounds. It moves no value the forwar
   keys on, the fused finishes on at load). `-Dgpu-filter=<text>` runs only the tests whose names hold the text.
 - `zig build t3-test -Dmlx-lib=<dir>`: turboexl3's own suite over this plugin's SDK (`TURBOEXL3_GPU=1` runs its GPU
   tests).
+- `HY4F_ENGRAM_FIXTURE=<file>` points the Engram decode tests (one host test, one GPU test) at a fixture file of
+  exllamav3's CUDA decode. Unset, those two tests skip. It is a test variable, not a served option.
 
 Tested on Apple M5 Max, 128 GB.
