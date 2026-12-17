@@ -8585,11 +8585,13 @@ fn matmulQ4RowInv(x: Array, lw: *const LinearWeight, max_m: i64, s: Stream) !Arr
 
 fn matmulContextLinear(x: Array, lw: *const LinearWeight, s: Stream) !Array {
     if (q4RowInvEnabled()) return matmulQ4RowInv(x, lw, 64, s);
+    if (lw.* == .q4) return h8l.q4MatmulDirect(x, &lw.q4, s);
     return h8l.matmul(x, lw, null, s);
 }
 
 fn matmulDraftLinear(x: Array, lw: *const LinearWeight, s: Stream) !Array {
     if (q4RowInvDraftEnabled()) return matmulQ4RowInv(x, lw, 16, s);
+    if (lw.* == .q4) return h8l.q4MatmulDirect(x, &lw.q4, s);
     return h8l.matmul(x, lw, null, s);
 }
 

@@ -21,6 +21,7 @@ const fused_act = kit.blocks.mlp.fused_activations;
 const gates = kit.blocks.attention.gates;
 const tnx = @import("turbonax");
 const cmm = @import("common.zig");
+const composable = @import("composable.zig");
 const h8l = @import("hint8_linear.zig");
 const hessian = @import("hessian.zig");
 const cfg_mod = @import("../config.zig");
@@ -3608,6 +3609,11 @@ pub fn forwardRoutedQ4(
     inter: c_int,
     s: Stream,
 ) !Array {
+    if (w.bits == 4 and w.group_size == 64) {
+        if (try composable.routedQ4G64Moe(.mtp01, x_2d, inds, scores, w.gate_up_w, w.gate_up_s, w.gate_up_b, w.down_w, w.down_s, w.down_b, s)) |out| {
+            return out;
+        }
+    }
     const m = mlx.getShape(x_2d)[0];
     const topk = mlx.getShape(inds)[1];
 
