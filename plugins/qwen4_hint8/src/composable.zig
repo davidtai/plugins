@@ -7,7 +7,12 @@
 
 const std = @import("std");
 const kit = @import("mlx_serve");
+const mlx = kit.mlx;
 const log = kit.log;
+const cmm = @import("common.zig");
+
+const Array = mlx.mlx_array;
+const Stream = mlx.mlx_stream;
 
 pub const Switch = enum(u6) {
     // Wave 1 — served paths
@@ -238,6 +243,597 @@ pub fn reloadEnvForTest() void {
     const ovr_mask = g_ovr_mask.load(.monotonic);
     const ovr_val = g_ovr_val.load(.monotonic);
     _ = publishEffectiveLocked(env_bits, ovr_mask, ovr_val);
+}
+
+// ── Quicksilver Composable Execution Bridge ──────────────────────────────────
+
+const QsBridge = if (kit.has_quicksilver) struct {
+    const qs = kit.qs;
+    const Tensor = qs.Tensor;
+
+    var g_bridge_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER;
+    var g_standalone_ctx: ?qs.Context = null;
+    var g_scratch_arena: ?qs.Arena = null;
+    var g_scratch_ctx: ?*qs.Context = null;
+
+    fn getStandaloneContextLocked() !*qs.Context {
+        if (g_standalone_ctx) |*c| return c;
+        g_standalone_ctx = try qs.Context.init(std.heap.c_allocator);
+        return &g_standalone_ctx.?;
+    }
+
+    fn getScratchArenaLocked(ctx: *qs.Context, min_bytes: usize) !*qs.Arena {
+        const want = @max(min_bytes, 16 * 1024 * 1024);
+        if (g_scratch_arena) |*a| {
+            if (g_scratch_ctx == ctx and a.capacity() >= want) {
+                a.reset();
+                return a;
+            }
+            a.deinit();
+            g_scratch_arena = null;
+            g_scratch_ctx = null;
+        }
+        g_scratch_arena = try qs.Arena.init(ctx.dev, want);
+        g_scratch_ctx = ctx;
+        return &g_scratch_arena.?;
+    }
+
+    inline fn toQsArr(a: Array) qs.mlx.mlx_array {
+        return .{ .ctx = a.ctx };
+    }
+
+    fn toQsDtype(dt: mlx.mlx_dtype) !qs.DType {
+        return switch (dt) {
+            .bfloat16 => .bfloat16,
+            .float32 => .float32,
+            .float16 => .float16,
+            .int32 => .int32,
+            .uint32 => .uint32,
+            .int8 => .int8,
+            .uint8 => .uint8,
+            .int16 => .int16,
+            .uint16 => .uint16,
+            .int64 => .int64,
+            .uint64 => .uint64,
+            .bool_ => .bool_,
+            else => error.UnsupportedComposableDType,
+        };
+    }
+
+    fn rawHostPtr(arr: Array, dt: mlx.mlx_dtype) !*const anyopaque {
+        return switch (dt) {
+            .bfloat16 => @ptrCast(mlx.mlx_array_data_bfloat16(arr) orelse return error.ComposableArrayUnreadable),
+            .float32 => @ptrCast(mlx.mlx_array_data_float32(arr) orelse return error.ComposableArrayUnreadable),
+            .float16 => @ptrCast(mlx.mlx_array_data_float16(arr) orelse return error.ComposableArrayUnreadable),
+            .int32 => @ptrCast(mlx.mlx_array_data_int32(arr) orelse return error.ComposableArrayUnreadable),
+            .uint32 => @ptrCast(mlx.mlx_array_data_uint32(arr) orelse return error.ComposableArrayUnreadable),
+            .uint8 => @ptrCast(mlx.mlx_array_data_uint8(arr) orelse return error.ComposableArrayUnreadable),
+            .uint16 => @ptrCast(mlx.mlx_array_data_uint16(arr) orelse return error.ComposableArrayUnreadable),
+            .uint64 => @ptrCast(mlx.mlx_array_data_uint64(arr) orelse return error.ComposableArrayUnreadable),
+            .bool_ => @ptrCast(mlx.mlx_array_data_bool(arr) orelse return error.ComposableArrayUnreadable),
+            else => error.UnsupportedComposableDType,
+        };
+    }
+
+    fn uploadToArena(arena: *qs.Arena, arr: Array, s: Stream) !Tensor {
+        var cont = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(cont);
+        try mlx.check(mlx.mlx_contiguous(&cont, arr, false, s));
+        try mlx.check(mlx.mlx_array_eval(cont));
+        const dt = mlx.mlx_array_dtype(cont);
+        const qdt = try toQsDtype(dt);
+        const sh = mlx.getShape(cont);
+        if (sh.len == 0 or sh.len > qs.types.MAX_DIMS) return error.InvalidShape;
+        var dims: [qs.types.MAX_DIMS]i32 = @splat(0);
+        for (sh, 0..) |d, i| dims[i] = @intCast(d);
+        const t = try arena.allocTensor(dims[0..sh.len], qdt);
+        const nbytes = t.nbytes();
+        if (nbytes > 0) {
+            const src_ptr: [*]const u8 = @ptrCast(try rawHostPtr(cont, dt));
+            const dst_ptr: [*]u8 = @ptrCast(t.host_ptr orelse return error.ComposableArenaHostNull);
+            @memcpy(dst_ptr[0..nbytes], src_ptr[0..nbytes]);
+        }
+        return t;
+    }
+
+    fn tensorToNewMlxArray(t: Tensor, dt: mlx.mlx_dtype) !Array {
+        var sh: [qs.types.MAX_DIMS]c_int = @splat(0);
+        for (0..t.ndim) |i| sh[i] = @intCast(t.shape[i]);
+        const ptr = t.host_ptr orelse return error.ComposableArenaHostNull;
+        const out = mlx.mlx_array_new_data(ptr, &sh, @intCast(t.ndim), dt);
+        if (out.ctx == null) return error.OutOfMemory;
+        return out;
+    }
+
+    fn retainInSessionIfNeeded(sess: *qs.mlx.ActiveSession, arrs: []const Array, is_write: bool) void {
+        const ep = sess.epoch;
+        for (arrs) |a| {
+            const raw_ptr = a.ctx orelse continue;
+            const box: *qs.mlx.ArrayBox = @ptrCast(@alignCast(raw_ptr));
+            var root = box;
+            while (true) {
+                switch (root.storage) {
+                    .view_of => |p| root = p,
+                    else => break,
+                }
+            }
+            if (ep != 0) {
+                if (is_write) {
+                    _ = root.write_epochs[0].fetchMax(ep, .acq_rel);
+                } else {
+                    _ = root.use_epochs[0].fetchMax(ep, .acq_rel);
+                }
+            }
+            if (sess.record_only) {
+                if (sess.capture_retained) |ret_list| {
+                    if (box.tensor.patch_id == null) {
+                        switch (root.storage) {
+                            .tiny_const, .pooled_buf, .owned_buf => {
+                                var exists = false;
+                                for (ret_list.items) |existing| {
+                                    if (existing == root) {
+                                        exists = true;
+                                        break;
+                                    }
+                                }
+                                if (!exists) {
+                                    _ = root.refcount.fetchAdd(1, .monotonic);
+                                    ret_list.append(sess.capture_allocator, root) catch {
+                                        _ = root.refcount.fetchSub(1, .acq_rel);
+                                        sess.non_recordable = true;
+                                        return;
+                                    };
+                                }
+                            },
+                            .managed_payload => {
+                                sess.capture_saw_managed_read = true;
+                                if (is_write) sess.capture_saw_managed_write = true;
+                            },
+                            .empty, .arena_ref, .view_of => {},
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn prepareSessionOp(sess: *qs.mlx.ActiveSession, inputs: []const Array, outputs: []const Array) void {
+        retainInSessionIfNeeded(sess, inputs, false);
+        retainInSessionIfNeeded(sess, outputs, true);
+        if (sess.barrier_tracker) |bt| {
+            if (bt.enabled) {
+                var in_boxes: [16]*qs.mlx.ArrayBox = undefined;
+                var in_n: usize = 0;
+                for (inputs) |a| {
+                    if (a.ctx) |p| {
+                        if (in_n < in_boxes.len) {
+                            in_boxes[in_n] = @ptrCast(@alignCast(p));
+                            in_n += 1;
+                        }
+                    }
+                }
+                var out_boxes: [8]*qs.mlx.ArrayBox = undefined;
+                var out_n: usize = 0;
+                for (outputs) |a| {
+                    if (a.ctx) |p| {
+                        if (out_n < out_boxes.len) {
+                            out_boxes[out_n] = @ptrCast(@alignCast(p));
+                            out_n += 1;
+                        }
+                    }
+                }
+                bt.prepareOp(sess.enc, in_boxes[0..in_n], out_boxes[0..out_n], 0);
+            }
+        }
+    }
+
+    const ContigBorrow = struct {
+        arr: Array,
+        owned: bool,
+        tensor: Tensor,
+
+        fn deinit(self: *ContigBorrow) void {
+            if (self.owned) cmm.freeArr(&self.arr);
+        }
+    };
+
+    fn borrowContigZeroMlx(arr: Array, s: Stream) !ContigBorrow {
+        const t0 = try qs.mlx.asTensor(toQsArr(arr));
+        if (t0.isRowContiguous()) {
+            return .{ .arr = arr, .owned = false, .tensor = t0 };
+        }
+        var c = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(c);
+        try mlx.check(mlx.mlx_contiguous(&c, arr, false, s));
+        const tc = try qs.mlx.asTensor(toQsArr(c));
+        return .{ .arr = c, .owned = true, .tensor = tc };
+    }
+
+    fn allocEmptyZeroMlx(dims: []const c_int, dt: mlx.mlx_dtype, s: Stream) !Array {
+        var out = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(out);
+        try mlx.check(mlx.mlx_empty(&out, dims.ptr, dims.len, dt, s));
+        return out;
+    }
+
+    fn q4G64Linear(sw: Switch, x: Array, w: Array, scales: Array, biases: Array, s: Stream) !?Array {
+        if (mlx.mlx_array_dtype(x) != .bfloat16) return null;
+        if (mlx.mlx_array_dtype(w) != .uint32) return null;
+        if (mlx.mlx_array_dtype(scales) != .bfloat16 or mlx.mlx_array_dtype(biases) != .bfloat16) return null;
+        const x_sh = mlx.getShape(x);
+        const w_sh = mlx.getShape(w);
+        if (x_sh.len < 2 or x_sh.len > 3 or w_sh.len != 2) return null;
+        const k = x_sh[x_sh.len - 1];
+        const n = w_sh[0];
+        if (k <= 0 or n <= 0 or @rem(k, 64) != 0) return null;
+
+        var out_sh: [3]c_int = .{ 0, 0, 0 };
+        for (x_sh, 0..) |d, i| out_sh[i] = d;
+        out_sh[x_sh.len - 1] = n;
+
+        logEngaged(sw, "qs.llm.linear(q4_g64_affine) N={d} K={d}", .{ n, k });
+
+        if (kit.zeroMlxEnabled()) {
+            var xb = try borrowContigZeroMlx(x, s);
+            defer xb.deinit();
+            var wb = try borrowContigZeroMlx(w, s);
+            defer wb.deinit();
+            var sb = try borrowContigZeroMlx(scales, s);
+            defer sb.deinit();
+            var bb = try borrowContigZeroMlx(biases, s);
+            defer bb.deinit();
+
+            const x_2d = if (xb.tensor.ndim == 3)
+                try xb.tensor.reshape(&.{ xb.tensor.shape[0] * xb.tensor.shape[1], xb.tensor.shape[2] })
+            else
+                xb.tensor;
+            const qw: qs.llm.Weight = .{
+                .format = .q4_g64_affine,
+                .weight = wb.tensor,
+                .scales = sb.tensor,
+                .biases = bb.tensor,
+            };
+
+            const m_rows: u32 = @intCast(x_2d.shape[0]);
+            const n_u32: u32 = @intCast(n);
+            const k_u32: u32 = @intCast(k);
+
+            if (qs.mlx.currentSession()) |sess| {
+                const out = try allocEmptyZeroMlx(out_sh[0..x_sh.len], .bfloat16, s);
+                errdefer _ = mlx.mlx_array_free(out);
+                const out_t = try qs.mlx.asTensor(toQsArr(out));
+                const out_2d = if (out_t.ndim == 3)
+                    try out_t.reshape(&.{ out_t.shape[0] * out_t.shape[1], out_t.shape[2] })
+                else
+                    out_t;
+                const sc_bytes = qs.mlx_nax_qmm.scratchBytesNeeded(
+                    sess.ctx.dev,
+                    m_rows,
+                    n_u32,
+                    k_u32,
+                    4,
+                    x_2d.byte_offset,
+                    wb.tensor.byte_offset,
+                    sb.tensor.byte_offset,
+                );
+                var sc_arr: Array = .{ .ctx = null };
+                defer cmm.freeArr(&sc_arr);
+                var sc_t: ?Tensor = null;
+                if (sc_bytes > 0) {
+                    const sc_len: c_int = std.math.cast(c_int, sc_bytes) orelse return error.InvalidShape;
+                    sc_arr = try allocEmptyZeroMlx(&.{sc_len}, .uint8, s);
+                    sc_t = try qs.mlx.asTensor(toQsArr(sc_arr));
+                    prepareSessionOp(sess, &.{ xb.arr, wb.arr, sb.arr, bb.arr }, &.{ out, sc_arr });
+                } else {
+                    prepareSessionOp(sess, &.{ xb.arr, wb.arr, sb.arr, bb.arr }, &.{out});
+                }
+                if (sc_t != null) {
+                    try qs.ops.q4G64GemmWithScratch(
+                        sess.ctx.dev,
+                        &sess.ctx.pipelines,
+                        sess.enc,
+                        x_2d,
+                        wb.tensor,
+                        sb.tensor,
+                        bb.tensor,
+                        out_2d,
+                        sc_t,
+                    );
+                } else {
+                    try qs.ext.llm.quantLinear(sess.ctx.dev, &sess.ctx.pipelines, sess.enc, x_2d, qw, out_2d);
+                }
+                return out;
+            }
+
+            try mlx.check(mlx.mlx_synchronize(s));
+            const out = try allocEmptyZeroMlx(out_sh[0..x_sh.len], .bfloat16, s);
+            errdefer _ = mlx.mlx_array_free(out);
+            const out_t = try qs.mlx.asTensor(toQsArr(out));
+            const out_2d = if (out_t.ndim == 3)
+                try out_t.reshape(&.{ out_t.shape[0] * out_t.shape[1], out_t.shape[2] })
+            else
+                out_t;
+            const ctx = try qs.mlx.getContext();
+            const sc_bytes = qs.mlx_nax_qmm.scratchBytesNeeded(
+                ctx.dev,
+                m_rows,
+                n_u32,
+                k_u32,
+                4,
+                x_2d.byte_offset,
+                wb.tensor.byte_offset,
+                sb.tensor.byte_offset,
+            );
+            var sc_arr: Array = .{ .ctx = null };
+            defer cmm.freeArr(&sc_arr);
+            var sc_t: ?Tensor = null;
+            if (sc_bytes > 0) {
+                const sc_len: c_int = std.math.cast(c_int, sc_bytes) orelse return error.InvalidShape;
+                sc_arr = try allocEmptyZeroMlx(&.{sc_len}, .uint8, s);
+                sc_t = try qs.mlx.asTensor(toQsArr(sc_arr));
+            }
+            var cmd = try ctx.beginCommandBuffer(false);
+            defer cmd.release();
+            var enc = try cmd.beginCompute();
+            if (sc_t != null) {
+                try qs.ops.q4G64GemmWithScratch(ctx.dev, &ctx.pipelines, &enc, x_2d, wb.tensor, sb.tensor, bb.tensor, out_2d, sc_t);
+            } else {
+                try qs.ext.llm.quantLinear(ctx.dev, &ctx.pipelines, &enc, x_2d, qw, out_2d);
+            }
+            enc.end();
+            _ = try cmd.commitAndWait();
+            return out;
+        }
+
+        // Non-Zero-MLX mode (e.g. Stock MLX gpu-test comparing hand kernel vs Quicksilver composable kernel).
+        _ = std.c.pthread_mutex_lock(&g_bridge_mu);
+        defer _ = std.c.pthread_mutex_unlock(&g_bridge_mu);
+        const ctx = try getStandaloneContextLocked();
+        const m_rows_u64: u64 = @intCast(if (x_sh.len == 3) x_sh[0] * x_sh[1] else x_sh[0]);
+        const est_bytes = cmm.arrayNbytes(x) + cmm.arrayNbytes(w) + cmm.arrayNbytes(scales) + cmm.arrayNbytes(biases) +
+            m_rows_u64 * @as(u64, @intCast(n)) * 4 + (8 * 1024 * 1024);
+        const arena = try getScratchArenaLocked(ctx, @intCast(est_bytes));
+        const mark = arena.mark();
+        defer arena.restore(mark);
+
+        const xt = try uploadToArena(arena, x, s);
+        const wt = try uploadToArena(arena, w, s);
+        const st = try uploadToArena(arena, scales, s);
+        const bt = try uploadToArena(arena, biases, s);
+        const qw: qs.llm.Weight = .{ .format = .q4_g64_affine, .weight = wt, .scales = st, .biases = bt };
+        const x_2d = if (xt.ndim == 3) try xt.reshape(&.{ xt.shape[0] * xt.shape[1], xt.shape[2] }) else xt;
+        const sc_bytes = qs.mlx_nax_qmm.scratchBytesNeeded(
+            ctx.dev,
+            @intCast(x_2d.shape[0]),
+            @intCast(n),
+            @intCast(k),
+            4,
+            x_2d.byte_offset,
+            wt.byte_offset,
+            st.byte_offset,
+        );
+
+        var step = try qs.llm.Step.begin(ctx, arena);
+        defer step.deinit();
+        const y_2d = if (sc_bytes > 0) blk_sc: {
+            const sc_t = try arena.allocTensor(&.{@intCast(sc_bytes)}, .uint8);
+            const y_t = try arena.allocTensor(&.{ x_2d.shape[0], @intCast(n) }, .bfloat16);
+            try qs.ops.q4G64GemmWithScratch(ctx.dev, &ctx.pipelines, &step.enc, x_2d, wt, st, bt, y_t, sc_t);
+            break :blk_sc y_t;
+        } else try step.linear(x_2d, qw);
+        try step.submit();
+        _ = try step.wait();
+
+        const y_shaped = if (x_sh.len == 3)
+            try y_2d.reshape(&.{ @intCast(out_sh[0]), @intCast(out_sh[1]), @intCast(out_sh[2]) })
+        else
+            y_2d;
+        return try tensorToNewMlxArray(y_shaped, .bfloat16);
+    }
+
+    fn routedQ4G64Moe(
+        sw: Switch,
+        x_2d: Array,
+        inds: Array,
+        scores: Array,
+        gu_w: Array,
+        gu_s: Array,
+        gu_b: Array,
+        dn_w: Array,
+        dn_s: Array,
+        dn_b: Array,
+        s: Stream,
+    ) !?Array {
+        if (mlx.mlx_array_dtype(gu_w) != .uint32 or mlx.mlx_array_dtype(dn_w) != .uint32) return null;
+        if (mlx.mlx_array_dtype(gu_s) != .bfloat16 or mlx.mlx_array_dtype(gu_b) != .bfloat16) return null;
+        if (mlx.mlx_array_dtype(dn_s) != .bfloat16 or mlx.mlx_array_dtype(dn_b) != .bfloat16) return null;
+        const x_sh = mlx.getShape(x_2d);
+        const i_sh = mlx.getShape(inds);
+        const s_sh = mlx.getShape(scores);
+        const gu_sh = mlx.getShape(gu_w);
+        const dn_sh = mlx.getShape(dn_w);
+        if (x_sh.len != 2 or i_sh.len != 2 or s_sh.len != 2 or gu_sh.len != 3 or dn_sh.len != 3) return null;
+        const m = x_sh[0];
+        const k = x_sh[1];
+        const topk = i_sh[1];
+        const two_inter = gu_sh[1];
+        if (m <= 0 or k <= 0 or topk <= 0 or @rem(k, 64) != 0 or @rem(two_inter, 2) != 0) return null;
+        const inter = @divExact(two_inter, 2);
+        if (@rem(inter, 64) != 0) return null;
+
+        var x_bf_owned: Array = .{ .ctx = null };
+        defer cmm.freeArr(&x_bf_owned);
+        const x_bf: Array = if (mlx.mlx_array_dtype(x_2d) == .bfloat16) x_2d else blk_x: {
+            x_bf_owned = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_astype(&x_bf_owned, x_2d, .bfloat16, s));
+            break :blk_x x_bf_owned;
+        };
+
+        var ids_i32_owned: Array = .{ .ctx = null };
+        defer cmm.freeArr(&ids_i32_owned);
+        const ids_i32: Array = if (mlx.mlx_array_dtype(inds) == .int32) inds else blk_i: {
+            ids_i32_owned = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_astype(&ids_i32_owned, inds, .int32, s));
+            break :blk_i ids_i32_owned;
+        };
+
+        var scores_f32_owned: Array = .{ .ctx = null };
+        defer cmm.freeArr(&scores_f32_owned);
+        const scores_f32: Array = if (mlx.mlx_array_dtype(scores) == .float32) scores else blk_s: {
+            scores_f32_owned = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_astype(&scores_f32_owned, scores, .float32, s));
+            break :blk_s scores_f32_owned;
+        };
+
+        logEngaged(sw, "qs.llm groupedLinear+gated+combine(q4_g64_affine) M={d} E={d} topk={d} K={d} I={d}", .{ m, gu_sh[0], topk, k, inter });
+
+        if (kit.zeroMlxEnabled()) {
+            var xb = try borrowContigZeroMlx(x_bf, s);
+            defer xb.deinit();
+            var ib = try borrowContigZeroMlx(ids_i32, s);
+            defer ib.deinit();
+            var scb = try borrowContigZeroMlx(scores_f32, s);
+            defer scb.deinit();
+            var guwb = try borrowContigZeroMlx(gu_w, s);
+            defer guwb.deinit();
+            var gusb = try borrowContigZeroMlx(gu_s, s);
+            defer gusb.deinit();
+            var gubb = try borrowContigZeroMlx(gu_b, s);
+            defer gubb.deinit();
+            var dnwb = try borrowContigZeroMlx(dn_w, s);
+            defer dnwb.deinit();
+            var dnsb = try borrowContigZeroMlx(dn_s, s);
+            defer dnsb.deinit();
+            var dnbb = try borrowContigZeroMlx(dn_b, s);
+            defer dnbb.deinit();
+
+            const gu_bank: qs.llm.Weight = .{ .format = .q4_g64_affine, .weight = guwb.tensor, .scales = gusb.tensor, .biases = gubb.tensor };
+            const dn_bank: qs.llm.Weight = .{ .format = .q4_g64_affine, .weight = dnwb.tensor, .scales = dnsb.tensor, .biases = dnbb.tensor };
+
+            if (qs.mlx.currentSession()) |sess| {
+                const gu_arr = try allocEmptyZeroMlx(&.{ m, topk, two_inter }, .bfloat16, s);
+                defer _ = mlx.mlx_array_free(gu_arr);
+                const act_arr = try allocEmptyZeroMlx(&.{ m, topk, inter }, .bfloat16, s);
+                defer _ = mlx.mlx_array_free(act_arr);
+                const dn_arr = try allocEmptyZeroMlx(&.{ m, topk, k }, .bfloat16, s);
+                defer _ = mlx.mlx_array_free(dn_arr);
+                const out_arr = try allocEmptyZeroMlx(&.{ m, k }, .bfloat16, s);
+                errdefer _ = mlx.mlx_array_free(out_arr);
+
+                const gu_t = try qs.mlx.asTensor(toQsArr(gu_arr));
+                const act_t = try qs.mlx.asTensor(toQsArr(act_arr));
+                const dn_t = try qs.mlx.asTensor(toQsArr(dn_arr));
+                const out_t = try qs.mlx.asTensor(toQsArr(out_arr));
+
+                prepareSessionOp(sess, &.{ xb.arr, ib.arr, guwb.arr, gusb.arr, gubb.arr }, &.{gu_arr});
+                try qs.ext.llm.dispatchGrouped(sess.ctx.dev, &sess.ctx.pipelines, sess.enc, xb.tensor, gu_bank, ib.tensor, gu_t);
+                prepareSessionOp(sess, &.{gu_arr}, &.{act_arr});
+                try qs.ext.llm.fusedSwiglu(sess.ctx.dev, &sess.ctx.pipelines, sess.enc, gu_t, act_t);
+                prepareSessionOp(sess, &.{ act_arr, ib.arr, dnwb.arr, dnsb.arr, dnbb.arr }, &.{dn_arr});
+                try qs.ext.llm.dispatchGrouped(sess.ctx.dev, &sess.ctx.pipelines, sess.enc, act_t, dn_bank, ib.tensor, dn_t);
+                prepareSessionOp(sess, &.{ dn_arr, scb.arr }, &.{out_arr});
+                try qs.ext.llm.dispatchCombine(sess.ctx.dev, &sess.ctx.pipelines, sess.enc, dn_t, scb.tensor, out_t);
+                return out_arr;
+            }
+
+            try mlx.check(mlx.mlx_synchronize(s));
+            const out_arr = try allocEmptyZeroMlx(&.{ m, k }, .bfloat16, s);
+            errdefer _ = mlx.mlx_array_free(out_arr);
+            const out_t = try qs.mlx.asTensor(toQsArr(out_arr));
+
+            _ = std.c.pthread_mutex_lock(&g_bridge_mu);
+            defer _ = std.c.pthread_mutex_unlock(&g_bridge_mu);
+            const ctx = try qs.mlx.getContext();
+            const scratch_need: usize = @as(usize, @intCast(m * topk)) * @as(usize, @intCast(two_inter + inter + k)) * 2 + (2 * 1024 * 1024);
+            const arena = try getScratchArenaLocked(ctx, scratch_need);
+            var step = try qs.llm.Step.begin(ctx, arena);
+            defer step.deinit();
+            const gu_t = try step.groupedLinear(xb.tensor, gu_bank, ib.tensor);
+            const act_t = try step.gated(gu_t, .silu);
+            const dn_t = try step.groupedLinear(act_t, dn_bank, ib.tensor);
+            const comb_t = try step.combine(dn_t, scb.tensor);
+            try qs.ops.copyStrided(ctx.dev, &ctx.pipelines, &step.enc, comb_t, out_t);
+            try step.submit();
+            _ = try step.wait();
+            return out_arr;
+        }
+
+        // Non-Zero-MLX mode (Stock MLX gpu-test comparing hand kernel vs Quicksilver composable qs.llm.Step).
+        _ = std.c.pthread_mutex_lock(&g_bridge_mu);
+        defer _ = std.c.pthread_mutex_unlock(&g_bridge_mu);
+        const ctx = try getStandaloneContextLocked();
+        const est_bytes: usize = @intCast(
+            cmm.arrayNbytes(x_bf) + cmm.arrayNbytes(ids_i32) + cmm.arrayNbytes(scores_f32) +
+                cmm.arrayNbytes(gu_w) + cmm.arrayNbytes(gu_s) + cmm.arrayNbytes(gu_b) +
+                cmm.arrayNbytes(dn_w) + cmm.arrayNbytes(dn_s) + cmm.arrayNbytes(dn_b) +
+                @as(u64, @intCast(m * topk)) * @as(u64, @intCast(two_inter + inter + k)) * 2 +
+                @as(u64, @intCast(m * k)) * 2 + (4 * 1024 * 1024),
+        );
+        const arena = try getScratchArenaLocked(ctx, est_bytes);
+        const mark = arena.mark();
+        defer arena.restore(mark);
+
+        const xt = try uploadToArena(arena, x_bf, s);
+        const idst = try uploadToArena(arena, ids_i32, s);
+        const sct = try uploadToArena(arena, scores_f32, s);
+        const gu_bank: qs.llm.Weight = .{
+            .format = .q4_g64_affine,
+            .weight = try uploadToArena(arena, gu_w, s),
+            .scales = try uploadToArena(arena, gu_s, s),
+            .biases = try uploadToArena(arena, gu_b, s),
+        };
+        const dn_bank: qs.llm.Weight = .{
+            .format = .q4_g64_affine,
+            .weight = try uploadToArena(arena, dn_w, s),
+            .scales = try uploadToArena(arena, dn_s, s),
+            .biases = try uploadToArena(arena, dn_b, s),
+        };
+
+        var step = try qs.llm.Step.begin(ctx, arena);
+        defer step.deinit();
+        const gu_t = try step.groupedLinear(xt, gu_bank, idst);
+        const act_t = try step.gated(gu_t, .silu);
+        const dn_t = try step.groupedLinear(act_t, dn_bank, idst);
+        const comb_t = try step.combine(dn_t, sct);
+        try step.submit();
+        _ = try step.wait();
+
+        return try tensorToNewMlxArray(comb_t, .bfloat16);
+    }
+} else struct {};
+
+/// Composable Q4-G64 affine linear via Quicksilver `qs.llm.Step.linear` / `qs.ext.llm.quantLinear`.
+/// Returns `null` when `sw` is disabled, Quicksilver is not compiled in, or the shape/dtype is ineligible.
+pub fn q4G64Linear(sw: Switch, x: Array, w: Array, scales: Array, biases: Array, s: Stream) !?Array {
+    if (!active(sw)) return null;
+    if (!mlx.streamIsGpu(s)) return null;
+    if (comptime kit.has_quicksilver) {
+        return try QsBridge.q4G64Linear(sw, x, w, scales, biases, s);
+    }
+    return null;
+}
+
+/// Composable Q4-G64 routed MoE via Quicksilver `qs.llm.Step` (`groupedLinear -> gated -> groupedLinear -> combine`).
+/// Returns `null` when `sw` is disabled, Quicksilver is not compiled in, or the shape/dtype is ineligible.
+pub fn routedQ4G64Moe(
+    sw: Switch,
+    x_2d: Array,
+    inds: Array,
+    scores: Array,
+    gu_w: Array,
+    gu_s: Array,
+    gu_b: Array,
+    dn_w: Array,
+    dn_s: Array,
+    dn_b: Array,
+    s: Stream,
+) !?Array {
+    if (!active(sw)) return null;
+    if (!mlx.streamIsGpu(s)) return null;
+    if (comptime kit.has_quicksilver) {
+        return try QsBridge.routedQ4G64Moe(sw, x_2d, inds, scores, gu_w, gu_s, gu_b, dn_w, dn_s, dn_b, s);
+    }
+    return null;
 }
 
 // ── MLX-free unit tests ──────────────────────────────────────────────────────

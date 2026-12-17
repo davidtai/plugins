@@ -35410,4 +35410,5 @@ test "gpu-q4h8: Wave 31B HC B=1 wave-balance (L2 NSG4 + L1 BM2) 0-ULP parity" {
 
 comptime {
     _ = @import("mlx_0ulp_oracle_test.zig");
+    _ = @import("composable_gpu_tests.zig");
 }
