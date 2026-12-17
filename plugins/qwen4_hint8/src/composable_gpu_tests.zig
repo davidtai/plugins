@@ -13,6 +13,7 @@ const composable = @import("composable.zig");
 const h8l = @import("hint8_linear.zig");
 const h8m = @import("hint8_moe.zig");
 const native_cache = @import("native_cache.zig");
+const dflash2 = @import("dflash2.zig");
 
 fn makeRandBf16(seed: u64, shape: []const c_int, scale: f32, s: mlx.mlx_stream) !mlx.mlx_array {
     var prng = std.Random.DefaultPrng.init(seed);
@@ -464,5 +465,43 @@ test "gpu-q4h8: comp KIT-02 contiguous 4D kvAppendPairBf16 matches hand path" {
         try testing.expectEqualSlices(u16, kc1, kc2);
         try testing.expectEqualSlices(u16, vc1, vc2);
         std.debug.print("comp KIT-02 chunk S={d} total_len={d}: K_ulp=0 V_ulp=0\n", .{ chunk_s, total_len });
+    }
+}
+
+test "gpu-q4h8: comp DRF-04 fused SwiGLU matches dflashSwigluFused" {
+    if (mlx.noGpuBackend()) return error.SkipZigTest;
+    if (comptime !kit.has_quicksilver) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+
+    composable.clearAllOverridesForTest();
+    defer composable.clearAllOverridesForTest();
+
+    const inter: c_int = 6144;
+    for ([_]c_int{ 1, 8, 64, 512 }) |m| {
+        const gu = try makeRandBf16(5000 + @as(u64, @intCast(m)), &[_]c_int{ 1, m, inter * 2 }, 2.5, s);
+        defer _ = mlx.mlx_array_free(gu);
+
+        _ = composable.setOverrideForTest(.drf04, false);
+        const y_hand = try dflash2.dflashSwigluFused(gu, s);
+        defer _ = mlx.mlx_array_free(y_hand);
+
+        _ = composable.setOverrideForTest(.drf04, true);
+        const y_c1 = try dflash2.dflashSwigluFused(gu, s);
+        defer _ = mlx.mlx_array_free(y_c1);
+        const y_c2 = try dflash2.dflashSwigluFused(gu, s);
+        defer _ = mlx.mlx_array_free(y_c2);
+
+        const bh = try readBf16Bits(y_hand, s);
+        defer std.heap.c_allocator.free(bh);
+        const bc1 = try readBf16Bits(y_c1, s);
+        defer std.heap.c_allocator.free(bc1);
+        const bc2 = try readBf16Bits(y_c2, s);
+        defer std.heap.c_allocator.free(bc2);
+
+        try testing.expectEqualSlices(u16, bc1, bc2);
+        const max_abs = maxAbsDiffBf16(bh, bc1);
+        const max_ulp = maxUlpDiffBf16(bh, bc1);
+        std.debug.print("comp DRF-04 swiglu M={d} I={d}: max_abs={d:.6} max_ulp={d}\n", .{ m, inter, max_abs, max_ulp });
+        try testing.expect(max_ulp <= 1);
     }
 }

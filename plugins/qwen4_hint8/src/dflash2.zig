@@ -17,6 +17,7 @@ const log = kit.log;
 const tnx = @import("turbonax");
 const cfg_mod = @import("../config.zig");
 const cmm = @import("common.zig");
+const composable = @import("composable.zig");
 const h8l = @import("hint8_linear.zig");
 const hc = @import("hc.zig");
 const splash_budget_mod = @import("splash_budget.zig");
@@ -3757,7 +3758,7 @@ pub const Dflash2State = struct {
             const gu = try matmulDraftLinear(mlp_in, &lw.gate_up_proj, s);
             defer _ = mlx.mlx_array_free(gu);
             if (do_lp) prof_l0.?.gu_ns += df2Mark(&[_]Array{gu}, &lp_t);
-            const act = if (use_fused_swiglu)
+            const act = if (use_fused_swiglu or composable.active(.drf04))
                 try dflashSwigluFused(gu, s)
             else blk_sw: {
                 const gate = try sliceLastAxis(gu, 0, inter_c, s);
@@ -4392,7 +4393,7 @@ pub const Dflash2State = struct {
 
             const gu = try matmulDraftLinear(mlp_in, &lw.gate_up_proj, s);
             defer _ = mlx.mlx_array_free(gu);
-            const act = if (ctx.use_fused_swiglu)
+            const act = if (ctx.use_fused_swiglu or composable.active(.drf04))
                 try dflashSwigluFused(gu, s)
             else blk_sw: {
                 const gate = try sliceLastAxis(gu, 0, inter_c, s);
@@ -5835,7 +5836,7 @@ pub const Dflash2State = struct {
             } else blk_std_mlp: {
                 const gu = try matmulDraftLinear(mlp_in, &lw.gate_up_proj, s);
                 defer _ = mlx.mlx_array_free(gu);
-                const act = if (use_fused_swiglu)
+                const act = if (use_fused_swiglu or composable.active(.drf04))
                     try dflashSwigluFused(gu, s)
                 else blk_sw: {
                     const gate = try sliceLastAxis(gu, 0, inter_c, s);
@@ -6369,7 +6370,7 @@ pub const Dflash2State = struct {
                 } else blk_std_mlp: {
                     const gu = try matmulDraftLinear(mlp_in, &lw.gate_up_proj, s);
                     defer _ = mlx.mlx_array_free(gu);
-                    const act = if (ctx.use_fused_swiglu)
+                    const act = if (ctx.use_fused_swiglu or composable.active(.drf04))
                         try dflashSwigluFused(gu, s)
                     else blk_sw: {
                         const gate = try sliceLastAxis(gu, 0, inter_c, s);
@@ -14247,6 +14248,7 @@ fn getSwigluKernelAndCfg(
 
 pub fn dflashSwigluFused(gu: Array, s: Stream) !Array {
     if (!mlx.streamIsGpu(s)) return error.GpuStreamRequired;
+    if (try composable.fusedSwiglu(.drf04, gu, s)) |out| return out;
     const sh = mlx.getShape(gu);
     const inter = @divExact(sh[2], 2);
     const dt = mlx.mlx_array_dtype(gu);
