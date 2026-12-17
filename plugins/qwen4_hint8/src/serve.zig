@@ -6,6 +6,7 @@ const abi = kit.abi.plugin;
 const mlx = kit.mlx;
 const log = kit.log;
 const cfg_mod = @import("../config.zig");
+const composable = @import("composable.zig");
 const env_file = @import("env_file.zig");
 const ple_table = @import("ple_table.zig");
 const load_mod = @import("load.zig");
@@ -933,6 +934,7 @@ pub fn load(ctx: *const abi.LoadCtx, out: *abi.Verdict) callconv(.c) ?*anyopaque
     if (zero_mlx) {
         log.info("[qwen4_hint8] ZERO-MLX Native Metal mode ACTIVE (0% libmlx weights/KV/compute)\n", .{});
     }
+    composable.logActive();
 
     const loaded = load_mod.load(gpa, c, ctx.model_dir.slice(), src, s) catch |e| {
         if (comptime kit.has_quicksilver) {
