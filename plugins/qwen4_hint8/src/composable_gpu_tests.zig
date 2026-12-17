@@ -663,3 +663,90 @@ test "gpu-q4h8: comp DRF-02 bf16 small linears match hand path" {
         }
     }
 }
+
+test "gpu-q4h8: comp DRF-01 dflash2 q4_g64 linears match hand path and row invariance" {
+    if (mlx.noGpuBackend()) return error.SkipZigTest;
+    if (comptime !kit.has_quicksilver) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+
+    composable.clearAllOverridesForTest();
+    defer composable.clearAllOverridesForTest();
+
+    const ShapeSpec = struct { k: c_int, n: c_int, context: bool };
+    const specs = [_]ShapeSpec{
+        .{ .k = 2048, .n = 2560, .context = false }, // q_proj / kv_proj
+        .{ .k = 2048, .n = 12288, .context = false }, // gate_up_proj
+        .{ .k = 6144, .n = 2048, .context = false }, // mlp_down
+        .{ .k = 10240, .n = 2048, .context = true }, // fc (5 layers * 2048 -> 2048)
+    };
+
+    for (specs, 0..) |sp, si| {
+        const w_bf = try makeRandBf16(9000 + @as(u64, si), &[_]c_int{ sp.n, sp.k }, 0.12, s);
+        defer _ = mlx.mlx_array_free(w_bf);
+        var qw = try h8l.quantizeBf16ToQ4(w_bf, 4, 64, s);
+        defer qw.deinit();
+        const lw: h8l.LinearWeight = .{ .q4 = qw };
+
+        var m1_bits: ?[]u16 = null;
+        defer if (m1_bits) |b| std.heap.c_allocator.free(b);
+
+        const x64 = try makeRandBf16(9100 + @as(u64, si), &[_]c_int{ 1, 64, sp.k }, 0.25, s);
+        defer _ = mlx.mlx_array_free(x64);
+        const st3 = [_]c_int{ 1, 1, 1 };
+
+        for ([_]c_int{ 1, 8, 16, 64 }) |m| {
+            var x = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(x);
+            try mlx.check(mlx.mlx_slice(&x, x64, &[_]c_int{ 0, 0, 0 }, 3, &[_]c_int{ 1, m, sp.k }, 3, &st3, 3, s));
+
+            _ = composable.setOverrideForTest(.drf01, false);
+            const y_hand = if (sp.context)
+                try dflash2.matmulDflashContextForTest(x, &lw, s)
+            else
+                try dflash2.matmulDflashDraftForTest(x, &lw, s);
+            defer _ = mlx.mlx_array_free(y_hand);
+
+            _ = composable.setOverrideForTest(.drf01, true);
+            const y_c1 = if (sp.context)
+                try dflash2.matmulDflashContextForTest(x, &lw, s)
+            else
+                try dflash2.matmulDflashDraftForTest(x, &lw, s);
+            defer _ = mlx.mlx_array_free(y_c1);
+            const y_c2 = if (sp.context)
+                try dflash2.matmulDflashContextForTest(x, &lw, s)
+            else
+                try dflash2.matmulDflashDraftForTest(x, &lw, s);
+            defer _ = mlx.mlx_array_free(y_c2);
+
+            const bh = try readBf16Bits(y_hand, s);
+            defer std.heap.c_allocator.free(bh);
+            const bc1 = try readBf16Bits(y_c1, s);
+            defer std.heap.c_allocator.free(bc1);
+            const bc2 = try readBf16Bits(y_c2, s);
+            defer std.heap.c_allocator.free(bc2);
+
+            try testing.expectEqualSlices(u16, bc1, bc2);
+            const max_abs = maxAbsDiffBf16(bh, bc1);
+            const max_ulp = maxUlpDiffBf16(bh, bc1);
+            std.debug.print("comp DRF-01 q4 M={d} N={d} K={d}: max_abs={d:.6} max_ulp={d}\n", .{ m, sp.n, sp.k, max_abs, max_ulp });
+            if (m <= 16) {
+                try testing.expect(max_abs < 0.05);
+            } else {
+                try testing.expect(max_abs < 0.15);
+            }
+
+            if (m == 1) {
+                const copy = try std.heap.c_allocator.alloc(u16, bc1.len);
+                @memcpy(copy, bc1);
+                m1_bits = copy;
+            } else if (m == 8) {
+                if (m1_bits) |r0| {
+                    const row_diff = maxAbsDiffBf16(r0, bc1[0..r0.len]);
+                    const row_ulp = maxUlpDiffBf16(r0, bc1[0..r0.len]);
+                    std.debug.print("comp DRF-01 row-inv M=1 vs M=8 N={d} K={d}: max_abs={d:.6} max_ulp={d}\n", .{ sp.n, sp.k, row_diff, row_ulp });
+                    try testing.expect(row_diff < 0.05);
+                }
+            }
+        }
+    }
+}
