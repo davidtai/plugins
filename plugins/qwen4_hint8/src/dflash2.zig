@@ -2683,7 +2683,7 @@ pub const Dflash2State = struct {
         defer _ = mlx.mlx_array_free(cat_bf);
         const projected = try matmulContextLinear(cat_bf, &w.fc, s);
         defer _ = mlx.mlx_array_free(projected);
-        const enc = try cmm.rmsNorm(projected, w.hidden_norm, cfg.rms_norm_eps, s);
+        const enc = try dflashRmsNorm(projected, w.hidden_norm, cfg.rms_norm_eps, s);
         defer _ = mlx.mlx_array_free(enc);
 
         const pos_host = try alloc.alloc(i32, m_acc);
@@ -2911,7 +2911,7 @@ pub const Dflash2State = struct {
         defer _ = mlx.mlx_array_free(cat_bf);
         const projected = try matmulContextLinear(cat_bf, &w.fc, s);
         defer _ = mlx.mlx_array_free(projected);
-        const enc = try cmm.rmsNorm(projected, w.hidden_norm, cfg.rms_norm_eps, s);
+        const enc = try dflashRmsNorm(projected, w.hidden_norm, cfg.rms_norm_eps, s);
         defer _ = mlx.mlx_array_free(enc);
 
         const pos_host = try alloc.alloc(i32, m_acc);
@@ -3170,7 +3170,7 @@ pub const Dflash2State = struct {
         defer _ = mlx.mlx_array_free(cat_bf);
         const projected = try matmulContextLinear(cat_bf, &w.fc, s);
         defer _ = mlx.mlx_array_free(projected);
-        const enc = try cmm.rmsNorm(projected, w.hidden_norm, cfg.rms_norm_eps, s);
+        const enc = try dflashRmsNorm(projected, w.hidden_norm, cfg.rms_norm_eps, s);
         defer _ = mlx.mlx_array_free(enc);
 
         const kv_dim: c_int = @intCast(cfg.num_key_value_heads * cfg.head_dim);
@@ -3495,7 +3495,7 @@ pub const Dflash2State = struct {
                 normed = pre_normed;
                 pre_normed = .{ .ctx = null };
             } else {
-                normed = try cmm.rmsNorm(x, lw.input_layernorm, cfg.rms_norm_eps, s);
+                normed = try dflashRmsNorm(x, lw.input_layernorm, cfg.rms_norm_eps, s);
             }
             if (do_lp) prof_l0.?.norm_ns += df2Mark(&[_]Array{normed}, &lp_t);
 
@@ -3732,7 +3732,7 @@ pub const Dflash2State = struct {
                 x = h_mid;
                 if (do_lp) prof_l0.?.fa_ns += df2Mark(&[_]Array{x}, &lp_t);
 
-                ff_normed = try cmm.rmsNorm(x, lw.post_attention_layernorm, cfg.rms_norm_eps, s);
+                ff_normed = try dflashRmsNorm(x, lw.post_attention_layernorm, cfg.rms_norm_eps, s);
             }
             var mlp_prep: ?ConvPrep = if (lw.mlp_conv) |*cv| blk_mp: {
                 if (use_fused_conv) {
@@ -3815,7 +3815,7 @@ pub const Dflash2State = struct {
             blk_hidden = pre_normed;
             pre_normed = .{ .ctx = null };
         } else {
-            blk_hidden = try cmm.rmsNorm(x, w.norm, cfg.rms_norm_eps, s);
+            blk_hidden = try dflashRmsNorm(x, w.norm, cfg.rms_norm_eps, s);
         }
 
         // 3. Slice draft positions [prefix_len .. prefix_len + eff_drafts) -> [1, eff_drafts, hidden].
@@ -4276,7 +4276,7 @@ pub const Dflash2State = struct {
                 normed = pre_normed;
                 pre_normed = .{ .ctx = null };
             } else {
-                normed = try cmm.rmsNorm(x, lw.input_layernorm, cfg.rms_norm_eps, s);
+                normed = try dflashRmsNorm(x, lw.input_layernorm, cfg.rms_norm_eps, s);
             }
 
             var attn_prep: ?ConvPrep = if (lw.attention_conv) |*cv| blk_ap: {
@@ -4374,7 +4374,7 @@ pub const Dflash2State = struct {
                 );
                 _ = mlx.mlx_array_free(x);
                 x = h_mid;
-                ff_normed = try cmm.rmsNorm(x, lw.post_attention_layernorm, cfg.rms_norm_eps, s);
+                ff_normed = try dflashRmsNorm(x, lw.post_attention_layernorm, cfg.rms_norm_eps, s);
             }
 
             var mlp_prep: ?ConvPrep = if (lw.mlp_conv) |*cv| blk_mp: {
@@ -4446,7 +4446,7 @@ pub const Dflash2State = struct {
             blk_hidden = pre_normed;
             pre_normed = .{ .ctx = null };
         } else {
-            blk_hidden = try cmm.rmsNorm(x, w.norm, cfg.rms_norm_eps, s);
+            blk_hidden = try dflashRmsNorm(x, w.norm, cfg.rms_norm_eps, s);
         }
 
         var draft_hidden = mlx.mlx_array_new();
@@ -5327,7 +5327,7 @@ pub const Dflash2State = struct {
         }
         const res = try applyFinishConvAndAddBatch(cv_opt, sub_out, prep_opt, x_in, block_len, b_cnt, ksize, group_size, use_fused, s);
         errdefer _ = mlx.mlx_array_free(res);
-        const normed = try cmm.rmsNorm(res, norm_w, eps, s);
+        const normed = try dflashRmsNorm(res, norm_w, eps, s);
         return .{ .res = res, .normed = normed };
     }
 
@@ -5525,7 +5525,7 @@ pub const Dflash2State = struct {
                 normed = pre_normed;
                 pre_normed = .{ .ctx = null };
             } else {
-                normed = try cmm.rmsNorm(x, lw.input_layernorm, cfg.rms_norm_eps, s);
+                normed = try dflashRmsNorm(x, lw.input_layernorm, cfg.rms_norm_eps, s);
             }
 
             var attn_prep = try applyConvPrepBatch(
@@ -5774,7 +5774,7 @@ pub const Dflash2State = struct {
                 );
                 _ = mlx.mlx_array_free(x);
                 x = h_mid;
-                ff_normed = try cmm.rmsNorm(x, lw.post_attention_layernorm, cfg.rms_norm_eps, s);
+                ff_normed = try dflashRmsNorm(x, lw.post_attention_layernorm, cfg.rms_norm_eps, s);
             }
             var mlp_prep = try applyConvPrepBatch(
                 if (lw.mlp_conv) |*cv| cv else null,
@@ -5894,7 +5894,7 @@ pub const Dflash2State = struct {
             blk_hidden = pre_normed;
             pre_normed = .{ .ctx = null };
         } else {
-            blk_hidden = try cmm.rmsNorm(x, w.norm, cfg.rms_norm_eps, s);
+            blk_hidden = try dflashRmsNorm(x, w.norm, cfg.rms_norm_eps, s);
         }
         var blk_bqh = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(blk_bqh);
@@ -6211,7 +6211,7 @@ pub const Dflash2State = struct {
                     normed = pre_normed;
                     pre_normed = .{ .ctx = null };
                 } else {
-                    normed = try cmm.rmsNorm(x, lw.input_layernorm, cfg.rms_norm_eps, s);
+                    normed = try dflashRmsNorm(x, lw.input_layernorm, cfg.rms_norm_eps, s);
                 }
 
                 var attn_prep = try applyConvPrepBatch(
@@ -6306,7 +6306,7 @@ pub const Dflash2State = struct {
                     );
                     _ = mlx.mlx_array_free(x);
                     x = h_mid;
-                    ff_normed = try cmm.rmsNorm(x, lw.post_attention_layernorm, cfg.rms_norm_eps, s);
+                    ff_normed = try dflashRmsNorm(x, lw.post_attention_layernorm, cfg.rms_norm_eps, s);
                 }
 
                 var mlp_prep = try applyConvPrepBatch(
@@ -6428,7 +6428,7 @@ pub const Dflash2State = struct {
                 blk_hidden = pre_normed;
                 pre_normed = .{ .ctx = null };
             } else {
-                blk_hidden = try cmm.rmsNorm(x, w.norm, cfg.rms_norm_eps, s);
+                blk_hidden = try dflashRmsNorm(x, w.norm, cfg.rms_norm_eps, s);
             }
             var blk_bqh = mlx.mlx_array_new();
             defer _ = mlx.mlx_array_free(blk_bqh);
@@ -8615,7 +8615,7 @@ pub fn contextKvRows(w: *const Dflash2Weights, caps: []const Array, rope_first_p
     defer _ = mlx.mlx_array_free(cat_bf);
     const projected = try matmulContextLinear(cat_bf, &w.fc, s);
     defer _ = mlx.mlx_array_free(projected);
-    const enc = try cmm.rmsNorm(projected, w.hidden_norm, cfg.rms_norm_eps, s);
+    const enc = try dflashRmsNorm(projected, w.hidden_norm, cfg.rms_norm_eps, s);
     defer _ = mlx.mlx_array_free(enc);
     const dt = mlx.mlx_array_dtype(enc);
 
@@ -8785,7 +8785,7 @@ pub fn normAndRopeHeads(
         _ = mlx.mlx_array_free(maybe_normed);
     };
     if (norm_w_opt) |nw| {
-        maybe_normed = try cmm.rmsNorm(reshaped, nw, eps, s);
+        maybe_normed = try dflashRmsNorm(reshaped, nw, eps, s);
         normed_owned = true;
     }
 
@@ -9771,7 +9771,7 @@ fn applyFinishConvAddAndNorm(
     }
     const res = try applyFinishConvAndAdd(cv_opt, sub_out, prep_opt, x_in, ksize, group_size, use_fused, s);
     errdefer _ = mlx.mlx_array_free(res);
-    const normed = try cmm.rmsNorm(res, norm_w, eps, s);
+    const normed = try dflashRmsNorm(res, norm_w, eps, s);
     return .{ .res = res, .normed = normed };
 }
 
@@ -14255,6 +14255,15 @@ fn getSwigluKernelAndCfg(
     };
 
     return .{ .kern = kern, .cfg = cfg };
+}
+
+fn dflashRmsNorm(x: Array, w: Array, eps: f32, s: Stream) !Array {
+    if (try composable.rmsNorm(.drf10, x, w, eps, s)) |out| return out;
+    return cmm.rmsNorm(x, w, eps, s);
+}
+
+pub fn dflashRmsNormForTest(x: Array, w: Array, eps: f32, s: Stream) !Array {
+    return dflashRmsNorm(x, w, eps, s);
 }
 
 pub fn dflashSwigluFused(gu: Array, s: Stream) !Array {

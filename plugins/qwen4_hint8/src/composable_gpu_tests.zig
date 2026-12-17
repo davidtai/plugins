@@ -505,3 +505,67 @@ test "gpu-q4h8: comp DRF-04 fused SwiGLU matches dflashSwigluFused" {
         try testing.expect(max_ulp <= 1);
     }
 }
+
+test "gpu-q4h8: comp DRF-10 rmsNorm matches cmm.rmsNorm" {
+    if (mlx.noGpuBackend()) return error.SkipZigTest;
+    if (comptime !kit.has_quicksilver) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+
+    composable.clearAllOverridesForTest();
+    defer composable.clearAllOverridesForTest();
+
+    const eps: f32 = 1e-6;
+    const h: c_int = 2048;
+    const w_h = try makeRandBf16(6001, &[_]c_int{h}, 1.5, s);
+    defer _ = mlx.mlx_array_free(w_h);
+
+    for ([_]c_int{ 1, 8, 64, 512 }) |m| {
+        const x = try makeRandBf16(6100 + @as(u64, @intCast(m)), &[_]c_int{ 1, m, h }, 2.0, s);
+        defer _ = mlx.mlx_array_free(x);
+
+        _ = composable.setOverrideForTest(.drf10, false);
+        const y_hand = try dflash2.dflashRmsNormForTest(x, w_h, eps, s);
+        defer _ = mlx.mlx_array_free(y_hand);
+
+        _ = composable.setOverrideForTest(.drf10, true);
+        const y_c1 = try dflash2.dflashRmsNormForTest(x, w_h, eps, s);
+        defer _ = mlx.mlx_array_free(y_c1);
+        const y_c2 = try dflash2.dflashRmsNormForTest(x, w_h, eps, s);
+        defer _ = mlx.mlx_array_free(y_c2);
+
+        const bh = try readBf16Bits(y_hand, s);
+        defer std.heap.c_allocator.free(bh);
+        const bc1 = try readBf16Bits(y_c1, s);
+        defer std.heap.c_allocator.free(bc1);
+        const bc2 = try readBf16Bits(y_c2, s);
+        defer std.heap.c_allocator.free(bc2);
+
+        try testing.expectEqualSlices(u16, bc1, bc2);
+        const max_abs = maxAbsDiffBf16(bh, bc1);
+        const max_ulp = maxUlpDiffBf16(bh, bc1);
+        std.debug.print("comp DRF-10 rmsNorm M={d} H={d}: max_abs={d:.6} max_ulp={d}\n", .{ m, h, max_abs, max_ulp });
+        try testing.expect(max_ulp <= 1);
+    }
+
+    // 4D head RMSNorm shape `[1, 16, 16, 128]`.
+    const hd: c_int = 128;
+    const w_hd = try makeRandBf16(6201, &[_]c_int{hd}, 1.5, s);
+    defer _ = mlx.mlx_array_free(w_hd);
+    const x4 = try makeRandBf16(6202, &[_]c_int{ 1, 16, 16, hd }, 2.0, s);
+    defer _ = mlx.mlx_array_free(x4);
+
+    _ = composable.setOverrideForTest(.drf10, false);
+    const y4_h = try dflash2.dflashRmsNormForTest(x4, w_hd, eps, s);
+    defer _ = mlx.mlx_array_free(y4_h);
+    _ = composable.setOverrideForTest(.drf10, true);
+    const y4_c = try dflash2.dflashRmsNormForTest(x4, w_hd, eps, s);
+    defer _ = mlx.mlx_array_free(y4_c);
+
+    const b4h = try readBf16Bits(y4_h, s);
+    defer std.heap.c_allocator.free(b4h);
+    const b4c = try readBf16Bits(y4_c, s);
+    defer std.heap.c_allocator.free(b4c);
+    const ulp4 = maxUlpDiffBf16(b4h, b4c);
+    std.debug.print("comp DRF-10 rmsNorm 4D [1,16,16,128]: max_ulp={d}\n", .{ulp4});
+    try testing.expect(ulp4 <= 1);
+}
