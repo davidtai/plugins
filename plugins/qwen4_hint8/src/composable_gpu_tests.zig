@@ -247,3 +247,144 @@ test "gpu-q4h8: comp MTP-01 q4 linear and grouped MoE match hand path" {
         }
     }
 }
+
+fn readInt32Slice(arr: mlx.mlx_array, s: mlx.mlx_stream) ![]i32 {
+    var c_a = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(c_a);
+    try mlx.check(mlx.mlx_contiguous(&c_a, arr, false, s));
+    var i_a = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(i_a);
+    if (mlx.mlx_array_dtype(c_a) == .int32) {
+        try mlx.check(mlx.mlx_array_set(&i_a, c_a));
+    } else {
+        try mlx.check(mlx.mlx_astype(&i_a, c_a, .int32, s));
+    }
+    try mlx.check(mlx.mlx_array_eval(i_a));
+    const n = mlx.mlx_array_size(i_a);
+    const ptr = mlx.mlx_array_data_int32(i_a) orelse return error.Unreadable;
+    const out = try std.heap.c_allocator.alloc(i32, n);
+    @memcpy(out, ptr[0..n]);
+    return out;
+}
+
+test "gpu-q4h8: comp MOE-02 dense bf16 router gemv and moeRouteTopK match hand path" {
+    if (mlx.noGpuBackend()) return error.SkipZigTest;
+    if (comptime !kit.has_quicksilver) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+
+    composable.clearAllOverridesForTest();
+    defer composable.clearAllOverridesForTest();
+
+    const k_in: c_int = 2048;
+    const e: c_int = 256;
+    const topk: c_int = 8;
+
+    const w_kn = try makeRandBf16(3001, &[_]c_int{ k_in, e }, 0.12, s);
+    defer _ = mlx.mlx_array_free(w_kn);
+
+    for ([_]c_int{ 1, 4, 16, 32 }) |m| {
+        const x = try makeRandBf16(3100 + @as(u64, @intCast(m)), &[_]c_int{ m, k_in }, 0.25, s);
+        defer _ = mlx.mlx_array_free(x);
+
+        // 1. Dense BF16 router GEMV (bf16_nn)
+        var logits_hand = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(logits_hand);
+        try mlx.check(mlx.mlx_matmul(&logits_hand, x, w_kn, s));
+
+        _ = composable.setOverrideForTest(.moe02, true);
+        const logits_comp1 = (try composable.bf16LinearNn(.moe02, x, w_kn, s)) orelse return error.ComposableNotEngaged;
+        defer _ = mlx.mlx_array_free(logits_comp1);
+        const logits_comp2 = (try composable.bf16LinearNn(.moe02, x, w_kn, s)) orelse return error.ComposableNotEngaged;
+        defer _ = mlx.mlx_array_free(logits_comp2);
+
+        const bh = try readBf16Bits(logits_hand, s);
+        defer std.heap.c_allocator.free(bh);
+        const bc1 = try readBf16Bits(logits_comp1, s);
+        defer std.heap.c_allocator.free(bc1);
+        const bc2 = try readBf16Bits(logits_comp2, s);
+        defer std.heap.c_allocator.free(bc2);
+        try testing.expectEqualSlices(u16, bc1, bc2);
+        const g_abs = maxAbsDiffBf16(bh, bc1);
+        const g_ulp = maxUlpDiffBf16(bh, bc1);
+        std.debug.print("comp MOE-02 gemv M={d} K={d} E={d}: max_abs={d:.6} max_ulp={d}\n", .{ m, k_in, e, g_abs, g_ulp });
+        try testing.expect(g_abs < 0.05);
+
+        // 2. Softmax + top-k + renorm router (`h8m.routeTopK`) on the same logits.
+        _ = composable.setOverrideForTest(.moe02, false);
+        const rt_hand = try h8m.routeTopK(logits_hand, topk, .bfloat16, null, s);
+        defer _ = mlx.mlx_array_free(rt_hand.inds);
+        defer _ = mlx.mlx_array_free(rt_hand.scores);
+        defer cmm.freeArr(&@constCast(&rt_hand.gate_logit).*);
+
+        _ = composable.setOverrideForTest(.moe02, true);
+        const rt_c1 = try h8m.routeTopK(logits_hand, topk, .bfloat16, null, s);
+        defer _ = mlx.mlx_array_free(rt_c1.inds);
+        defer _ = mlx.mlx_array_free(rt_c1.scores);
+        defer cmm.freeArr(&@constCast(&rt_c1.gate_logit).*);
+
+        const rt_c2 = try h8m.routeTopK(logits_hand, topk, .bfloat16, null, s);
+        defer _ = mlx.mlx_array_free(rt_c2.inds);
+        defer _ = mlx.mlx_array_free(rt_c2.scores);
+        defer cmm.freeArr(&@constCast(&rt_c2.gate_logit).*);
+
+        const ih = try readInt32Slice(rt_hand.inds, s);
+        defer std.heap.c_allocator.free(ih);
+        const ic1 = try readInt32Slice(rt_c1.inds, s);
+        defer std.heap.c_allocator.free(ic1);
+        const ic2 = try readInt32Slice(rt_c2.inds, s);
+        defer std.heap.c_allocator.free(ic2);
+
+        const sh = try readBf16Bits(rt_hand.scores, s);
+        defer std.heap.c_allocator.free(sh);
+        const sc1 = try readBf16Bits(rt_c1.scores, s);
+        defer std.heap.c_allocator.free(sc1);
+        const sc2 = try readBf16Bits(rt_c2.scores, s);
+        defer std.heap.c_allocator.free(sc2);
+
+        // Repeat determinism must be bit-for-bit identical.
+        try testing.expectEqualSlices(i32, ic1, ic2);
+        try testing.expectEqualSlices(u16, sc1, sc2);
+
+        // Exact top-k expert selection and score match (allow set order match if hand uses argpartition).
+        const tk_u: usize = @intCast(topk);
+        var max_s_ulp: u32 = 0;
+        for (0..@intCast(m)) |mi| {
+            const base = mi * tk_u;
+            for (0..tk_u) |ti| {
+                const want_id = ih[base + ti];
+                var found: ?usize = null;
+                for (0..tk_u) |cj| {
+                    if (ic1[base + cj] == want_id) {
+                        found = cj;
+                        break;
+                    }
+                }
+                const cj = found orelse return error.TestUnexpectedResult;
+                const du = maxUlpDiffBf16(sh[base + ti .. base + ti + 1], sc1[base + cj .. base + cj + 1]);
+                if (du > max_s_ulp) max_s_ulp = du;
+            }
+        }
+        std.debug.print("comp MOE-02 routeTopK M={d} E={d} K={d}: exact_ids=yes max_score_ulp={d}\n", .{ m, e, topk, max_s_ulp });
+        try testing.expect(max_s_ulp <= 1);
+    }
+
+    // 3. Deterministic lowest-index tie-breaking check on equal logits.
+    const tie_vals = try std.heap.c_allocator.alloc(f32, @intCast(e));
+    defer std.heap.c_allocator.free(tie_vals);
+    for (tie_vals, 0..) |*v, idx| {
+        v.* = if (idx >= 10 and idx < 22) 2.5 else -1.0;
+    }
+    const tie_f32 = mlx.mlx_array_new_data(tie_vals.ptr, &[_]c_int{ 1, e }, 2, .float32);
+    defer _ = mlx.mlx_array_free(tie_f32);
+    var tie_bf = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(tie_bf);
+    try mlx.check(mlx.mlx_astype(&tie_bf, tie_f32, .bfloat16, s));
+
+    _ = composable.setOverrideForTest(.moe02, true);
+    const rt_tie = try h8m.routeTopK(tie_bf, topk, .bfloat16, null, s);
+    defer _ = mlx.mlx_array_free(rt_tie.inds);
+    defer _ = mlx.mlx_array_free(rt_tie.scores);
+    const tie_ids = try readInt32Slice(rt_tie.inds, s);
+    defer std.heap.c_allocator.free(tie_ids);
+    try testing.expectEqualSlices(i32, &[_]i32{ 10, 11, 12, 13, 14, 15, 16, 17 }, tie_ids);
+}

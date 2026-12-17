@@ -2169,7 +2169,17 @@ fn splitAndSwiglu2D(gate_up: Array, m: c_int, inter: c_int, s: Stream) !Array {
     return swigluUnclamped(gate, up, s);
 }
 
+fn routerLogits(x_2d: Array, router: *const h8l.LinearWeight, cache: ?*h8l.ActCache, s: Stream) !Array {
+    if (router.* == .bf16) {
+        if (try composable.bf16LinearNn(.moe02, x_2d, router.bf16, s)) |out| return out;
+    }
+    return h8l.matmul(x_2d, router, cache, s);
+}
+
 pub fn routeTopK(logits: Array, k: c_int, dt: mlx.mlx_dtype, gate: ?router_kernel.RouterGate, s: Stream) !struct { inds: Array, scores: Array, gate_logit: Array } {
+    if (try composable.moeRouteTopK(.moe02, logits, k, dt, s)) |rt| {
+        return .{ .inds = rt.inds, .scores = rt.scores, .gate_logit = .{ .ctx = null } };
+    }
     if (kit.quicksilver_bridge.inSession()) {
         if (kit.quicksilver_bridge.hookMoeRouteTopK(logits, k, dt)) |rt| {
             return .{ .inds = rt.inds, .scores = rt.scores, .gate_logit = .{ .ctx = null } };
@@ -4136,7 +4146,7 @@ fn forwardAtLayer(
 
         if (x_rot_opt) |xr_in| {
             x_rot = xr_in;
-            if (moeFusedRouterEnabled() and topk >= 1 and topk <= 32 and e >= topk and e <= 2048) {
+            if (!composable.active(.moe02) and moeFusedRouterEnabled() and topk >= 1 and topk <= 32 and e >= topk and e <= 2048) {
                 if (!g_moe_fused_router_logged.swap(true, .monotonic)) {
                     log.info("[qwen4_hint8] engaged fused moeRouterTopKGate (M={d}, E={d}, topk={d}, K={d})\n", .{ m, e, topk, k });
                 }
@@ -4145,7 +4155,7 @@ fn forwardAtLayer(
                 scores = rt_fus.scores;
                 sg_logit = rt_fus.sg_logit;
             } else {
-                const r_logits = try h8l.matmul(x_2d, &mw.router, null, s);
+                const r_logits = try routerLogits(x_2d, &mw.router, null, s);
                 defer _ = mlx.mlx_array_free(r_logits);
                 const routed = try routeTopK(r_logits, topk, out_dt, .{ .x = x_2d, .w = mw.shared_expert_gate.bf16 }, s);
                 errdefer _ = mlx.mlx_array_free(routed.inds);
@@ -4312,11 +4322,22 @@ fn forwardAtLayer(
             rrg_grp.scores = .{ .ctx = null };
             sg_raw = rrg_grp.s_gate;
             rrg_grp.s_gate = .{ .ctx = null };
-        } else {
+        } else if (!composable.active(.moe02)) {
             const rt_grp = try tnx.hint8_moe_fused.moeRouterTopKGate(x_2d, mw.router.bf16, mw.shared_expert_gate.bf16, topk, out_dt, s);
             inds_use = rt_grp.inds_u32;
             scores_use = rt_grp.scores;
             sg_raw = rt_grp.sg_logit;
+        } else {
+            const r_logits_grp = try routerLogits(x_2d, &mw.router, &x_cache, s);
+            defer _ = mlx.mlx_array_free(r_logits_grp);
+            const routed_grp = try routeTopK(r_logits_grp, topk, out_dt, null, s);
+            inds_use = routed_grp.inds;
+            scores_use = routed_grp.scores;
+            if (routed_grp.gate_logit.ctx != null) {
+                sg_raw = routed_grp.gate_logit;
+            } else {
+                sg_raw = try h8l.matmul(x_2d, &mw.shared_expert_gate, &x_cache, s);
+            }
         }
     }
 
@@ -4508,7 +4529,7 @@ fn forwardAtLayer(
         var r_logits_sd: Array = .{ .ctx = null };
         defer cmm.freeArr(&r_logits_sd);
         if (interleave_ab) {
-            if (can_fused_rt_sd) {
+            if (!composable.active(.moe02) and can_fused_rt_sd) {
                 if (!g_moe_fused_router_logged.swap(true, .monotonic)) {
                     log.info("[qwen4_hint8] engaged fused moeRouterTopKGate (M={d}, E={d}, topk={d}, K={d})\n", .{ m, e, topk, k });
                 }
@@ -4517,7 +4538,7 @@ fn forwardAtLayer(
                 scores_use = rt_fus.scores;
                 sg_raw = rt_fus.sg_logit;
             } else {
-                r_logits_sd = try h8l.matmul(x_2d, &mw.router, &x_cache, s);
+                r_logits_sd = try routerLogits(x_2d, &mw.router, &x_cache, s);
             }
         }
 
@@ -4570,7 +4591,7 @@ fn forwardAtLayer(
     } else blk_su: {
         if (x_2d.ctx == null) return error.MissingPreQuantizedInput;
         const interleave_su = (m >= 4 and m <= tnx.hint8_gemv.max_m and inds_use.ctx == null);
-        const can_fused_rt_su = interleave_su and moeFusedRouterEnabled() and mlx.streamIsGpu(s) and
+        const can_fused_rt_su = !composable.active(.moe02) and interleave_su and moeFusedRouterEnabled() and mlx.streamIsGpu(s) and
             x_dt == .bfloat16 and mw.router == .bf16 and mw.shared_expert_gate == .bf16 and
             topk >= 1 and topk <= 32 and e >= topk and e <= 2048 and
             (mw.routed == .hint8 or mw.routed == .hint4l);
@@ -4590,7 +4611,7 @@ fn forwardAtLayer(
                     scores_use = rt_fus_su.scores;
                     sg_raw = rt_fus_su.sg_logit;
                 } else {
-                    r_logits_su = try h8l.matmul(x_2d, &mw.router, &x_cache, s);
+                    r_logits_su = try routerLogits(x_2d, &mw.router, &x_cache, s);
                 }
             }
             const s_inter: c_int = @intCast(c.shared_expert_intermediate_size);
@@ -4610,7 +4631,7 @@ fn forwardAtLayer(
                     scores_use = rt_fus_su.scores;
                     sg_raw = rt_fus_su.sg_logit;
                 } else {
-                    r_logits_su = try h8l.matmul(x_2d, &mw.router, &x_cache, s);
+                    r_logits_su = try routerLogits(x_2d, &mw.router, &x_cache, s);
                 }
             }
             break :blk_sep try swigluUnclamped(s_gate, s_up, s);
@@ -4638,19 +4659,19 @@ fn forwardAtLayer(
 
     // Router (1-dispatch moeRouterTopKGate when BF16 router+gate & small M, else matmul + routeTopK)
     // Skipped if Wave 22B Step 2A (use_grp_fused_rt) already populated inds_use/scores_use/sg_raw.
-    const can_fused_router = moeFusedRouterEnabled() and mlx.streamIsGpu(s) and
+    const can_fused_router = !composable.active(.moe02) and moeFusedRouterEnabled() and mlx.streamIsGpu(s) and
         x_2d.ctx != null and
         m >= 1 and m <= tnx.hint8_gemv.max_m and x_dt == .bfloat16 and
         mw.router == .bf16 and mw.shared_expert_gate == .bf16 and
         topk >= 1 and topk <= 32 and e >= topk and e <= 2048 and
         (mw.routed == .hint8 or mw.routed == .hint4l);
 
-    const can_i8_router = moeRouterI8Enabled() and mlx.streamIsGpu(s) and
+    const can_i8_router = !composable.active(.moe02) and moeRouterI8Enabled() and mlx.streamIsGpu(s) and
         kit.mlx_device.naxAvailable() and m > tnx.hint8_gemv.max_m and
         mw.router_q.ctx != null and mw.router_s.ctx != null and mw.sg_rot_f32.ctx != null and
         k >= 256 and @rem(k, 256) == 0 and e >= topk and e <= 256 and topk >= 1 and topk <= 16;
 
-    const can_prefill_fused_router = moeRouterPrefillFusedEnabled() and mlx.streamIsGpu(s) and
+    const can_prefill_fused_router = !composable.active(.moe02) and moeRouterPrefillFusedEnabled() and mlx.streamIsGpu(s) and
         kit.mlx_device.naxAvailable() and x_2d.ctx != null and m > tnx.hint8_gemv.max_m and x_dt == .bfloat16 and
         mw.router == .bf16 and mw.shared_expert_gate == .bf16 and
         topk >= 1 and topk <= 16 and e >= topk and e <= 256 and @rem(k, 64) == 0 and
@@ -4697,7 +4718,7 @@ fn forwardAtLayer(
             sg_raw = rt_pf.sg_logit;
         } else {
             if (x_2d.ctx == null) return error.MissingPreQuantizedInput;
-            const r_logits = try h8l.matmul(x_2d, &mw.router, &x_cache, s);
+            const r_logits = try routerLogits(x_2d, &mw.router, &x_cache, s);
             defer _ = mlx.mlx_array_free(r_logits);
             const rgate: ?router_kernel.RouterGate = switch (mw.shared_expert_gate) {
                 .bf16 => |w_seg| .{ .x = x_2d, .w = w_seg },
