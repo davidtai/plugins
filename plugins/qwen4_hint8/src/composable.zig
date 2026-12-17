@@ -1122,6 +1122,80 @@ const QsBridge = if (kit.has_quicksilver) struct {
 
         return try tensorToNewMlxArray(act_t, .bfloat16);
     }
+
+    fn rmsNorm(sw: Switch, x: Array, weight: Array, eps: f32, s: Stream) !?Array {
+        const dt = mlx.mlx_array_dtype(x);
+        if (dt != .bfloat16 and dt != .float32) return null;
+        if (weight.ctx != null and mlx.mlx_array_dtype(weight) != dt) return null;
+        const sh = mlx.getShape(x);
+        if (sh.len == 0 or sh.len > qs.types.MAX_DIMS) return null;
+        const h = sh[sh.len - 1];
+        if (h <= 0) return null;
+
+        logEngaged(sw, "qs.ops.rmsNorm H={d} ndim={d}", .{ h, sh.len });
+
+        if (kit.zeroMlxEnabled()) {
+            var xb = try borrowContigZeroMlx(x, s);
+            defer xb.deinit();
+            var wb: ContigBorrow = .{ .arr = .{ .ctx = null }, .owned = false, .tensor = .{} };
+            defer wb.deinit();
+            const wt_opt: ?Tensor = if (weight.ctx != null) blk_w: {
+                wb = try borrowContigZeroMlx(weight, s);
+                break :blk_w wb.tensor;
+            } else null;
+
+            if (qs.mlx.currentSession()) |sess| {
+                const out = try allocEmptyZeroMlx(sh, dt, s);
+                errdefer _ = mlx.mlx_array_free(out);
+                const out_t = try qs.mlx.asTensor(toQsArr(out));
+                if (weight.ctx != null) {
+                    prepareSessionOp(sess, &.{ xb.arr, wb.arr }, &.{out});
+                } else {
+                    prepareSessionOp(sess, &.{xb.arr}, &.{out});
+                }
+                try qs.ops.rmsNorm(sess.ctx.dev, &sess.ctx.pipelines, sess.enc, xb.tensor, wt_opt, out_t, eps);
+                return out;
+            }
+
+            try mlx.check(mlx.mlx_synchronize(s));
+            const out = try allocEmptyZeroMlx(sh, dt, s);
+            errdefer _ = mlx.mlx_array_free(out);
+            const out_t = try qs.mlx.asTensor(toQsArr(out));
+            const ctx = try qs.mlx.getContext();
+            var cmd = try ctx.beginCommandBuffer(false);
+            defer cmd.release();
+            var enc = try cmd.beginCompute();
+            try qs.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, xb.tensor, wt_opt, out_t, eps);
+            enc.end();
+            _ = try cmd.commitAndWait();
+            return out;
+        }
+
+        _ = std.c.pthread_mutex_lock(&g_bridge_mu);
+        defer _ = std.c.pthread_mutex_unlock(&g_bridge_mu);
+        const ctx = try getStandaloneContextLocked();
+        const est_bytes = cmm.arrayNbytes(x) * 2 + (if (weight.ctx != null) cmm.arrayNbytes(weight) else 0) + (2 * 1024 * 1024);
+        const arena = try getScratchArenaLocked(ctx, @intCast(est_bytes));
+        const mark = arena.mark();
+        defer arena.restore(mark);
+
+        const xt = try uploadToArena(arena, x, s);
+        const wt_opt: ?Tensor = if (weight.ctx != null) try uploadToArena(arena, weight, s) else null;
+
+        var step = try qs.llm.Step.begin(ctx, arena);
+        defer step.deinit();
+        const out_t = if (dt == .bfloat16)
+            try step.rmsNorm(xt, wt_opt, eps)
+        else blk_f32: {
+            const o = try arena.allocTensor(xt.shapeSlice(), xt.dtype);
+            try qs.ops.rmsNorm(ctx.dev, &ctx.pipelines, &step.enc, xt, wt_opt, o, eps);
+            break :blk_f32 o;
+        };
+        try step.submit();
+        _ = try step.wait();
+
+        return try tensorToNewMlxArray(out_t, dt);
+    }
 } else struct {};
 
 /// Composable Q4-G64 affine linear via Quicksilver `qs.llm.Step.linear` / `qs.ext.llm.quantLinear`.
@@ -1208,6 +1282,16 @@ pub fn fusedSwiglu(sw: Switch, gate_up: Array, s: Stream) !?Array {
     if (!mlx.streamIsGpu(s)) return null;
     if (comptime kit.has_quicksilver) {
         return try QsBridge.fusedSwiglu(sw, gate_up, s);
+    }
+    return null;
+}
+
+/// Composable RMSNorm over last dimension via `qs.ops.rmsNorm` / `qs.llm.Step.rmsNorm`.
+pub fn rmsNorm(sw: Switch, x: Array, weight: Array, eps: f32, s: Stream) !?Array {
+    if (!active(sw)) return null;
+    if (!mlx.streamIsGpu(s)) return null;
+    if (comptime kit.has_quicksilver) {
+        return try QsBridge.rmsNorm(sw, x, weight, eps, s);
     }
     return null;
 }
