@@ -969,6 +969,100 @@ const QsBridge = if (kit.has_quicksilver) struct {
         const w_arr = try tensorToNewMlxArray(w_t, out_dt);
         return .{ .inds = ids_arr, .scores = w_arr };
     }
+
+    fn kvAppendPairBf16(
+        sw: Switch,
+        k_buf: *Array,
+        v_buf: *Array,
+        k_src: Array,
+        v_src: Array,
+        step: u64,
+        s: Stream,
+    ) !bool {
+        if (k_buf.ctx == null or v_buf.ctx == null or k_src.ctx == null or v_src.ctx == null) return false;
+        if (mlx.mlx_array_dtype(k_buf.*) != .bfloat16 or mlx.mlx_array_dtype(v_buf.*) != .bfloat16) return false;
+        if (mlx.mlx_array_dtype(k_src) != .bfloat16 or mlx.mlx_array_dtype(v_src) != .bfloat16) return false;
+        const ks_sh = mlx.getShape(k_src);
+        const vs_sh = mlx.getShape(v_src);
+        const kd_sh = mlx.getShape(k_buf.*);
+        const vd_sh = mlx.getShape(v_buf.*);
+        if (ks_sh.len != 4 or vs_sh.len != 4 or kd_sh.len != 4 or vd_sh.len != 4) return false;
+        if (!std.mem.eql(c_int, ks_sh, vs_sh) or !std.mem.eql(c_int, kd_sh, vd_sh)) return false;
+        if (kd_sh[0] != ks_sh[0] or kd_sh[1] != ks_sh[1] or kd_sh[3] != ks_sh[3]) return false;
+        if (ks_sh[2] <= 0 or kd_sh[2] <= 0) return false;
+        const step_u32 = std.math.cast(u32, step) orelse return false;
+        const add_u32 = std.math.cast(u32, ks_sh[2]) orelse return false;
+        const cap_u32 = std.math.cast(u32, kd_sh[2]) orelse return false;
+        if (step_u32 > cap_u32 or add_u32 > cap_u32 - step_u32) return false;
+
+        logEngaged(sw, "qs.ops.kvAppendPairBf16 HKV={d} D={d} S={d}", .{ ks_sh[1], ks_sh[3], ks_sh[2] });
+
+        if (kit.zeroMlxEnabled()) {
+            const kd_t = try qs.mlx.asTensor(toQsArr(k_buf.*));
+            const vd_t = try qs.mlx.asTensor(toQsArr(v_buf.*));
+            if (kd_t.strides[3] != 1 or vd_t.strides[3] != 1) return false;
+            if (kd_t.strides[0] < 0 or kd_t.strides[1] < 0 or kd_t.strides[2] < 0) return false;
+            if (vd_t.strides[0] < 0 or vd_t.strides[1] < 0 or vd_t.strides[2] < 0) return false;
+
+            const ks_t0 = try qs.mlx.asTensor(toQsArr(k_src));
+            var ksb: ContigBorrow = if (ks_t0.strides[3] == 1 and ks_t0.strides[0] >= 0 and ks_t0.strides[1] >= 0 and ks_t0.strides[2] >= 0)
+                .{ .arr = k_src, .owned = false, .tensor = ks_t0 }
+            else
+                try borrowContigZeroMlx(k_src, s);
+            defer ksb.deinit();
+
+            const vs_t0 = try qs.mlx.asTensor(toQsArr(v_src));
+            var vsb: ContigBorrow = if (vs_t0.strides[3] == 1 and vs_t0.strides[0] >= 0 and vs_t0.strides[1] >= 0 and vs_t0.strides[2] >= 0)
+                .{ .arr = v_src, .owned = false, .tensor = vs_t0 }
+            else
+                try borrowContigZeroMlx(v_src, s);
+            defer vsb.deinit();
+
+            if (qs.mlx.currentSession()) |sess| {
+                prepareSessionOp(sess, &.{ ksb.arr, vsb.arr }, &.{ k_buf.*, v_buf.* });
+                try qs.ops.kvAppendPairBf16(sess.ctx.dev, &sess.ctx.pipelines, sess.enc, ksb.tensor, vsb.tensor, kd_t, vd_t, step_u32);
+                return true;
+            }
+
+            try mlx.check(mlx.mlx_synchronize(s));
+            const ctx = try qs.mlx.getContext();
+            var cmd = try ctx.beginCommandBuffer(false);
+            defer cmd.release();
+            var enc = try cmd.beginCompute();
+            try qs.ops.kvAppendPairBf16(ctx.dev, &ctx.pipelines, &enc, ksb.tensor, vsb.tensor, kd_t, vd_t, step_u32);
+            enc.end();
+            _ = try cmd.commitAndWait();
+            return true;
+        }
+
+        _ = std.c.pthread_mutex_lock(&g_bridge_mu);
+        defer _ = std.c.pthread_mutex_unlock(&g_bridge_mu);
+        const ctx = try getStandaloneContextLocked();
+        const est_bytes = cmm.arrayNbytes(k_buf.*) + cmm.arrayNbytes(v_buf.*) + cmm.arrayNbytes(k_src) + cmm.arrayNbytes(v_src) + (2 * 1024 * 1024);
+        const arena = try getScratchArenaLocked(ctx, @intCast(est_bytes));
+        const mark = arena.mark();
+        defer arena.restore(mark);
+
+        const kd_t = try uploadToArena(arena, k_buf.*, s);
+        const vd_t = try uploadToArena(arena, v_buf.*, s);
+        const ks_t = try uploadToArena(arena, k_src, s);
+        const vs_t = try uploadToArena(arena, v_src, s);
+
+        var step_enc = try qs.llm.Step.begin(ctx, arena);
+        defer step_enc.deinit();
+        try qs.ops.kvAppendPairBf16(ctx.dev, &ctx.pipelines, &step_enc.enc, ks_t, vs_t, kd_t, vd_t, step_u32);
+        try step_enc.submit();
+        _ = try step_enc.wait();
+
+        const new_k = try tensorToNewMlxArray(kd_t, .bfloat16);
+        errdefer _ = mlx.mlx_array_free(new_k);
+        const new_v = try tensorToNewMlxArray(vd_t, .bfloat16);
+        cmm.freeArr(k_buf);
+        cmm.freeArr(v_buf);
+        k_buf.* = new_k;
+        v_buf.* = new_v;
+        return true;
+    }
 } else struct {};
 
 /// Composable Q4-G64 affine linear via Quicksilver `qs.llm.Step.linear` / `qs.ext.llm.quantLinear`.
@@ -1028,6 +1122,25 @@ pub fn moeRouteTopK(sw: Switch, logits: Array, k: c_int, out_dt: mlx.mlx_dtype, 
         return try QsBridge.moeRouteTopK(sw, logits, k, out_dt, s);
     }
     return null;
+}
+
+/// Composable fused 4D BF16 K+V cache append via `qs.ops.kvAppendPairBf16`.
+/// Returns `true` when executed; returns `false` to fall back to the hand-rolled path.
+pub fn kvAppendPairBf16(
+    sw: Switch,
+    k_buf: *Array,
+    v_buf: *Array,
+    k_src: Array,
+    v_src: Array,
+    step: u64,
+    s: Stream,
+) !bool {
+    if (!active(sw)) return false;
+    if (!mlx.streamIsGpu(s)) return false;
+    if (comptime kit.has_quicksilver) {
+        return try QsBridge.kvAppendPairBf16(sw, k_buf, v_buf, k_src, v_src, step, s);
+    }
+    return false;
 }
 
 // ── MLX-free unit tests ──────────────────────────────────────────────────────
