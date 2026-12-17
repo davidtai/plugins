@@ -4169,7 +4169,7 @@ pub const Dflash2State = struct {
         }
         if (t_p) |tp| topk_ns.* = df2Mark(&[_]Array{ tk.ids, tk.logprobs }, tp);
 
-        const hp = try h8l.matmul(draft_hidden, &sel.hidden_projection, null, s);
+        const hp = try matmulDflashBf16Small(draft_hidden, &sel.hidden_projection, s);
         defer _ = mlx.mlx_array_free(hp);
         if (t_p) |tp| hp_ns.* = df2Mark(&[_]Array{hp}, tp);
 
@@ -6441,7 +6441,7 @@ pub const Dflash2State = struct {
 
         if (ctx.is_fork) {
             const sel = &w.selector.?;
-            const hp_all = try h8l.matmul(draft_hidden, &sel.hidden_projection, null, s);
+            const hp_all = try matmulDflashBf16Small(draft_hidden, &sel.hidden_projection, s);
             defer _ = mlx.mlx_array_free(hp_all);
             const tk = try extractDraftTopKBatch(cfg, draft_hidden, ctx.lm_head, ctx.q2_draft_head, sm_opt, ctx.eff_drafts, s);
             defer {
@@ -6486,7 +6486,7 @@ pub const Dflash2State = struct {
         }
 
         const sel = &w.selector.?;
-        const hp_all = try h8l.matmul(draft_hidden, &sel.hidden_projection, null, s);
+        const hp_all = try matmulDflashBf16Small(draft_hidden, &sel.hidden_projection, s);
         defer _ = mlx.mlx_array_free(hp_all);
         const tk = try extractDraftTopKBatch(cfg, draft_hidden, ctx.lm_head, ctx.q2_draft_head, sm_opt, ctx.eff_drafts, s);
         defer {
@@ -6987,7 +6987,7 @@ pub const Dflash2State = struct {
         }
 
         const sel = &w.selector.?;
-        const hp_all = try h8l.matmul(draft_hidden, &sel.hidden_projection, null, s);
+        const hp_all = try matmulDflashBf16Small(draft_hidden, &sel.hidden_projection, s);
         defer _ = mlx.mlx_array_free(hp_all);
         const tk = try extractDraftTopKBatch(cfg, draft_hidden, lm_head, q2_draft_head, suppress_masks[0], eff_drafts, s);
         defer {
@@ -7057,7 +7057,7 @@ pub const Dflash2State = struct {
         defer _ = mlx.mlx_array_free(draft_hidden);
 
         const sel = &w.selector.?;
-        const hp_all = try h8l.matmul(draft_hidden, &sel.hidden_projection, null, s);
+        const hp_all = try matmulDflashBf16Small(draft_hidden, &sel.hidden_projection, s);
         defer _ = mlx.mlx_array_free(hp_all);
         const tk = try extractDraftTopKBatch(cfg, draft_hidden, lm_head, q2_draft_head, suppress_masks[0], eff_drafts, s);
         defer {
@@ -7188,7 +7188,7 @@ pub const Dflash2State = struct {
         }
 
         const sel = &w.selector.?;
-        const hp_all = try h8l.matmul(draft_hidden, &sel.hidden_projection, null, s);
+        const hp_all = try matmulDflashBf16Small(draft_hidden, &sel.hidden_projection, s);
         defer _ = mlx.mlx_array_free(hp_all);
         const rank: c_int = mlx.getShape(hp_all)[2];
 
@@ -8107,7 +8107,7 @@ pub const Dflash2State = struct {
             const sel = &w.selector.?;
             const sel_k_req: u32 = @min(@as(u32, @intCast(df2CardSelTopK(@as(usize, cfg.selector_top_k)))), cfg.vocab_size);
             const use_tm_sel = trueMassEnabled() or use_card_tm;
-            const hp_all = try h8l.matmul(draft_hidden, &sel.hidden_projection, null, s);
+            const hp_all = try matmulDflashBf16Small(draft_hidden, &sel.hidden_projection, s);
             defer _ = mlx.mlx_array_free(hp_all);
             const rank: c_int = mlx.getShape(hp_all)[2];
 
@@ -8580,14 +8580,32 @@ fn matmulQ4RowInv(x: Array, lw: *const LinearWeight, max_m: i64, s: Stream) !Arr
     return try h8l.matmul(x, lw, null, s);
 }
 
+fn matmulDflashBf16Small(x: Array, lw: *const LinearWeight, s: Stream) !Array {
+    if (lw.* == .bf16) {
+        if (try composable.bf16LinearNn(.drf02, x, lw.bf16, s)) |out| return out;
+    }
+    if (lw.* == .q4) return h8l.q4MatmulDirect(x, &lw.q4, s);
+    return h8l.matmul(x, lw, null, s);
+}
+
+pub fn matmulDflashBf16SmallForTest(x: Array, lw: *const LinearWeight, s: Stream) !Array {
+    return matmulDflashBf16Small(x, lw, s);
+}
+
 fn matmulContextLinear(x: Array, lw: *const LinearWeight, s: Stream) !Array {
     if (q4RowInvEnabled()) return matmulQ4RowInv(x, lw, 64, s);
+    if (lw.* == .bf16) {
+        if (try composable.bf16LinearNn(.drf02, x, lw.bf16, s)) |out| return out;
+    }
     if (lw.* == .q4) return h8l.q4MatmulDirect(x, &lw.q4, s);
     return h8l.matmul(x, lw, null, s);
 }
 
 fn matmulDraftLinear(x: Array, lw: *const LinearWeight, s: Stream) !Array {
     if (q4RowInvDraftEnabled()) return matmulQ4RowInv(x, lw, 16, s);
+    if (lw.* == .bf16) {
+        if (try composable.bf16LinearNn(.drf02, x, lw.bf16, s)) |out| return out;
+    }
     if (lw.* == .q4) return h8l.q4MatmulDirect(x, &lw.q4, s);
     return h8l.matmul(x, lw, null, s);
 }
@@ -9191,7 +9209,7 @@ fn convPrepare(
     const h_dim = nsh[2];
     const groups = @divExact(h_dim, @as(c_int, @intCast(group_size)));
 
-    const dyn_flat = try h8l.matmul(normed, &conv.kernel_projection, null, s);
+    const dyn_flat = try matmulDflashBf16Small(normed, &conv.kernel_projection, s);
     defer _ = mlx.mlx_array_free(dyn_flat);
     var dyn = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(dyn);
@@ -9403,7 +9421,7 @@ fn convPrepareV2Batch(
     s: Stream,
 ) !?ConvPrep {
     if (!mlx.streamIsGpu(s)) return null;
-    const dyn_flat = try h8l.matmul(normed, &conv.kernel_projection, null, s);
+    const dyn_flat = try matmulDflashBf16Small(normed, &conv.kernel_projection, s);
     errdefer _ = mlx.mlx_array_free(dyn_flat);
     const hidden_out = (try dynConvV2FusedBatch(normed, dyn_flat, conv.base_kernel, normed, 0, ksize, group_size, block_len, s)) orelse {
         _ = mlx.mlx_array_free(dyn_flat);
@@ -9433,7 +9451,7 @@ fn convPrepareV2(
     s: Stream,
 ) !?ConvPrep {
     if (!mlx.streamIsGpu(s)) return null;
-    const dyn_flat = try h8l.matmul(normed, &conv.kernel_projection, null, s);
+    const dyn_flat = try matmulDflashBf16Small(normed, &conv.kernel_projection, s);
     errdefer _ = mlx.mlx_array_free(dyn_flat);
     const hidden_out = (try dynConvV2Fused(normed, dyn_flat, conv.base_kernel, normed, 0, ksize, group_size, s)) orelse {
         _ = mlx.mlx_array_free(dyn_flat);
@@ -16056,7 +16074,7 @@ fn selectDraftTokensFromTopK(
 ) !void {
     if (k == 0 or k > 64) return error.InvalidDflash2SelectorTopK;
 
-    const hp = try h8l.matmul(draft_hidden, &sel.hidden_projection, null, s);
+    const hp = try matmulDflashBf16Small(draft_hidden, &sel.hidden_projection, s);
     defer _ = mlx.mlx_array_free(hp);
 
     var cands_flat = mlx.mlx_array_new();

@@ -615,3 +615,51 @@ test "gpu-q4h8: comp DRF-11 embedTake matches mlx_take_axis" {
         std.debug.print("comp DRF-11 embedTake M={d} V={d} H={d}: max_ulp=0\n", .{ m, vocab, h });
     }
 }
+
+test "gpu-q4h8: comp DRF-02 bf16 small linears match hand path" {
+    if (mlx.noGpuBackend()) return error.SkipZigTest;
+    if (comptime !kit.has_quicksilver) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+
+    composable.clearAllOverridesForTest();
+    defer composable.clearAllOverridesForTest();
+
+    const k: c_int = 2048;
+    for ([_]c_int{ 256, 512 }) |n| {
+        const w_kn = try makeRandBf16(8000 + @as(u64, @intCast(n)), &[_]c_int{ k, n }, 0.12, s);
+        defer _ = mlx.mlx_array_free(w_kn);
+        const lw: h8l.LinearWeight = .{ .bf16 = w_kn };
+
+        for ([_]c_int{ 1, 8, 12, 64 }) |m| {
+            const x = try makeRandBf16(8100 + @as(u64, @intCast(n * 100 + m)), &[_]c_int{ 1, m, k }, 0.25, s);
+            defer _ = mlx.mlx_array_free(x);
+
+            _ = composable.setOverrideForTest(.drf02, false);
+            const y_hand = try dflash2.matmulDflashBf16SmallForTest(x, &lw, s);
+            defer _ = mlx.mlx_array_free(y_hand);
+
+            _ = composable.setOverrideForTest(.drf02, true);
+            const y_c1 = try dflash2.matmulDflashBf16SmallForTest(x, &lw, s);
+            defer _ = mlx.mlx_array_free(y_c1);
+            const y_c2 = try dflash2.matmulDflashBf16SmallForTest(x, &lw, s);
+            defer _ = mlx.mlx_array_free(y_c2);
+
+            const bh = try readBf16Bits(y_hand, s);
+            defer std.heap.c_allocator.free(bh);
+            const bc1 = try readBf16Bits(y_c1, s);
+            defer std.heap.c_allocator.free(bc1);
+            const bc2 = try readBf16Bits(y_c2, s);
+            defer std.heap.c_allocator.free(bc2);
+
+            try testing.expectEqualSlices(u16, bc1, bc2);
+            const max_abs = maxAbsDiffBf16(bh, bc1);
+            const max_ulp = maxUlpDiffBf16(bh, bc1);
+            std.debug.print("comp DRF-02 bf16 M={d} N={d} K={d}: max_abs={d:.6} max_ulp={d}\n", .{ m, n, k, max_abs, max_ulp });
+            if (m <= 12) {
+                try testing.expect(max_ulp <= 1);
+            } else {
+                try testing.expect(max_abs < 0.01);
+            }
+        }
+    }
+}
