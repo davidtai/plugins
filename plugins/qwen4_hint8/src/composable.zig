@@ -800,6 +800,175 @@ const QsBridge = if (kit.has_quicksilver) struct {
 
         return try tensorToNewMlxArray(comb_t, .bfloat16);
     }
+
+    fn bf16LinearNn(sw: Switch, x: Array, w_kn: Array, s: Stream) !?Array {
+        if (mlx.mlx_array_dtype(x) != .bfloat16 or mlx.mlx_array_dtype(w_kn) != .bfloat16) return null;
+        const x_sh = mlx.getShape(x);
+        const w_sh = mlx.getShape(w_kn);
+        if (x_sh.len < 2 or x_sh.len > 3 or w_sh.len != 2) return null;
+        const k = x_sh[x_sh.len - 1];
+        const n = w_sh[1];
+        if (k <= 0 or n <= 0 or w_sh[0] != k) return null;
+
+        var out_sh: [3]c_int = .{ 0, 0, 0 };
+        for (x_sh, 0..) |d, i| out_sh[i] = d;
+        out_sh[x_sh.len - 1] = n;
+
+        logEngaged(sw, "qs.llm.linear(bf16_nn) N={d} K={d}", .{ n, k });
+
+        if (kit.zeroMlxEnabled()) {
+            var xb = try borrowContigZeroMlx(x, s);
+            defer xb.deinit();
+            var wb = try borrowContigZeroMlx(w_kn, s);
+            defer wb.deinit();
+
+            const x_2d = if (xb.tensor.ndim == 3)
+                try xb.tensor.reshape(&.{ xb.tensor.shape[0] * xb.tensor.shape[1], xb.tensor.shape[2] })
+            else
+                xb.tensor;
+            const qw: qs.llm.Weight = .{ .format = .bf16_nn, .weight = wb.tensor };
+
+            if (qs.mlx.currentSession()) |sess| {
+                const out = try allocEmptyZeroMlx(out_sh[0..x_sh.len], .bfloat16, s);
+                errdefer _ = mlx.mlx_array_free(out);
+                const out_t = try qs.mlx.asTensor(toQsArr(out));
+                const out_2d = if (out_t.ndim == 3)
+                    try out_t.reshape(&.{ out_t.shape[0] * out_t.shape[1], out_t.shape[2] })
+                else
+                    out_t;
+                prepareSessionOp(sess, &.{ xb.arr, wb.arr }, &.{out});
+                try qs.ext.llm.quantLinear(sess.ctx.dev, &sess.ctx.pipelines, sess.enc, x_2d, qw, out_2d);
+                return out;
+            }
+
+            try mlx.check(mlx.mlx_synchronize(s));
+            const out = try allocEmptyZeroMlx(out_sh[0..x_sh.len], .bfloat16, s);
+            errdefer _ = mlx.mlx_array_free(out);
+            const out_t = try qs.mlx.asTensor(toQsArr(out));
+            const out_2d = if (out_t.ndim == 3)
+                try out_t.reshape(&.{ out_t.shape[0] * out_t.shape[1], out_t.shape[2] })
+            else
+                out_t;
+            const ctx = try qs.mlx.getContext();
+            var cmd = try ctx.beginCommandBuffer(false);
+            defer cmd.release();
+            var enc = try cmd.beginCompute();
+            try qs.ext.llm.quantLinear(ctx.dev, &ctx.pipelines, &enc, x_2d, qw, out_2d);
+            enc.end();
+            _ = try cmd.commitAndWait();
+            return out;
+        }
+
+        _ = std.c.pthread_mutex_lock(&g_bridge_mu);
+        defer _ = std.c.pthread_mutex_unlock(&g_bridge_mu);
+        const ctx = try getStandaloneContextLocked();
+        const m_rows_u64: u64 = @intCast(if (x_sh.len == 3) x_sh[0] * x_sh[1] else x_sh[0]);
+        const est_bytes = cmm.arrayNbytes(x) + cmm.arrayNbytes(w_kn) + m_rows_u64 * @as(u64, @intCast(n)) * 4 + (4 * 1024 * 1024);
+        const arena = try getScratchArenaLocked(ctx, @intCast(est_bytes));
+        const mark = arena.mark();
+        defer arena.restore(mark);
+
+        const xt = try uploadToArena(arena, x, s);
+        const wt = try uploadToArena(arena, w_kn, s);
+        const x_2d = if (xt.ndim == 3) try xt.reshape(&.{ xt.shape[0] * xt.shape[1], xt.shape[2] }) else xt;
+        const qw: qs.llm.Weight = .{ .format = .bf16_nn, .weight = wt };
+
+        var step = try qs.llm.Step.begin(ctx, arena);
+        defer step.deinit();
+        const y_2d = try step.linear(x_2d, qw);
+        try step.submit();
+        _ = try step.wait();
+
+        const y_shaped = if (x_sh.len == 3)
+            try y_2d.reshape(&.{ @intCast(out_sh[0]), @intCast(out_sh[1]), @intCast(out_sh[2]) })
+        else
+            y_2d;
+        return try tensorToNewMlxArray(y_shaped, .bfloat16);
+    }
+
+    fn moeRouteTopK(sw: Switch, logits: Array, k: c_int, out_dt: mlx.mlx_dtype, s: Stream) !?RouteTopKResult {
+        if (out_dt != .bfloat16 and out_dt != .float32) return null;
+        const l_sh = mlx.getShape(logits);
+        if (l_sh.len != 2) return null;
+        const m = l_sh[0];
+        const e = l_sh[1];
+        if (m <= 0 or e <= 0 or e > 512 or k <= 0 or k > 16 or k > e) return null;
+
+        var logits_bf_owned: Array = .{ .ctx = null };
+        defer cmm.freeArr(&logits_bf_owned);
+        const logits_bf: Array = if (mlx.mlx_array_dtype(logits) == .bfloat16) logits else blk_l: {
+            logits_bf_owned = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_astype(&logits_bf_owned, logits, .bfloat16, s));
+            break :blk_l logits_bf_owned;
+        };
+
+        const cfg: qs.ext.llm.MoeRouteConfig = .{
+            .top_k = @intCast(k),
+            .use_sigmoid = false,
+            .renorm = true,
+            .route_scale = 1.0,
+        };
+        const out_dims = [_]c_int{ m, k };
+
+        logEngaged(sw, "qs.ext.llm.moeRouteTopK M={d} E={d} K={d}", .{ m, e, k });
+
+        if (kit.zeroMlxEnabled()) {
+            var lb = try borrowContigZeroMlx(logits_bf, s);
+            defer lb.deinit();
+
+            if (qs.mlx.currentSession()) |sess| {
+                const ids_arr = try allocEmptyZeroMlx(&out_dims, .int32, s);
+                errdefer _ = mlx.mlx_array_free(ids_arr);
+                const w_arr = try allocEmptyZeroMlx(&out_dims, out_dt, s);
+                errdefer _ = mlx.mlx_array_free(w_arr);
+                const ids_t = try qs.mlx.asTensor(toQsArr(ids_arr));
+                const w_t = try qs.mlx.asTensor(toQsArr(w_arr));
+                prepareSessionOp(sess, &.{lb.arr}, &.{ ids_arr, w_arr });
+                try qs.ext.llm.moeRouteTopK(sess.ctx.dev, &sess.ctx.pipelines, sess.enc, lb.tensor, null, ids_t, w_t, cfg);
+                return .{ .inds = ids_arr, .scores = w_arr };
+            }
+
+            try mlx.check(mlx.mlx_synchronize(s));
+            const ids_arr = try allocEmptyZeroMlx(&out_dims, .int32, s);
+            errdefer _ = mlx.mlx_array_free(ids_arr);
+            const w_arr = try allocEmptyZeroMlx(&out_dims, out_dt, s);
+            errdefer _ = mlx.mlx_array_free(w_arr);
+            const ids_t = try qs.mlx.asTensor(toQsArr(ids_arr));
+            const w_t = try qs.mlx.asTensor(toQsArr(w_arr));
+            const ctx = try qs.mlx.getContext();
+            var cmd = try ctx.beginCommandBuffer(false);
+            defer cmd.release();
+            var enc = try cmd.beginCompute();
+            try qs.ext.llm.moeRouteTopK(ctx.dev, &ctx.pipelines, &enc, lb.tensor, null, ids_t, w_t, cfg);
+            enc.end();
+            _ = try cmd.commitAndWait();
+            return .{ .inds = ids_arr, .scores = w_arr };
+        }
+
+        _ = std.c.pthread_mutex_lock(&g_bridge_mu);
+        defer _ = std.c.pthread_mutex_unlock(&g_bridge_mu);
+        const ctx = try getStandaloneContextLocked();
+        const est_bytes = cmm.arrayNbytes(logits_bf) + @as(u64, @intCast(m * k)) * 16 + (2 * 1024 * 1024);
+        const arena = try getScratchArenaLocked(ctx, @intCast(est_bytes));
+        const mark = arena.mark();
+        defer arena.restore(mark);
+
+        const lt = try uploadToArena(arena, logits_bf, s);
+        const q_out_dt: qs.DType = if (out_dt == .bfloat16) .bfloat16 else .float32;
+        const ids_t = try arena.allocTensor(&.{ m, k }, .int32);
+        const w_t = try arena.allocTensor(&.{ m, k }, q_out_dt);
+
+        var step = try qs.llm.Step.begin(ctx, arena);
+        defer step.deinit();
+        try qs.ext.llm.moeRouteTopK(ctx.dev, &ctx.pipelines, &step.enc, lt, null, ids_t, w_t, cfg);
+        try step.submit();
+        _ = try step.wait();
+
+        const ids_arr = try tensorToNewMlxArray(ids_t, .int32);
+        errdefer _ = mlx.mlx_array_free(ids_arr);
+        const w_arr = try tensorToNewMlxArray(w_t, out_dt);
+        return .{ .inds = ids_arr, .scores = w_arr };
+    }
 } else struct {};
 
 /// Composable Q4-G64 affine linear via Quicksilver `qs.llm.Step.linear` / `qs.ext.llm.quantLinear`.
@@ -832,6 +1001,31 @@ pub fn routedQ4G64Moe(
     if (!mlx.streamIsGpu(s)) return null;
     if (comptime kit.has_quicksilver) {
         return try QsBridge.routedQ4G64Moe(sw, x_2d, inds, scores, gu_w, gu_s, gu_b, dn_w, dn_s, dn_b, s);
+    }
+    return null;
+}
+
+pub const RouteTopKResult = struct {
+    inds: Array,
+    scores: Array,
+};
+
+/// Composable BF16 dense linear (`x @ w_kn`, `w_kn` pre-transposed `[K, N]`) via `qs.llm.Step.linear(.bf16_nn)`.
+pub fn bf16LinearNn(sw: Switch, x: Array, w_kn: Array, s: Stream) !?Array {
+    if (!active(sw)) return null;
+    if (!mlx.streamIsGpu(s)) return null;
+    if (comptime kit.has_quicksilver) {
+        return try QsBridge.bf16LinearNn(sw, x, w_kn, s);
+    }
+    return null;
+}
+
+/// Composable softmax + top-k + renorm MoE router via `qs.ext.llm.moeRouteTopK`.
+pub fn moeRouteTopK(sw: Switch, logits: Array, k: c_int, out_dt: mlx.mlx_dtype, s: Stream) !?RouteTopKResult {
+    if (!active(sw)) return null;
+    if (!mlx.streamIsGpu(s)) return null;
+    if (comptime kit.has_quicksilver) {
+        return try QsBridge.moeRouteTopK(sw, logits, k, out_dt, s);
     }
     return null;
 }
