@@ -8593,6 +8593,9 @@ pub fn matmulDflashBf16SmallForTest(x: Array, lw: *const LinearWeight, s: Stream
 }
 
 fn matmulContextLinear(x: Array, lw: *const LinearWeight, s: Stream) !Array {
+    if (lw.* == .q4 and lw.q4.bits == 4 and lw.q4.group_size == 64) {
+        if (try composable.q4G64Linear(.drf01, x, lw.q4.w, lw.q4.scales, lw.q4.biases, s)) |out| return out;
+    }
     if (q4RowInvEnabled()) return matmulQ4RowInv(x, lw, 64, s);
     if (lw.* == .bf16) {
         if (try composable.bf16LinearNn(.drf02, x, lw.bf16, s)) |out| return out;
@@ -8602,12 +8605,23 @@ fn matmulContextLinear(x: Array, lw: *const LinearWeight, s: Stream) !Array {
 }
 
 fn matmulDraftLinear(x: Array, lw: *const LinearWeight, s: Stream) !Array {
+    if (lw.* == .q4 and lw.q4.bits == 4 and lw.q4.group_size == 64) {
+        if (try composable.q4G64Linear(.drf01, x, lw.q4.w, lw.q4.scales, lw.q4.biases, s)) |out| return out;
+    }
     if (q4RowInvDraftEnabled()) return matmulQ4RowInv(x, lw, 16, s);
     if (lw.* == .bf16) {
         if (try composable.bf16LinearNn(.drf02, x, lw.bf16, s)) |out| return out;
     }
     if (lw.* == .q4) return h8l.q4MatmulDirect(x, &lw.q4, s);
     return h8l.matmul(x, lw, null, s);
+}
+
+pub fn matmulDflashDraftForTest(x: Array, lw: *const LinearWeight, s: Stream) !Array {
+    return matmulDraftLinear(x, lw, s);
+}
+
+pub fn matmulDflashContextForTest(x: Array, lw: *const LinearWeight, s: Stream) !Array {
+    return matmulContextLinear(x, lw, s);
 }
 
 /// The context K/V rows for `caps` (`[1, M, hidden]` per target layer, already trimmed to the window): `fc` and
