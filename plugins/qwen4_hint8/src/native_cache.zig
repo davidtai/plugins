@@ -9,6 +9,7 @@ const kit = @import("mlx_serve");
 const abi = kit.abi.plugin;
 const mlx = kit.mlx;
 const cmm = @import("common.zig");
+const composable = @import("composable.zig");
 
 const Array = cmm.Array;
 const Stream = cmm.Stream;
@@ -417,6 +418,12 @@ fn appendDense(lay: *LayerState, k_src: Array, v_src: Array, s: Stream) !void {
     const k_stop_u = [_]c_int{ 1, geom.kv_h, end_c, geom.k_hd };
     const v_stop_u = [_]c_int{ 1, geom.kv_h, end_c, geom.v_hd };
 
+    if (try composable.kvAppendPairBf16(.kit02, &lay.k_buf, &lay.v_buf, k_src, v_src, lay.stored, s)) {
+        lay.stored = new_stored;
+        lay.len = new_len;
+        return;
+    }
+
     if (comptime @hasDecl(mlx, "mlx_slice_update_inplace")) {
         if (useInplaceSliceUpdate()) {
             // In-place disjoint write into `[lay.stored .. new_stored]`: zero full-buffer copy!
@@ -466,6 +473,12 @@ fn appendRingInto(lay: *LayerState, k_src: Array, v_src: Array, keep: u32, windo
         const start_u = [_]c_int{ 0, 0, off_c, 0 };
         const k_stop_u = [_]c_int{ 1, geom.kv_h, end_c, geom.k_hd };
         const v_stop_u = [_]c_int{ 1, geom.kv_h, end_c, geom.v_hd };
+
+        if (try composable.kvAppendPairBf16(.kit02, &lay.k_buf, &lay.v_buf, k_src, v_src, lay.stored, s)) {
+            lay.stored = sum_stored;
+            lay.len = new_len;
+            return;
+        }
 
         if (comptime @hasDecl(mlx, "mlx_slice_update_inplace")) {
             if (useInplaceSliceUpdate()) {

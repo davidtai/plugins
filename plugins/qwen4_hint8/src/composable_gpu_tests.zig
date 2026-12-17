@@ -12,6 +12,7 @@ const cmm = @import("common.zig");
 const composable = @import("composable.zig");
 const h8l = @import("hint8_linear.zig");
 const h8m = @import("hint8_moe.zig");
+const native_cache = @import("native_cache.zig");
 
 fn makeRandBf16(seed: u64, shape: []const c_int, scale: f32, s: mlx.mlx_stream) !mlx.mlx_array {
     var prng = std.Random.DefaultPrng.init(seed);
@@ -387,4 +388,81 @@ test "gpu-q4h8: comp MOE-02 dense bf16 router gemv and moeRouteTopK match hand p
     const tie_ids = try readInt32Slice(rt_tie.inds, s);
     defer std.heap.c_allocator.free(tie_ids);
     try testing.expectEqualSlices(i32, &[_]i32{ 10, 11, 12, 13, 14, 15, 16, 17 }, tie_ids);
+}
+
+test "gpu-q4h8: comp KIT-02 contiguous 4D kvAppendPairBf16 matches hand path" {
+    if (mlx.noGpuBackend()) return error.SkipZigTest;
+    if (comptime !kit.has_quicksilver) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    const abi = kit.abi.plugin;
+
+    composable.clearAllOverridesForTest();
+    defer composable.clearAllOverridesForTest();
+
+    const hkv: c_int = 2;
+    const head_dim: c_int = 256;
+
+    const hand_cache = try native_cache.NativeSlotCache.init(std.heap.c_allocator, 1);
+    defer hand_cache.deinit();
+    const comp1_cache = try native_cache.NativeSlotCache.init(std.heap.c_allocator, 1);
+    defer comp1_cache.deinit();
+    const comp2_cache = try native_cache.NativeSlotCache.init(std.heap.c_allocator, 1);
+    defer comp2_cache.deinit();
+
+    const abi_s: abi.Stream = .{ .ctx = s.ctx };
+    const chunks = [_]c_int{ 128, 1, 4, 150 };
+    var total_len: c_int = 0;
+
+    for (chunks, 0..) |chunk_s, ci| {
+        total_len += chunk_s;
+        const k_chunk = try makeRandBf16(4000 + @as(u64, ci) * 2, &[_]c_int{ 1, hkv, chunk_s, head_dim }, 0.5, s);
+        defer _ = mlx.mlx_array_free(k_chunk);
+        const v_chunk = try makeRandBf16(4001 + @as(u64, ci) * 2, &[_]c_int{ 1, hkv, chunk_s, head_dim }, 0.5, s);
+        defer _ = mlx.mlx_array_free(v_chunk);
+
+        var v_hand: abi.KvView = .{};
+        defer native_cache.NativeSlotCache.ops.release(&v_hand);
+        _ = composable.setOverrideForTest(.kit02, false);
+        try testing.expectEqual(
+            abi.Verdict.ok,
+            native_cache.NativeSlotCache.ops.append(@ptrCast(hand_cache), 0, .{ .ctx = k_chunk.ctx }, .{ .ctx = v_chunk.ctx }, 0, abi_s, &v_hand),
+        );
+
+        var v_c1: abi.KvView = .{};
+        defer native_cache.NativeSlotCache.ops.release(&v_c1);
+        var v_c2: abi.KvView = .{};
+        defer native_cache.NativeSlotCache.ops.release(&v_c2);
+        _ = composable.setOverrideForTest(.kit02, true);
+        try testing.expectEqual(
+            abi.Verdict.ok,
+            native_cache.NativeSlotCache.ops.append(@ptrCast(comp1_cache), 0, .{ .ctx = k_chunk.ctx }, .{ .ctx = v_chunk.ctx }, 0, abi_s, &v_c1),
+        );
+        try testing.expectEqual(
+            abi.Verdict.ok,
+            native_cache.NativeSlotCache.ops.append(@ptrCast(comp2_cache), 0, .{ .ctx = k_chunk.ctx }, .{ .ctx = v_chunk.ctx }, 0, abi_s, &v_c2),
+        );
+
+        const kh = try readBf16Bits(.{ .ctx = v_hand.k.ctx }, s);
+        defer std.heap.c_allocator.free(kh);
+        const vh = try readBf16Bits(.{ .ctx = v_hand.v.ctx }, s);
+        defer std.heap.c_allocator.free(vh);
+
+        const kc1 = try readBf16Bits(.{ .ctx = v_c1.k.ctx }, s);
+        defer std.heap.c_allocator.free(kc1);
+        const vc1 = try readBf16Bits(.{ .ctx = v_c1.v.ctx }, s);
+        defer std.heap.c_allocator.free(vc1);
+
+        const kc2 = try readBf16Bits(.{ .ctx = v_c2.k.ctx }, s);
+        defer std.heap.c_allocator.free(kc2);
+        const vc2 = try readBf16Bits(.{ .ctx = v_c2.v.ctx }, s);
+        defer std.heap.c_allocator.free(vc2);
+
+        try testing.expectEqual(@as(usize, @intCast(hkv * total_len * head_dim)), kc1.len);
+        // 0-ULP bit-for-bit parity vs hand path and repeat determinism.
+        try testing.expectEqualSlices(u16, kh, kc1);
+        try testing.expectEqualSlices(u16, vh, vc1);
+        try testing.expectEqualSlices(u16, kc1, kc2);
+        try testing.expectEqualSlices(u16, vc1, vc2);
+        std.debug.print("comp KIT-02 chunk S={d} total_len={d}: K_ulp=0 V_ulp=0\n", .{ chunk_s, total_len });
+    }
 }
