@@ -569,3 +569,49 @@ test "gpu-q4h8: comp DRF-10 rmsNorm matches cmm.rmsNorm" {
     std.debug.print("comp DRF-10 rmsNorm 4D [1,16,16,128]: max_ulp={d}\n", .{ulp4});
     try testing.expect(ulp4 <= 1);
 }
+
+test "gpu-q4h8: comp DRF-11 embedTake matches mlx_take_axis" {
+    if (mlx.noGpuBackend()) return error.SkipZigTest;
+    if (comptime !kit.has_quicksilver) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+
+    composable.clearAllOverridesForTest();
+    defer composable.clearAllOverridesForTest();
+
+    const vocab: c_int = 4096;
+    const h: c_int = 2048;
+    const table = try makeRandBf16(7001, &[_]c_int{ vocab, h }, 1.0, s);
+    defer _ = mlx.mlx_array_free(table);
+
+    for ([_]c_int{ 1, 8, 64, 512 }) |m| {
+        const ids_host = try std.heap.c_allocator.alloc(i32, @intCast(m));
+        defer std.heap.c_allocator.free(ids_host);
+        var prng = std.Random.DefaultPrng.init(7100 + @as(u64, @intCast(m)));
+        for (ids_host) |*v| v.* = @intCast(prng.random().intRangeLessThan(u32, 0, @intCast(vocab)));
+
+        const ids = mlx.mlx_array_new_data(ids_host.ptr, &[_]c_int{m}, 1, .int32);
+        defer _ = mlx.mlx_array_free(ids);
+
+        _ = composable.setOverrideForTest(.drf11, false);
+        const y_hand = try dflash2.dflashEmbedTakeForTest(table, ids, s);
+        defer _ = mlx.mlx_array_free(y_hand);
+
+        _ = composable.setOverrideForTest(.drf11, true);
+        const y_c1 = try dflash2.dflashEmbedTakeForTest(table, ids, s);
+        defer _ = mlx.mlx_array_free(y_c1);
+        const y_c2 = try dflash2.dflashEmbedTakeForTest(table, ids, s);
+        defer _ = mlx.mlx_array_free(y_c2);
+
+        const bh = try readBf16Bits(y_hand, s);
+        defer std.heap.c_allocator.free(bh);
+        const bc1 = try readBf16Bits(y_c1, s);
+        defer std.heap.c_allocator.free(bc1);
+        const bc2 = try readBf16Bits(y_c2, s);
+        defer std.heap.c_allocator.free(bc2);
+
+        // 0-ULP bit-for-bit exact gather.
+        try testing.expectEqualSlices(u16, bh, bc1);
+        try testing.expectEqualSlices(u16, bc1, bc2);
+        std.debug.print("comp DRF-11 embedTake M={d} V={d} H={d}: max_ulp=0\n", .{ m, vocab, h });
+    }
+}

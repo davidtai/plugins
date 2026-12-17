@@ -1196,6 +1196,77 @@ const QsBridge = if (kit.has_quicksilver) struct {
 
         return try tensorToNewMlxArray(out_t, dt);
     }
+
+    fn embedTake(sw: Switch, table: Array, ids: Array, s: Stream) !?Array {
+        const dt = mlx.mlx_array_dtype(table);
+        if (dt != .bfloat16 and dt != .float32) return null;
+        if (mlx.mlx_array_dtype(ids) != .int32) return null;
+        const t_sh = mlx.getShape(table);
+        const i_sh = mlx.getShape(ids);
+        if (t_sh.len != 2 or i_sh.len != 1) return null;
+        const v = t_sh[0];
+        const h = t_sh[1];
+        const m = i_sh[0];
+        if (v <= 0 or h <= 0 or m <= 0) return null;
+
+        const out_dims = [_]c_int{ m, h };
+        logEngaged(sw, "qs.ops.embedTake V={d} H={d} M={d}", .{ v, h, m });
+
+        if (kit.zeroMlxEnabled()) {
+            var tb = try borrowContigZeroMlx(table, s);
+            defer tb.deinit();
+            var ib = try borrowContigZeroMlx(ids, s);
+            defer ib.deinit();
+
+            if (qs.mlx.currentSession()) |sess| {
+                const out = try allocEmptyZeroMlx(&out_dims, dt, s);
+                errdefer _ = mlx.mlx_array_free(out);
+                const out_t = try qs.mlx.asTensor(toQsArr(out));
+                prepareSessionOp(sess, &.{ tb.arr, ib.arr }, &.{out});
+                try qs.ops.embedTake(sess.ctx.dev, &sess.ctx.pipelines, sess.enc, tb.tensor, ib.tensor, out_t);
+                return out;
+            }
+
+            try mlx.check(mlx.mlx_synchronize(s));
+            const out = try allocEmptyZeroMlx(&out_dims, dt, s);
+            errdefer _ = mlx.mlx_array_free(out);
+            const out_t = try qs.mlx.asTensor(toQsArr(out));
+            const ctx = try qs.mlx.getContext();
+            var cmd = try ctx.beginCommandBuffer(false);
+            defer cmd.release();
+            var enc = try cmd.beginCompute();
+            try qs.ops.embedTake(ctx.dev, &ctx.pipelines, &enc, tb.tensor, ib.tensor, out_t);
+            enc.end();
+            _ = try cmd.commitAndWait();
+            return out;
+        }
+
+        _ = std.c.pthread_mutex_lock(&g_bridge_mu);
+        defer _ = std.c.pthread_mutex_unlock(&g_bridge_mu);
+        const ctx = try getStandaloneContextLocked();
+        const elem_bytes: u64 = if (dt == .bfloat16) 2 else 4;
+        const est_bytes = cmm.arrayNbytes(table) + cmm.arrayNbytes(ids) + @as(u64, @intCast(m * h)) * elem_bytes + (2 * 1024 * 1024);
+        const arena = try getScratchArenaLocked(ctx, @intCast(est_bytes));
+        const mark = arena.mark();
+        defer arena.restore(mark);
+
+        const tt = try uploadToArena(arena, table, s);
+        const it = try uploadToArena(arena, ids, s);
+
+        var step = try qs.llm.Step.begin(ctx, arena);
+        defer step.deinit();
+        const out_t = if (dt == .bfloat16)
+            try step.gather(tt, it)
+        else blk_f32: {
+            const o = try arena.allocTensor(&.{ m, h }, .float32);
+            try qs.ops.embedTake(ctx.dev, &ctx.pipelines, &step.enc, tt, it, o);
+            break :blk_f32 o;
+        };
+        try step.submit();
+        _ = try step.wait();
+
+        return try tensorToNewMlxArray(out_t, dt);
+    }
 } else struct {};
 
 /// Composable Q4-G64 affine linear via Quicksilver `qs.llm.Step.linear` / `qs.ext.llm.quantLinear`.
@@ -1292,6 +1363,16 @@ pub fn rmsNorm(sw: Switch, x: Array, weight: Array, eps: f32, s: Stream) !?Array
     if (!mlx.streamIsGpu(s)) return null;
     if (comptime kit.has_quicksilver) {
         return try QsBridge.rmsNorm(sw, x, weight, eps, s);
+    }
+    return null;
+}
+
+/// Composable axis-0 row gather (`table [V, H]`, `ids [M] i32` -> `[M, H]`) via `qs.ops.embedTake` / `qs.llm.Step.gather`.
+pub fn embedTake(sw: Switch, table: Array, ids: Array, s: Stream) !?Array {
+    if (!active(sw)) return null;
+    if (!mlx.streamIsGpu(s)) return null;
+    if (comptime kit.has_quicksilver) {
+        return try QsBridge.embedTake(sw, table, ids, s);
     }
     return null;
 }
