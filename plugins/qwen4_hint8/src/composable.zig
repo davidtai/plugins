@@ -1063,6 +1063,65 @@ const QsBridge = if (kit.has_quicksilver) struct {
         v_buf.* = new_v;
         return true;
     }
+
+    fn fusedSwiglu(sw: Switch, gate_up: Array, s: Stream) !?Array {
+        if (mlx.mlx_array_dtype(gate_up) != .bfloat16) return null;
+        const sh = mlx.getShape(gate_up);
+        if (sh.len < 2 or sh.len > 3) return null;
+        const two_i = sh[sh.len - 1];
+        if (two_i <= 0 or @rem(two_i, 2) != 0) return null;
+        const inter = @divExact(two_i, 2);
+
+        var out_sh: [3]c_int = .{ 0, 0, 0 };
+        for (sh, 0..) |d, i| out_sh[i] = d;
+        out_sh[sh.len - 1] = inter;
+
+        logEngaged(sw, "qs.ext.llm.fusedSwiglu I={d} ndim={d}", .{ inter, sh.len });
+
+        if (kit.zeroMlxEnabled()) {
+            var gb = try borrowContigZeroMlx(gate_up, s);
+            defer gb.deinit();
+
+            if (qs.mlx.currentSession()) |sess| {
+                const out = try allocEmptyZeroMlx(out_sh[0..sh.len], .bfloat16, s);
+                errdefer _ = mlx.mlx_array_free(out);
+                const out_t = try qs.mlx.asTensor(toQsArr(out));
+                prepareSessionOp(sess, &.{gb.arr}, &.{out});
+                try qs.ext.llm.fusedSwiglu(sess.ctx.dev, &sess.ctx.pipelines, sess.enc, gb.tensor, out_t);
+                return out;
+            }
+
+            try mlx.check(mlx.mlx_synchronize(s));
+            const out = try allocEmptyZeroMlx(out_sh[0..sh.len], .bfloat16, s);
+            errdefer _ = mlx.mlx_array_free(out);
+            const out_t = try qs.mlx.asTensor(toQsArr(out));
+            const ctx = try qs.mlx.getContext();
+            var cmd = try ctx.beginCommandBuffer(false);
+            defer cmd.release();
+            var enc = try cmd.beginCompute();
+            try qs.ext.llm.fusedSwiglu(ctx.dev, &ctx.pipelines, &enc, gb.tensor, out_t);
+            enc.end();
+            _ = try cmd.commitAndWait();
+            return out;
+        }
+
+        _ = std.c.pthread_mutex_lock(&g_bridge_mu);
+        defer _ = std.c.pthread_mutex_unlock(&g_bridge_mu);
+        const ctx = try getStandaloneContextLocked();
+        const est_bytes = cmm.arrayNbytes(gate_up) * 2 + (2 * 1024 * 1024);
+        const arena = try getScratchArenaLocked(ctx, @intCast(est_bytes));
+        const mark = arena.mark();
+        defer arena.restore(mark);
+
+        const gt = try uploadToArena(arena, gate_up, s);
+        var step = try qs.llm.Step.begin(ctx, arena);
+        defer step.deinit();
+        const act_t = try step.gated(gt, .silu);
+        try step.submit();
+        _ = try step.wait();
+
+        return try tensorToNewMlxArray(act_t, .bfloat16);
+    }
 } else struct {};
 
 /// Composable Q4-G64 affine linear via Quicksilver `qs.llm.Step.linear` / `qs.ext.llm.quantLinear`.
@@ -1141,6 +1200,16 @@ pub fn kvAppendPairBf16(
         return try QsBridge.kvAppendPairBf16(sw, k_buf, v_buf, k_src, v_src, step, s);
     }
     return false;
+}
+
+/// Composable fused SwiGLU (`gate_up [..., 2*I]` -> `[..., I]`) via `qs.ext.llm.fusedSwiglu` / `qs.llm.Step.gated(.silu)`.
+pub fn fusedSwiglu(sw: Switch, gate_up: Array, s: Stream) !?Array {
+    if (!active(sw)) return null;
+    if (!mlx.streamIsGpu(s)) return null;
+    if (comptime kit.has_quicksilver) {
+        return try QsBridge.fusedSwiglu(sw, gate_up, s);
+    }
+    return null;
 }
 
 // ── MLX-free unit tests ──────────────────────────────────────────────────────
