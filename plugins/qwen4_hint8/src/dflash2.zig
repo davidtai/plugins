@@ -3411,9 +3411,8 @@ pub const Dflash2State = struct {
                 host_ids = mlx.mlx_array_new_data(blk_ids[0..bs].ptr, &[_]c_int{q_len_c}, 1, .int32);
                 break :blk_hid host_ids;
             };
-            var emb = mlx.mlx_array_new();
+            const emb = try dflashEmbedTake(embed_w, ids_arr, s);
             defer _ = mlx.mlx_array_free(emb);
-            try mlx.check(mlx.mlx_take_axis(&emb, embed_w, ids_arr, 0, s));
             var emb3 = mlx.mlx_array_new();
             defer _ = mlx.mlx_array_free(emb3);
             try mlx.check(mlx.mlx_reshape(&emb3, emb, &[_]c_int{ 1, q_len_c, hidden_c }, 3, s));
@@ -4251,9 +4250,8 @@ pub const Dflash2State = struct {
         const sm_opt: ?Array = if (ctx.has_sm) in_arrs[sm_idx] else null;
 
         var x = blk_emb: {
-            var emb = mlx.mlx_array_new();
+            const emb = try dflashEmbedTake(ctx.embed_w, ids_arr, s);
             defer _ = mlx.mlx_array_free(emb);
-            try mlx.check(mlx.mlx_take_axis(&emb, ctx.embed_w, ids_arr, 0, s));
             var emb3 = mlx.mlx_array_new();
             defer _ = mlx.mlx_array_free(emb3);
             try mlx.check(mlx.mlx_reshape(&emb3, emb, &[_]c_int{ 1, q_len_c, hidden_c }, 3, s));
@@ -5397,9 +5395,8 @@ pub const Dflash2State = struct {
         var x = blk_emb: {
             const ids_arr = mlx.mlx_array_new_data(blk_ids[0 .. b_cnt * bs].ptr, &[_]c_int{tot_q_c}, 1, .int32);
             defer _ = mlx.mlx_array_free(ids_arr);
-            var emb = mlx.mlx_array_new();
+            const emb = try dflashEmbedTake(embed_w, ids_arr, s);
             defer _ = mlx.mlx_array_free(emb);
-            try mlx.check(mlx.mlx_take_axis(&emb, embed_w, ids_arr, 0, s));
             var emb3 = mlx.mlx_array_new();
             defer _ = mlx.mlx_array_free(emb3);
             try mlx.check(mlx.mlx_reshape(&emb3, emb, &[_]c_int{ 1, tot_q_c, hidden_c }, 3, s));
@@ -6187,9 +6184,8 @@ pub const Dflash2State = struct {
             defer _ = cmm.setMultiStreamGroup(prev_ms_grp);
 
             var x = blk_emb: {
-                var emb = mlx.mlx_array_new();
+                const emb = try dflashEmbedTake(ctx.embed_w, blk_ids_arr, s);
                 defer _ = mlx.mlx_array_free(emb);
-                try mlx.check(mlx.mlx_take_axis(&emb, ctx.embed_w, blk_ids_arr, 0, s));
                 var emb3 = mlx.mlx_array_new();
                 defer _ = mlx.mlx_array_free(emb3);
                 try mlx.check(mlx.mlx_reshape(&emb3, emb, &[_]c_int{ 1, tot_q_c, hidden_c }, 3, s));
@@ -14244,6 +14240,18 @@ fn getSwigluKernelAndCfg(
     };
 
     return .{ .kern = kern, .cfg = cfg };
+}
+
+fn dflashEmbedTake(table: Array, ids: Array, s: Stream) !Array {
+    if (try composable.embedTake(.drf11, table, ids, s)) |out| return out;
+    var emb = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(emb);
+    try mlx.check(mlx.mlx_take_axis(&emb, table, ids, 0, s));
+    return emb;
+}
+
+pub fn dflashEmbedTakeForTest(table: Array, ids: Array, s: Stream) !Array {
+    return dflashEmbedTake(table, ids, s);
 }
 
 fn dflashRmsNorm(x: Array, w: Array, eps: f32, s: Stream) !Array {
