@@ -5,6 +5,7 @@ const kit = @import("mlx_serve");
 const abi = kit.abi.plugin;
 
 pub const config = @import("config.zig");
+pub const composable = @import("src/composable.zig");
 pub const env_file = @import("src/env_file.zig");
 pub const precision_line = @import("src/precision_line.zig");
 pub const serve = @import("src/serve.zig");
@@ -64,6 +65,7 @@ pub fn conformanceFixture(a: std.mem.Allocator) !kit.sdk.fixture.Fixture {
 
 comptime {
     _ = config;
+    _ = composable;
     _ = env_file;
     _ = precision_line;
     _ = passes;

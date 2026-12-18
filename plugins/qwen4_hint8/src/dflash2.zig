@@ -17,6 +17,7 @@ const log = kit.log;
 const tnx = @import("turbonax");
 const cfg_mod = @import("../config.zig");
 const cmm = @import("common.zig");
+const composable = @import("composable.zig");
 const h8l = @import("hint8_linear.zig");
 const hc = @import("hc.zig");
 const splash_budget_mod = @import("splash_budget.zig");
@@ -2682,7 +2683,7 @@ pub const Dflash2State = struct {
         defer _ = mlx.mlx_array_free(cat_bf);
         const projected = try matmulContextLinear(cat_bf, &w.fc, s);
         defer _ = mlx.mlx_array_free(projected);
-        const enc = try cmm.rmsNorm(projected, w.hidden_norm, cfg.rms_norm_eps, s);
+        const enc = try dflashRmsNorm(projected, w.hidden_norm, cfg.rms_norm_eps, s);
         defer _ = mlx.mlx_array_free(enc);
 
         const pos_host = try alloc.alloc(i32, m_acc);
@@ -2910,7 +2911,7 @@ pub const Dflash2State = struct {
         defer _ = mlx.mlx_array_free(cat_bf);
         const projected = try matmulContextLinear(cat_bf, &w.fc, s);
         defer _ = mlx.mlx_array_free(projected);
-        const enc = try cmm.rmsNorm(projected, w.hidden_norm, cfg.rms_norm_eps, s);
+        const enc = try dflashRmsNorm(projected, w.hidden_norm, cfg.rms_norm_eps, s);
         defer _ = mlx.mlx_array_free(enc);
 
         const pos_host = try alloc.alloc(i32, m_acc);
@@ -3169,7 +3170,7 @@ pub const Dflash2State = struct {
         defer _ = mlx.mlx_array_free(cat_bf);
         const projected = try matmulContextLinear(cat_bf, &w.fc, s);
         defer _ = mlx.mlx_array_free(projected);
-        const enc = try cmm.rmsNorm(projected, w.hidden_norm, cfg.rms_norm_eps, s);
+        const enc = try dflashRmsNorm(projected, w.hidden_norm, cfg.rms_norm_eps, s);
         defer _ = mlx.mlx_array_free(enc);
 
         const kv_dim: c_int = @intCast(cfg.num_key_value_heads * cfg.head_dim);
@@ -3410,9 +3411,8 @@ pub const Dflash2State = struct {
                 host_ids = mlx.mlx_array_new_data(blk_ids[0..bs].ptr, &[_]c_int{q_len_c}, 1, .int32);
                 break :blk_hid host_ids;
             };
-            var emb = mlx.mlx_array_new();
+            const emb = try dflashEmbedTake(embed_w, ids_arr, s);
             defer _ = mlx.mlx_array_free(emb);
-            try mlx.check(mlx.mlx_take_axis(&emb, embed_w, ids_arr, 0, s));
             var emb3 = mlx.mlx_array_new();
             defer _ = mlx.mlx_array_free(emb3);
             try mlx.check(mlx.mlx_reshape(&emb3, emb, &[_]c_int{ 1, q_len_c, hidden_c }, 3, s));
@@ -3494,7 +3494,7 @@ pub const Dflash2State = struct {
                 normed = pre_normed;
                 pre_normed = .{ .ctx = null };
             } else {
-                normed = try cmm.rmsNorm(x, lw.input_layernorm, cfg.rms_norm_eps, s);
+                normed = try dflashRmsNorm(x, lw.input_layernorm, cfg.rms_norm_eps, s);
             }
             if (do_lp) prof_l0.?.norm_ns += df2Mark(&[_]Array{normed}, &lp_t);
 
@@ -3731,7 +3731,7 @@ pub const Dflash2State = struct {
                 x = h_mid;
                 if (do_lp) prof_l0.?.fa_ns += df2Mark(&[_]Array{x}, &lp_t);
 
-                ff_normed = try cmm.rmsNorm(x, lw.post_attention_layernorm, cfg.rms_norm_eps, s);
+                ff_normed = try dflashRmsNorm(x, lw.post_attention_layernorm, cfg.rms_norm_eps, s);
             }
             var mlp_prep: ?ConvPrep = if (lw.mlp_conv) |*cv| blk_mp: {
                 if (use_fused_conv) {
@@ -3757,7 +3757,7 @@ pub const Dflash2State = struct {
             const gu = try matmulDraftLinear(mlp_in, &lw.gate_up_proj, s);
             defer _ = mlx.mlx_array_free(gu);
             if (do_lp) prof_l0.?.gu_ns += df2Mark(&[_]Array{gu}, &lp_t);
-            const act = if (use_fused_swiglu)
+            const act = if (use_fused_swiglu or composable.active(.drf04))
                 try dflashSwigluFused(gu, s)
             else blk_sw: {
                 const gate = try sliceLastAxis(gu, 0, inter_c, s);
@@ -3814,7 +3814,7 @@ pub const Dflash2State = struct {
             blk_hidden = pre_normed;
             pre_normed = .{ .ctx = null };
         } else {
-            blk_hidden = try cmm.rmsNorm(x, w.norm, cfg.rms_norm_eps, s);
+            blk_hidden = try dflashRmsNorm(x, w.norm, cfg.rms_norm_eps, s);
         }
 
         // 3. Slice draft positions [prefix_len .. prefix_len + eff_drafts) -> [1, eff_drafts, hidden].
@@ -4169,7 +4169,7 @@ pub const Dflash2State = struct {
         }
         if (t_p) |tp| topk_ns.* = df2Mark(&[_]Array{ tk.ids, tk.logprobs }, tp);
 
-        const hp = try h8l.matmul(draft_hidden, &sel.hidden_projection, null, s);
+        const hp = try matmulDflashBf16Small(draft_hidden, &sel.hidden_projection, s);
         defer _ = mlx.mlx_array_free(hp);
         if (t_p) |tp| hp_ns.* = df2Mark(&[_]Array{hp}, tp);
 
@@ -4250,9 +4250,8 @@ pub const Dflash2State = struct {
         const sm_opt: ?Array = if (ctx.has_sm) in_arrs[sm_idx] else null;
 
         var x = blk_emb: {
-            var emb = mlx.mlx_array_new();
+            const emb = try dflashEmbedTake(ctx.embed_w, ids_arr, s);
             defer _ = mlx.mlx_array_free(emb);
-            try mlx.check(mlx.mlx_take_axis(&emb, ctx.embed_w, ids_arr, 0, s));
             var emb3 = mlx.mlx_array_new();
             defer _ = mlx.mlx_array_free(emb3);
             try mlx.check(mlx.mlx_reshape(&emb3, emb, &[_]c_int{ 1, q_len_c, hidden_c }, 3, s));
@@ -4275,7 +4274,7 @@ pub const Dflash2State = struct {
                 normed = pre_normed;
                 pre_normed = .{ .ctx = null };
             } else {
-                normed = try cmm.rmsNorm(x, lw.input_layernorm, cfg.rms_norm_eps, s);
+                normed = try dflashRmsNorm(x, lw.input_layernorm, cfg.rms_norm_eps, s);
             }
 
             var attn_prep: ?ConvPrep = if (lw.attention_conv) |*cv| blk_ap: {
@@ -4373,7 +4372,7 @@ pub const Dflash2State = struct {
                 );
                 _ = mlx.mlx_array_free(x);
                 x = h_mid;
-                ff_normed = try cmm.rmsNorm(x, lw.post_attention_layernorm, cfg.rms_norm_eps, s);
+                ff_normed = try dflashRmsNorm(x, lw.post_attention_layernorm, cfg.rms_norm_eps, s);
             }
 
             var mlp_prep: ?ConvPrep = if (lw.mlp_conv) |*cv| blk_mp: {
@@ -4392,7 +4391,7 @@ pub const Dflash2State = struct {
 
             const gu = try matmulDraftLinear(mlp_in, &lw.gate_up_proj, s);
             defer _ = mlx.mlx_array_free(gu);
-            const act = if (ctx.use_fused_swiglu)
+            const act = if (ctx.use_fused_swiglu or composable.active(.drf04))
                 try dflashSwigluFused(gu, s)
             else blk_sw: {
                 const gate = try sliceLastAxis(gu, 0, inter_c, s);
@@ -4445,7 +4444,7 @@ pub const Dflash2State = struct {
             blk_hidden = pre_normed;
             pre_normed = .{ .ctx = null };
         } else {
-            blk_hidden = try cmm.rmsNorm(x, w.norm, cfg.rms_norm_eps, s);
+            blk_hidden = try dflashRmsNorm(x, w.norm, cfg.rms_norm_eps, s);
         }
 
         var draft_hidden = mlx.mlx_array_new();
@@ -5326,7 +5325,7 @@ pub const Dflash2State = struct {
         }
         const res = try applyFinishConvAndAddBatch(cv_opt, sub_out, prep_opt, x_in, block_len, b_cnt, ksize, group_size, use_fused, s);
         errdefer _ = mlx.mlx_array_free(res);
-        const normed = try cmm.rmsNorm(res, norm_w, eps, s);
+        const normed = try dflashRmsNorm(res, norm_w, eps, s);
         return .{ .res = res, .normed = normed };
     }
 
@@ -5396,9 +5395,8 @@ pub const Dflash2State = struct {
         var x = blk_emb: {
             const ids_arr = mlx.mlx_array_new_data(blk_ids[0 .. b_cnt * bs].ptr, &[_]c_int{tot_q_c}, 1, .int32);
             defer _ = mlx.mlx_array_free(ids_arr);
-            var emb = mlx.mlx_array_new();
+            const emb = try dflashEmbedTake(embed_w, ids_arr, s);
             defer _ = mlx.mlx_array_free(emb);
-            try mlx.check(mlx.mlx_take_axis(&emb, embed_w, ids_arr, 0, s));
             var emb3 = mlx.mlx_array_new();
             defer _ = mlx.mlx_array_free(emb3);
             try mlx.check(mlx.mlx_reshape(&emb3, emb, &[_]c_int{ 1, tot_q_c, hidden_c }, 3, s));
@@ -5524,7 +5522,7 @@ pub const Dflash2State = struct {
                 normed = pre_normed;
                 pre_normed = .{ .ctx = null };
             } else {
-                normed = try cmm.rmsNorm(x, lw.input_layernorm, cfg.rms_norm_eps, s);
+                normed = try dflashRmsNorm(x, lw.input_layernorm, cfg.rms_norm_eps, s);
             }
 
             var attn_prep = try applyConvPrepBatch(
@@ -5773,7 +5771,7 @@ pub const Dflash2State = struct {
                 );
                 _ = mlx.mlx_array_free(x);
                 x = h_mid;
-                ff_normed = try cmm.rmsNorm(x, lw.post_attention_layernorm, cfg.rms_norm_eps, s);
+                ff_normed = try dflashRmsNorm(x, lw.post_attention_layernorm, cfg.rms_norm_eps, s);
             }
             var mlp_prep = try applyConvPrepBatch(
                 if (lw.mlp_conv) |*cv| cv else null,
@@ -5835,7 +5833,7 @@ pub const Dflash2State = struct {
             } else blk_std_mlp: {
                 const gu = try matmulDraftLinear(mlp_in, &lw.gate_up_proj, s);
                 defer _ = mlx.mlx_array_free(gu);
-                const act = if (use_fused_swiglu)
+                const act = if (use_fused_swiglu or composable.active(.drf04))
                     try dflashSwigluFused(gu, s)
                 else blk_sw: {
                     const gate = try sliceLastAxis(gu, 0, inter_c, s);
@@ -5893,7 +5891,7 @@ pub const Dflash2State = struct {
             blk_hidden = pre_normed;
             pre_normed = .{ .ctx = null };
         } else {
-            blk_hidden = try cmm.rmsNorm(x, w.norm, cfg.rms_norm_eps, s);
+            blk_hidden = try dflashRmsNorm(x, w.norm, cfg.rms_norm_eps, s);
         }
         var blk_bqh = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(blk_bqh);
@@ -6186,9 +6184,8 @@ pub const Dflash2State = struct {
             defer _ = cmm.setMultiStreamGroup(prev_ms_grp);
 
             var x = blk_emb: {
-                var emb = mlx.mlx_array_new();
+                const emb = try dflashEmbedTake(ctx.embed_w, blk_ids_arr, s);
                 defer _ = mlx.mlx_array_free(emb);
-                try mlx.check(mlx.mlx_take_axis(&emb, ctx.embed_w, blk_ids_arr, 0, s));
                 var emb3 = mlx.mlx_array_new();
                 defer _ = mlx.mlx_array_free(emb3);
                 try mlx.check(mlx.mlx_reshape(&emb3, emb, &[_]c_int{ 1, tot_q_c, hidden_c }, 3, s));
@@ -6210,7 +6207,7 @@ pub const Dflash2State = struct {
                     normed = pre_normed;
                     pre_normed = .{ .ctx = null };
                 } else {
-                    normed = try cmm.rmsNorm(x, lw.input_layernorm, cfg.rms_norm_eps, s);
+                    normed = try dflashRmsNorm(x, lw.input_layernorm, cfg.rms_norm_eps, s);
                 }
 
                 var attn_prep = try applyConvPrepBatch(
@@ -6305,7 +6302,7 @@ pub const Dflash2State = struct {
                     );
                     _ = mlx.mlx_array_free(x);
                     x = h_mid;
-                    ff_normed = try cmm.rmsNorm(x, lw.post_attention_layernorm, cfg.rms_norm_eps, s);
+                    ff_normed = try dflashRmsNorm(x, lw.post_attention_layernorm, cfg.rms_norm_eps, s);
                 }
 
                 var mlp_prep = try applyConvPrepBatch(
@@ -6369,7 +6366,7 @@ pub const Dflash2State = struct {
                 } else blk_std_mlp: {
                     const gu = try matmulDraftLinear(mlp_in, &lw.gate_up_proj, s);
                     defer _ = mlx.mlx_array_free(gu);
-                    const act = if (ctx.use_fused_swiglu)
+                    const act = if (ctx.use_fused_swiglu or composable.active(.drf04))
                         try dflashSwigluFused(gu, s)
                     else blk_sw: {
                         const gate = try sliceLastAxis(gu, 0, inter_c, s);
@@ -6427,7 +6424,7 @@ pub const Dflash2State = struct {
                 blk_hidden = pre_normed;
                 pre_normed = .{ .ctx = null };
             } else {
-                blk_hidden = try cmm.rmsNorm(x, w.norm, cfg.rms_norm_eps, s);
+                blk_hidden = try dflashRmsNorm(x, w.norm, cfg.rms_norm_eps, s);
             }
             var blk_bqh = mlx.mlx_array_new();
             defer _ = mlx.mlx_array_free(blk_bqh);
@@ -6444,7 +6441,7 @@ pub const Dflash2State = struct {
 
         if (ctx.is_fork) {
             const sel = &w.selector.?;
-            const hp_all = try h8l.matmul(draft_hidden, &sel.hidden_projection, null, s);
+            const hp_all = try matmulDflashBf16Small(draft_hidden, &sel.hidden_projection, s);
             defer _ = mlx.mlx_array_free(hp_all);
             const tk = try extractDraftTopKBatch(cfg, draft_hidden, ctx.lm_head, ctx.q2_draft_head, sm_opt, ctx.eff_drafts, s);
             defer {
@@ -6489,7 +6486,7 @@ pub const Dflash2State = struct {
         }
 
         const sel = &w.selector.?;
-        const hp_all = try h8l.matmul(draft_hidden, &sel.hidden_projection, null, s);
+        const hp_all = try matmulDflashBf16Small(draft_hidden, &sel.hidden_projection, s);
         defer _ = mlx.mlx_array_free(hp_all);
         const tk = try extractDraftTopKBatch(cfg, draft_hidden, ctx.lm_head, ctx.q2_draft_head, sm_opt, ctx.eff_drafts, s);
         defer {
@@ -6990,7 +6987,7 @@ pub const Dflash2State = struct {
         }
 
         const sel = &w.selector.?;
-        const hp_all = try h8l.matmul(draft_hidden, &sel.hidden_projection, null, s);
+        const hp_all = try matmulDflashBf16Small(draft_hidden, &sel.hidden_projection, s);
         defer _ = mlx.mlx_array_free(hp_all);
         const tk = try extractDraftTopKBatch(cfg, draft_hidden, lm_head, q2_draft_head, suppress_masks[0], eff_drafts, s);
         defer {
@@ -7060,7 +7057,7 @@ pub const Dflash2State = struct {
         defer _ = mlx.mlx_array_free(draft_hidden);
 
         const sel = &w.selector.?;
-        const hp_all = try h8l.matmul(draft_hidden, &sel.hidden_projection, null, s);
+        const hp_all = try matmulDflashBf16Small(draft_hidden, &sel.hidden_projection, s);
         defer _ = mlx.mlx_array_free(hp_all);
         const tk = try extractDraftTopKBatch(cfg, draft_hidden, lm_head, q2_draft_head, suppress_masks[0], eff_drafts, s);
         defer {
@@ -7191,7 +7188,7 @@ pub const Dflash2State = struct {
         }
 
         const sel = &w.selector.?;
-        const hp_all = try h8l.matmul(draft_hidden, &sel.hidden_projection, null, s);
+        const hp_all = try matmulDflashBf16Small(draft_hidden, &sel.hidden_projection, s);
         defer _ = mlx.mlx_array_free(hp_all);
         const rank: c_int = mlx.getShape(hp_all)[2];
 
@@ -8110,7 +8107,7 @@ pub const Dflash2State = struct {
             const sel = &w.selector.?;
             const sel_k_req: u32 = @min(@as(u32, @intCast(df2CardSelTopK(@as(usize, cfg.selector_top_k)))), cfg.vocab_size);
             const use_tm_sel = trueMassEnabled() or use_card_tm;
-            const hp_all = try h8l.matmul(draft_hidden, &sel.hidden_projection, null, s);
+            const hp_all = try matmulDflashBf16Small(draft_hidden, &sel.hidden_projection, s);
             defer _ = mlx.mlx_array_free(hp_all);
             const rank: c_int = mlx.getShape(hp_all)[2];
 
@@ -8580,17 +8577,52 @@ fn matmulQ4RowInv(x: Array, lw: *const LinearWeight, max_m: i64, s: Stream) !Arr
             }
         }
     }
+    if (lw.* == .q4) return h8l.q4MatmulDirect(x, &lw.q4, s);
     return try h8l.matmul(x, lw, null, s);
+}
+
+fn matmulDflashBf16Small(x: Array, lw: *const LinearWeight, s: Stream) !Array {
+    if (lw.* == .bf16) {
+        if (try composable.bf16LinearNn(.drf02, x, lw.bf16, s)) |out| return out;
+    }
+    if (lw.* == .q4) return h8l.q4MatmulDirect(x, &lw.q4, s);
+    return h8l.matmul(x, lw, null, s);
+}
+
+pub fn matmulDflashBf16SmallForTest(x: Array, lw: *const LinearWeight, s: Stream) !Array {
+    return matmulDflashBf16Small(x, lw, s);
 }
 
 fn matmulContextLinear(x: Array, lw: *const LinearWeight, s: Stream) !Array {
     if (q4RowInvEnabled()) return matmulQ4RowInv(x, lw, 64, s);
+    if (lw.* == .q4 and lw.q4.bits == 4 and lw.q4.group_size == 64) {
+        if (try composable.q4G64Linear(.drf01, x, lw.q4.w, lw.q4.scales, lw.q4.biases, s)) |out| return out;
+    }
+    if (lw.* == .bf16) {
+        if (try composable.bf16LinearNn(.drf02, x, lw.bf16, s)) |out| return out;
+    }
+    if (lw.* == .q4) return h8l.q4MatmulDirect(x, &lw.q4, s);
     return h8l.matmul(x, lw, null, s);
 }
 
 fn matmulDraftLinear(x: Array, lw: *const LinearWeight, s: Stream) !Array {
     if (q4RowInvDraftEnabled()) return matmulQ4RowInv(x, lw, 16, s);
+    if (lw.* == .q4 and lw.q4.bits == 4 and lw.q4.group_size == 64) {
+        if (try composable.q4G64Linear(.drf01, x, lw.q4.w, lw.q4.scales, lw.q4.biases, s)) |out| return out;
+    }
+    if (lw.* == .bf16) {
+        if (try composable.bf16LinearNn(.drf02, x, lw.bf16, s)) |out| return out;
+    }
+    if (lw.* == .q4) return h8l.q4MatmulDirect(x, &lw.q4, s);
     return h8l.matmul(x, lw, null, s);
+}
+
+pub fn matmulDflashDraftForTest(x: Array, lw: *const LinearWeight, s: Stream) !Array {
+    return matmulDraftLinear(x, lw, s);
+}
+
+pub fn matmulDflashContextForTest(x: Array, lw: *const LinearWeight, s: Stream) !Array {
+    return matmulContextLinear(x, lw, s);
 }
 
 /// The context K/V rows for `caps` (`[1, M, hidden]` per target layer, already trimmed to the window): `fc` and
@@ -8612,7 +8644,7 @@ pub fn contextKvRows(w: *const Dflash2Weights, caps: []const Array, rope_first_p
     defer _ = mlx.mlx_array_free(cat_bf);
     const projected = try matmulContextLinear(cat_bf, &w.fc, s);
     defer _ = mlx.mlx_array_free(projected);
-    const enc = try cmm.rmsNorm(projected, w.hidden_norm, cfg.rms_norm_eps, s);
+    const enc = try dflashRmsNorm(projected, w.hidden_norm, cfg.rms_norm_eps, s);
     defer _ = mlx.mlx_array_free(enc);
     const dt = mlx.mlx_array_dtype(enc);
 
@@ -8800,7 +8832,7 @@ pub fn normAndRopeHeads(
         _ = mlx.mlx_array_free(maybe_normed);
     };
     if (norm_w_opt) |nw| {
-        maybe_normed = try cmm.rmsNorm(reshaped, nw, eps, s);
+        maybe_normed = try dflashRmsNorm(reshaped, nw, eps, s);
         normed_owned = true;
     }
 
@@ -9192,7 +9224,7 @@ fn convPrepare(
     const h_dim = nsh[2];
     const groups = @divExact(h_dim, @as(c_int, @intCast(group_size)));
 
-    const dyn_flat = try h8l.matmul(normed, &conv.kernel_projection, null, s);
+    const dyn_flat = try matmulDflashBf16Small(normed, &conv.kernel_projection, s);
     defer _ = mlx.mlx_array_free(dyn_flat);
     var dyn = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(dyn);
@@ -9404,7 +9436,7 @@ fn convPrepareV2Batch(
     s: Stream,
 ) !?ConvPrep {
     if (!mlx.streamIsGpu(s)) return null;
-    const dyn_flat = try h8l.matmul(normed, &conv.kernel_projection, null, s);
+    const dyn_flat = try matmulDflashBf16Small(normed, &conv.kernel_projection, s);
     errdefer _ = mlx.mlx_array_free(dyn_flat);
     const hidden_out = (try dynConvV2FusedBatch(normed, dyn_flat, conv.base_kernel, normed, 0, ksize, group_size, block_len, s)) orelse {
         _ = mlx.mlx_array_free(dyn_flat);
@@ -9434,7 +9466,7 @@ fn convPrepareV2(
     s: Stream,
 ) !?ConvPrep {
     if (!mlx.streamIsGpu(s)) return null;
-    const dyn_flat = try h8l.matmul(normed, &conv.kernel_projection, null, s);
+    const dyn_flat = try matmulDflashBf16Small(normed, &conv.kernel_projection, s);
     errdefer _ = mlx.mlx_array_free(dyn_flat);
     const hidden_out = (try dynConvV2Fused(normed, dyn_flat, conv.base_kernel, normed, 0, ksize, group_size, s)) orelse {
         _ = mlx.mlx_array_free(dyn_flat);
@@ -9783,7 +9815,7 @@ fn applyFinishConvAddAndNorm(
     }
     const res = try applyFinishConvAndAdd(cv_opt, sub_out, prep_opt, x_in, ksize, group_size, use_fused, s);
     errdefer _ = mlx.mlx_array_free(res);
-    const normed = try cmm.rmsNorm(res, norm_w, eps, s);
+    const normed = try dflashRmsNorm(res, norm_w, eps, s);
     return .{ .res = res, .normed = normed };
 }
 
@@ -14243,8 +14275,30 @@ fn getSwigluKernelAndCfg(
     return .{ .kern = kern, .cfg = cfg };
 }
 
+fn dflashEmbedTake(table: Array, ids: Array, s: Stream) !Array {
+    if (try composable.embedTake(.drf11, table, ids, s)) |out| return out;
+    var emb = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(emb);
+    try mlx.check(mlx.mlx_take_axis(&emb, table, ids, 0, s));
+    return emb;
+}
+
+pub fn dflashEmbedTakeForTest(table: Array, ids: Array, s: Stream) !Array {
+    return dflashEmbedTake(table, ids, s);
+}
+
+fn dflashRmsNorm(x: Array, w: Array, eps: f32, s: Stream) !Array {
+    if (try composable.rmsNorm(.drf10, x, w, eps, s)) |out| return out;
+    return cmm.rmsNorm(x, w, eps, s);
+}
+
+pub fn dflashRmsNormForTest(x: Array, w: Array, eps: f32, s: Stream) !Array {
+    return dflashRmsNorm(x, w, eps, s);
+}
+
 pub fn dflashSwigluFused(gu: Array, s: Stream) !Array {
     if (!mlx.streamIsGpu(s)) return error.GpuStreamRequired;
+    if (try composable.fusedSwiglu(.drf04, gu, s)) |out| return out;
     const sh = mlx.getShape(gu);
     const inter = @divExact(sh[2], 2);
     const dt = mlx.mlx_array_dtype(gu);
@@ -16035,7 +16089,7 @@ fn selectDraftTokensFromTopK(
 ) !void {
     if (k == 0 or k > 64) return error.InvalidDflash2SelectorTopK;
 
-    const hp = try h8l.matmul(draft_hidden, &sel.hidden_projection, null, s);
+    const hp = try matmulDflashBf16Small(draft_hidden, &sel.hidden_projection, s);
     defer _ = mlx.mlx_array_free(hp);
 
     var cands_flat = mlx.mlx_array_new();

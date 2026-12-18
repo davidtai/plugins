@@ -7,6 +7,7 @@ const mlx = kit.mlx;
 const log = kit.log;
 const tnx = @import("turbonax");
 const cmm = @import("common.zig");
+const composable = @import("composable.zig");
 
 pub const Array = mlx.mlx_array;
 pub const Stream = mlx.mlx_stream;
@@ -951,7 +952,7 @@ pub const ActCache = struct {
     }
 };
 
-fn q4Matmul(x: Array, qw: *const Q4AffineWeight, s: Stream) !Array {
+pub fn q4MatmulDirect(x: Array, qw: *const Q4AffineWeight, s: Stream) !Array {
     var y = mlx.mlx_array_new();
     errdefer _ = mlx.mlx_array_free(y);
     try mlx.check(mlx.mlx_quantized_matmul(
@@ -967,6 +968,15 @@ fn q4Matmul(x: Array, qw: *const Q4AffineWeight, s: Stream) !Array {
         s,
     ));
     return y;
+}
+
+fn q4Matmul(x: Array, qw: *const Q4AffineWeight, s: Stream) !Array {
+    if (qw.bits == 4 and qw.group_size == 64) {
+        if (try composable.q4G64Linear(.mtp01, x, qw.w, qw.scales, qw.biases, s)) |y| {
+            return y;
+        }
+    }
+    return q4MatmulDirect(x, qw, s);
 }
 
 fn q4MatmulTyped(x: Array, qw: *const Q4AffineWeight, out_dt: mlx.mlx_dtype, s: Stream) !Array {
