@@ -3,9 +3,11 @@
 //! Every switch defaults to `0` (hand-rolled kernel) until a paired A/B on qualification hardware
 //! proves the Quicksilver composable kernel is at least as fast on Qwen4 shapes. Checking a switch
 //! on the hot path is a single relaxed atomic load and bit test (and folds to `false` at comptime
-//! when built without `-Dquicksilver=<path>`).
+//! when built without `-Dquicksilver=<path>`, and returns `false` in serving unless
+//! `MLX_SERVE_QWEN4_ZERO_MLX=1`).
 
 const std = @import("std");
+const builtin = @import("builtin");
 const kit = @import("mlx_serve");
 const mlx = kit.mlx;
 const log = kit.log;
@@ -61,12 +63,21 @@ pub const Switch = enum(u6) {
 
 const INIT_BIT: u64 = @as(u64, 1) << 63;
 
-/// Cached effective bitmask: bit 63 = env initialized; bits 0..N = effective switch state.
+comptime {
+    // Bit 63 is reserved for INIT_BIT in the u64 effective mask.
+    for (Switch.all) |sw| {
+        std.debug.assert(@intFromEnum(sw) < 63);
+    }
+}
+
+/// Cached effective bitmask: bit 63 = env initialized; bits 0..62 = effective switch state.
 var g_effective: std.atomic.Value(u64) = .init(0);
 var g_env_bits: std.atomic.Value(u64) = .init(0);
 var g_ovr_mask: std.atomic.Value(u64) = .init(0);
 var g_ovr_val: std.atomic.Value(u64) = .init(0);
 var g_logged_bits: std.atomic.Value(u64) = .init(0);
+var g_session_skip_logged: std.atomic.Value(bool) = .init(false);
+var g_engage_counts: [Switch.all.len]std.atomic.Value(u64) = @splat(.init(0));
 var g_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER;
 
 pub const ParseBoolResult = enum { off, on, invalid };
@@ -135,11 +146,23 @@ pub inline fn isEnabled(sw: Switch) bool {
     return (effectiveMask() & sw.bit()) != 0;
 }
 
-/// Fast hot-path gate: folds to `false` at comptime without `-Dquicksilver`, and costs a single
-/// atomic load + bit test when built with Quicksilver.
+/// Fast hot-path gate: folds to `false` at comptime without `-Dquicksilver`. In serving builds
+/// (`!builtin.is_test`), composable switches engage only when `MLX_SERVE_QWEN4_ZERO_MLX=1` so the
+/// stock-MLX profile never pays a host-roundtrip bridge.
 pub inline fn active(sw: Switch) bool {
     if (comptime !kit.has_quicksilver) return false;
+    if (comptime !builtin.is_test) {
+        if (!kit.zeroMlxEnabled()) return false;
+    }
     return (effectiveMask() & sw.bit()) != 0;
+}
+
+/// Returns whether Quicksilver is currently executing in MLX-exact math order.
+pub fn isMlxMathOrder() bool {
+    if (comptime kit.has_quicksilver) {
+        return kit.qs.types.isMlxMathOrder();
+    }
+    return true;
 }
 
 /// Returns whether any composable switch is currently enabled.
@@ -174,7 +197,12 @@ pub fn formatActiveSummary(buf: []u8) []const u8 {
             }
         }
     }
-    const suffix = if (kit.has_quicksilver) "] quicksilver=yes" else "] quicksilver=no";
+    const suffix = if (!kit.has_quicksilver)
+        "] quicksilver=no (ignored)"
+    else if (kit.zeroMlxEnabled())
+        "] quicksilver=yes zero_mlx=yes"
+    else
+        "] quicksilver=yes zero_mlx=no (ignored in serving)";
     if (pos + suffix.len <= buf.len) {
         @memcpy(buf[pos .. pos + suffix.len], suffix);
         pos += suffix.len;
@@ -192,11 +220,31 @@ pub fn logActive() void {
     log.info("[qwen4_hint8] composable: {s}\n", .{summary});
 }
 
-/// Logs the first engagement of `sw` (at most once per process until reset in tests).
-pub fn logEngaged(sw: Switch, comptime fmt: []const u8, args: anytype) void {
+/// Records an actual composable dispatch for `sw` and logs its first engagement once per process.
+fn recordEngaged(sw: Switch, comptime fmt: []const u8, args: anytype) void {
+    _ = g_engage_counts[@intFromEnum(sw)].fetchAdd(1, .monotonic);
     const b = sw.bit();
     if ((g_logged_bits.fetchOr(b, .monotonic) & b) != 0) return;
     log.info("[qwen4_hint8] composable engaged {s}: " ++ fmt ++ "\n", .{sw.label()} ++ args);
+}
+
+fn noteActiveSessionRefusal(sw: Switch) void {
+    if (!g_session_skip_logged.swap(true, .monotonic)) {
+        log.info(
+            "[qwen4_hint8] composable {s}: skipping inside ActiveSession (awaits public Quicksilver external-op session API)\n",
+            .{sw.label()},
+        );
+    }
+}
+
+/// Returns how many times the Quicksilver composable path for `sw` actually executed since reset.
+pub fn engageCountForTest(sw: Switch) u64 {
+    return g_engage_counts[@intFromEnum(sw)].load(.monotonic);
+}
+
+/// Resets per-switch engagement counters (for test assertions).
+pub fn resetEngageCountsForTest() void {
+    for (&g_engage_counts) |*c| c.store(0, .monotonic);
 }
 
 /// Override a single switch in tests without mutating process environment variables.
@@ -225,7 +273,7 @@ pub fn setOverrideForTest(sw: Switch, val: ?bool) ?bool {
     return prev;
 }
 
-/// Clears all test overrides and resets first-engagement log latches.
+/// Clears all test overrides, resets first-engagement log latches, and zeroes engagement counters.
 pub fn clearAllOverridesForTest() void {
     _ = std.c.pthread_mutex_lock(&g_mu);
     defer _ = std.c.pthread_mutex_unlock(&g_mu);
@@ -233,6 +281,8 @@ pub fn clearAllOverridesForTest() void {
     const env_bits = if ((cur & INIT_BIT) != 0) g_env_bits.load(.monotonic) else readEnvBitsLocked();
     _ = publishEffectiveLocked(env_bits, 0, 0);
     g_logged_bits.store(0, .monotonic);
+    g_session_skip_logged.store(false, .monotonic);
+    resetEngageCountsForTest();
 }
 
 /// Forces re-reading process environment variables on the next query (preserving active overrides).
@@ -315,7 +365,9 @@ const QsBridge = if (kit.has_quicksilver) struct {
         };
     }
 
+    /// Test-only host-roundtrip uploader for Stock-MLX gpu-test parity comparisons.
     fn uploadToArena(arena: *qs.Arena, arr: Array, s: Stream) !Tensor {
+        comptime std.debug.assert(builtin.is_test);
         var cont = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(cont);
         try mlx.check(mlx.mlx_contiguous(&cont, arr, false, s));
@@ -337,94 +389,13 @@ const QsBridge = if (kit.has_quicksilver) struct {
     }
 
     fn tensorToNewMlxArray(t: Tensor, dt: mlx.mlx_dtype) !Array {
+        comptime std.debug.assert(builtin.is_test);
         var sh: [qs.types.MAX_DIMS]c_int = @splat(0);
         for (0..t.ndim) |i| sh[i] = @intCast(t.shape[i]);
         const ptr = t.host_ptr orelse return error.ComposableArenaHostNull;
         const out = mlx.mlx_array_new_data(ptr, &sh, @intCast(t.ndim), dt);
         if (out.ctx == null) return error.OutOfMemory;
         return out;
-    }
-
-    fn retainInSessionIfNeeded(sess: *qs.mlx.ActiveSession, arrs: []const Array, is_write: bool) void {
-        const ep = sess.epoch;
-        for (arrs) |a| {
-            const raw_ptr = a.ctx orelse continue;
-            const box: *qs.mlx.ArrayBox = @ptrCast(@alignCast(raw_ptr));
-            var root = box;
-            while (true) {
-                switch (root.storage) {
-                    .view_of => |p| root = p,
-                    else => break,
-                }
-            }
-            if (ep != 0) {
-                if (is_write) {
-                    _ = root.write_epochs[0].fetchMax(ep, .acq_rel);
-                } else {
-                    _ = root.use_epochs[0].fetchMax(ep, .acq_rel);
-                }
-            }
-            if (sess.record_only) {
-                if (sess.capture_retained) |ret_list| {
-                    if (box.tensor.patch_id == null) {
-                        switch (root.storage) {
-                            .tiny_const, .pooled_buf, .owned_buf => {
-                                var exists = false;
-                                for (ret_list.items) |existing| {
-                                    if (existing == root) {
-                                        exists = true;
-                                        break;
-                                    }
-                                }
-                                if (!exists) {
-                                    _ = root.refcount.fetchAdd(1, .monotonic);
-                                    ret_list.append(sess.capture_allocator, root) catch {
-                                        _ = root.refcount.fetchSub(1, .acq_rel);
-                                        sess.non_recordable = true;
-                                        return;
-                                    };
-                                }
-                            },
-                            .managed_payload => {
-                                sess.capture_saw_managed_read = true;
-                                if (is_write) sess.capture_saw_managed_write = true;
-                            },
-                            .empty, .arena_ref, .view_of => {},
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    fn prepareSessionOp(sess: *qs.mlx.ActiveSession, inputs: []const Array, outputs: []const Array) void {
-        retainInSessionIfNeeded(sess, inputs, false);
-        retainInSessionIfNeeded(sess, outputs, true);
-        if (sess.barrier_tracker) |bt| {
-            if (bt.enabled) {
-                var in_boxes: [16]*qs.mlx.ArrayBox = undefined;
-                var in_n: usize = 0;
-                for (inputs) |a| {
-                    if (a.ctx) |p| {
-                        if (in_n < in_boxes.len) {
-                            in_boxes[in_n] = @ptrCast(@alignCast(p));
-                            in_n += 1;
-                        }
-                    }
-                }
-                var out_boxes: [8]*qs.mlx.ArrayBox = undefined;
-                var out_n: usize = 0;
-                for (outputs) |a| {
-                    if (a.ctx) |p| {
-                        if (out_n < out_boxes.len) {
-                            out_boxes[out_n] = @ptrCast(@alignCast(p));
-                            out_n += 1;
-                        }
-                    }
-                }
-                bt.prepareOp(sess.enc, in_boxes[0..in_n], out_boxes[0..out_n], 0);
-            }
-        }
     }
 
     const ContigBorrow = struct {
@@ -437,15 +408,21 @@ const QsBridge = if (kit.has_quicksilver) struct {
         }
     };
 
-    fn borrowContigZeroMlx(arr: Array, s: Stream) !ContigBorrow {
+    /// Borrows a GPU-resident row-contiguous tensor in Zero-MLX mode. If the input is non-contiguous
+    /// or not yet GPU-resident (`mtl_buf == null`), materializes a contiguous GPU copy via `mlx_copy`.
+    fn borrowContigZeroMlx(arr: Array, s: Stream) !?ContigBorrow {
         const t0 = try qs.mlx.asTensor(toQsArr(arr));
-        if (t0.isRowContiguous()) {
+        if (t0.isRowContiguous() and t0.mtl_buf != null) {
             return .{ .arr = arr, .owned = false, .tensor = t0 };
         }
         var c = mlx.mlx_array_new();
         errdefer _ = mlx.mlx_array_free(c);
-        try mlx.check(mlx.mlx_contiguous(&c, arr, false, s));
+        try mlx.check(mlx.mlx_copy(&c, arr, s));
         const tc = try qs.mlx.asTensor(toQsArr(c));
+        if (tc.mtl_buf == null or !tc.isRowContiguous()) {
+            _ = mlx.mlx_array_free(c);
+            return null;
+        }
         return .{ .arr = c, .owned = true, .tensor = tc };
     }
 
@@ -471,16 +448,18 @@ const QsBridge = if (kit.has_quicksilver) struct {
         for (x_sh, 0..) |d, i| out_sh[i] = d;
         out_sh[x_sh.len - 1] = n;
 
-        logEngaged(sw, "qs.llm.linear(q4_g64_affine) N={d} K={d}", .{ n, k });
-
         if (kit.zeroMlxEnabled()) {
-            var xb = try borrowContigZeroMlx(x, s);
+            if (qs.mlx.currentSession() != null) {
+                noteActiveSessionRefusal(sw);
+                return null;
+            }
+            var xb = (try borrowContigZeroMlx(x, s)) orelse return null;
             defer xb.deinit();
-            var wb = try borrowContigZeroMlx(w, s);
+            var wb = (try borrowContigZeroMlx(w, s)) orelse return null;
             defer wb.deinit();
-            var sb = try borrowContigZeroMlx(scales, s);
+            var sb = (try borrowContigZeroMlx(scales, s)) orelse return null;
             defer sb.deinit();
-            var bb = try borrowContigZeroMlx(biases, s);
+            var bb = (try borrowContigZeroMlx(biases, s)) orelse return null;
             defer bb.deinit();
 
             const x_2d = if (xb.tensor.ndim == 3)
@@ -493,62 +472,15 @@ const QsBridge = if (kit.has_quicksilver) struct {
                 .scales = sb.tensor,
                 .biases = bb.tensor,
             };
-
             const m_rows: u32 = @intCast(x_2d.shape[0]);
             const n_u32: u32 = @intCast(n);
             const k_u32: u32 = @intCast(k);
 
-            if (qs.mlx.currentSession()) |sess| {
-                const out = try allocEmptyZeroMlx(out_sh[0..x_sh.len], .bfloat16, s);
-                errdefer _ = mlx.mlx_array_free(out);
-                const out_t = try qs.mlx.asTensor(toQsArr(out));
-                const out_2d = if (out_t.ndim == 3)
-                    try out_t.reshape(&.{ out_t.shape[0] * out_t.shape[1], out_t.shape[2] })
-                else
-                    out_t;
-                const sc_bytes = qs.mlx_nax_qmm.scratchBytesNeeded(
-                    sess.ctx.dev,
-                    m_rows,
-                    n_u32,
-                    k_u32,
-                    4,
-                    x_2d.byte_offset,
-                    wb.tensor.byte_offset,
-                    sb.tensor.byte_offset,
-                );
-                var sc_arr: Array = .{ .ctx = null };
-                defer cmm.freeArr(&sc_arr);
-                var sc_t: ?Tensor = null;
-                if (sc_bytes > 0) {
-                    const sc_len: c_int = std.math.cast(c_int, sc_bytes) orelse return error.InvalidShape;
-                    sc_arr = try allocEmptyZeroMlx(&.{sc_len}, .uint8, s);
-                    sc_t = try qs.mlx.asTensor(toQsArr(sc_arr));
-                    prepareSessionOp(sess, &.{ xb.arr, wb.arr, sb.arr, bb.arr }, &.{ out, sc_arr });
-                } else {
-                    prepareSessionOp(sess, &.{ xb.arr, wb.arr, sb.arr, bb.arr }, &.{out});
-                }
-                if (sc_t != null) {
-                    try qs.ops.q4G64GemmWithScratch(
-                        sess.ctx.dev,
-                        &sess.ctx.pipelines,
-                        sess.enc,
-                        x_2d,
-                        wb.tensor,
-                        sb.tensor,
-                        bb.tensor,
-                        out_2d,
-                        sc_t,
-                    );
-                } else {
-                    try qs.ext.llm.quantLinear(sess.ctx.dev, &sess.ctx.pipelines, sess.enc, x_2d, qw, out_2d);
-                }
-                return out;
-            }
-
-            try mlx.check(mlx.mlx_synchronize(s));
+            try qs.mlx.syncAll();
             const out = try allocEmptyZeroMlx(out_sh[0..x_sh.len], .bfloat16, s);
             errdefer _ = mlx.mlx_array_free(out);
             const out_t = try qs.mlx.asTensor(toQsArr(out));
+            if (out_t.mtl_buf == null) return null;
             const out_2d = if (out_t.ndim == 3)
                 try out_t.reshape(&.{ out_t.shape[0] * out_t.shape[1], out_t.shape[2] })
             else
@@ -572,6 +504,7 @@ const QsBridge = if (kit.has_quicksilver) struct {
                 sc_arr = try allocEmptyZeroMlx(&.{sc_len}, .uint8, s);
                 sc_t = try qs.mlx.asTensor(toQsArr(sc_arr));
             }
+            recordEngaged(sw, "qs.ops.q4G64GemmWithScratch N={d} K={d}", .{ n, k });
             var cmd = try ctx.beginCommandBuffer(false);
             defer cmd.release();
             var enc = try cmd.beginCompute();
@@ -585,7 +518,9 @@ const QsBridge = if (kit.has_quicksilver) struct {
             return out;
         }
 
-        // Non-Zero-MLX mode (e.g. Stock MLX gpu-test comparing hand kernel vs Quicksilver composable kernel).
+        if (comptime !builtin.is_test) return null;
+
+        // Test-only Stock MLX bridge for synthetic kernel parity tests.
         _ = std.c.pthread_mutex_lock(&g_bridge_mu);
         defer _ = std.c.pthread_mutex_unlock(&g_bridge_mu);
         const ctx = try getStandaloneContextLocked();
@@ -613,6 +548,7 @@ const QsBridge = if (kit.has_quicksilver) struct {
             st.byte_offset,
         );
 
+        recordEngaged(sw, "qs.ops.q4G64GemmWithScratch N={d} K={d}", .{ n, k });
         var step = try qs.llm.Step.begin(ctx, arena);
         defer step.deinit();
         const y_2d = if (sc_bytes > 0) blk_sc: {
@@ -644,6 +580,11 @@ const QsBridge = if (kit.has_quicksilver) struct {
         dn_b: Array,
         s: Stream,
     ) !?Array {
+        // The composed routed MoE fuses F32 SwiGLU and F32 weighted combine, dropping two BF16
+        // rounding points present in the MLX gather_qmm -> swiglu -> gather_qmm -> mul -> sum chain.
+        // Under MLX math order, refuse and keep the bit-exact MLX hand chain.
+        if (qs.types.isMlxMathOrder()) return null;
+
         if (mlx.mlx_array_dtype(gu_w) != .uint32 or mlx.mlx_array_dtype(dn_w) != .uint32) return null;
         if (mlx.mlx_array_dtype(gu_s) != .bfloat16 or mlx.mlx_array_dtype(gu_b) != .bfloat16) return null;
         if (mlx.mlx_array_dtype(dn_s) != .bfloat16 or mlx.mlx_array_dtype(dn_b) != .bfloat16) return null;
@@ -685,67 +626,45 @@ const QsBridge = if (kit.has_quicksilver) struct {
             break :blk_s scores_f32_owned;
         };
 
-        logEngaged(sw, "qs.llm groupedLinear+gated+combine(q4_g64_affine) M={d} E={d} topk={d} K={d} I={d}", .{ m, gu_sh[0], topk, k, inter });
-
         if (kit.zeroMlxEnabled()) {
-            var xb = try borrowContigZeroMlx(x_bf, s);
+            if (qs.mlx.currentSession() != null) {
+                noteActiveSessionRefusal(sw);
+                return null;
+            }
+            var xb = (try borrowContigZeroMlx(x_bf, s)) orelse return null;
             defer xb.deinit();
-            var ib = try borrowContigZeroMlx(ids_i32, s);
+            var ib = (try borrowContigZeroMlx(ids_i32, s)) orelse return null;
             defer ib.deinit();
-            var scb = try borrowContigZeroMlx(scores_f32, s);
+            var scb = (try borrowContigZeroMlx(scores_f32, s)) orelse return null;
             defer scb.deinit();
-            var guwb = try borrowContigZeroMlx(gu_w, s);
+            var guwb = (try borrowContigZeroMlx(gu_w, s)) orelse return null;
             defer guwb.deinit();
-            var gusb = try borrowContigZeroMlx(gu_s, s);
+            var gusb = (try borrowContigZeroMlx(gu_s, s)) orelse return null;
             defer gusb.deinit();
-            var gubb = try borrowContigZeroMlx(gu_b, s);
+            var gubb = (try borrowContigZeroMlx(gu_b, s)) orelse return null;
             defer gubb.deinit();
-            var dnwb = try borrowContigZeroMlx(dn_w, s);
+            var dnwb = (try borrowContigZeroMlx(dn_w, s)) orelse return null;
             defer dnwb.deinit();
-            var dnsb = try borrowContigZeroMlx(dn_s, s);
+            var dnsb = (try borrowContigZeroMlx(dn_s, s)) orelse return null;
             defer dnsb.deinit();
-            var dnbb = try borrowContigZeroMlx(dn_b, s);
+            var dnbb = (try borrowContigZeroMlx(dn_b, s)) orelse return null;
             defer dnbb.deinit();
 
             const gu_bank: qs.llm.Weight = .{ .format = .q4_g64_affine, .weight = guwb.tensor, .scales = gusb.tensor, .biases = gubb.tensor };
             const dn_bank: qs.llm.Weight = .{ .format = .q4_g64_affine, .weight = dnwb.tensor, .scales = dnsb.tensor, .biases = dnbb.tensor };
 
-            if (qs.mlx.currentSession()) |sess| {
-                const gu_arr = try allocEmptyZeroMlx(&.{ m, topk, two_inter }, .bfloat16, s);
-                defer _ = mlx.mlx_array_free(gu_arr);
-                const act_arr = try allocEmptyZeroMlx(&.{ m, topk, inter }, .bfloat16, s);
-                defer _ = mlx.mlx_array_free(act_arr);
-                const dn_arr = try allocEmptyZeroMlx(&.{ m, topk, k }, .bfloat16, s);
-                defer _ = mlx.mlx_array_free(dn_arr);
-                const out_arr = try allocEmptyZeroMlx(&.{ m, k }, .bfloat16, s);
-                errdefer _ = mlx.mlx_array_free(out_arr);
-
-                const gu_t = try qs.mlx.asTensor(toQsArr(gu_arr));
-                const act_t = try qs.mlx.asTensor(toQsArr(act_arr));
-                const dn_t = try qs.mlx.asTensor(toQsArr(dn_arr));
-                const out_t = try qs.mlx.asTensor(toQsArr(out_arr));
-
-                prepareSessionOp(sess, &.{ xb.arr, ib.arr, guwb.arr, gusb.arr, gubb.arr }, &.{gu_arr});
-                try qs.ext.llm.dispatchGrouped(sess.ctx.dev, &sess.ctx.pipelines, sess.enc, xb.tensor, gu_bank, ib.tensor, gu_t);
-                prepareSessionOp(sess, &.{gu_arr}, &.{act_arr});
-                try qs.ext.llm.fusedSwiglu(sess.ctx.dev, &sess.ctx.pipelines, sess.enc, gu_t, act_t);
-                prepareSessionOp(sess, &.{ act_arr, ib.arr, dnwb.arr, dnsb.arr, dnbb.arr }, &.{dn_arr});
-                try qs.ext.llm.dispatchGrouped(sess.ctx.dev, &sess.ctx.pipelines, sess.enc, act_t, dn_bank, ib.tensor, dn_t);
-                prepareSessionOp(sess, &.{ dn_arr, scb.arr }, &.{out_arr});
-                try qs.ext.llm.dispatchCombine(sess.ctx.dev, &sess.ctx.pipelines, sess.enc, dn_t, scb.tensor, out_t);
-                return out_arr;
-            }
-
-            try mlx.check(mlx.mlx_synchronize(s));
+            try qs.mlx.syncAll();
             const out_arr = try allocEmptyZeroMlx(&.{ m, k }, .bfloat16, s);
             errdefer _ = mlx.mlx_array_free(out_arr);
             const out_t = try qs.mlx.asTensor(toQsArr(out_arr));
+            if (out_t.mtl_buf == null) return null;
 
             _ = std.c.pthread_mutex_lock(&g_bridge_mu);
             defer _ = std.c.pthread_mutex_unlock(&g_bridge_mu);
             const ctx = try qs.mlx.getContext();
             const scratch_need: usize = @as(usize, @intCast(m * topk)) * @as(usize, @intCast(two_inter + inter + k)) * 2 + (2 * 1024 * 1024);
             const arena = try getScratchArenaLocked(ctx, scratch_need);
+            recordEngaged(sw, "qs.llm groupedLinear+gated+combine(q4_g64_affine) M={d} E={d} topk={d} K={d} I={d}", .{ m, gu_sh[0], topk, k, inter });
             var step = try qs.llm.Step.begin(ctx, arena);
             defer step.deinit();
             const gu_t = try step.groupedLinear(xb.tensor, gu_bank, ib.tensor);
@@ -758,7 +677,9 @@ const QsBridge = if (kit.has_quicksilver) struct {
             return out_arr;
         }
 
-        // Non-Zero-MLX mode (Stock MLX gpu-test comparing hand kernel vs Quicksilver composable qs.llm.Step).
+        if (comptime !builtin.is_test) return null;
+
+        // Test-only Stock MLX bridge for synthetic kernel parity tests.
         _ = std.c.pthread_mutex_lock(&g_bridge_mu);
         defer _ = std.c.pthread_mutex_unlock(&g_bridge_mu);
         const ctx = try getStandaloneContextLocked();
@@ -789,6 +710,7 @@ const QsBridge = if (kit.has_quicksilver) struct {
             .biases = try uploadToArena(arena, dn_b, s),
         };
 
+        recordEngaged(sw, "qs.llm groupedLinear+gated+combine(q4_g64_affine) M={d} E={d} topk={d} K={d} I={d}", .{ m, gu_sh[0], topk, k, inter });
         var step = try qs.llm.Step.begin(ctx, arena);
         defer step.deinit();
         const gu_t = try step.groupedLinear(xt, gu_bank, idst);
@@ -814,12 +736,14 @@ const QsBridge = if (kit.has_quicksilver) struct {
         for (x_sh, 0..) |d, i| out_sh[i] = d;
         out_sh[x_sh.len - 1] = n;
 
-        logEngaged(sw, "qs.llm.linear(bf16_nn) N={d} K={d}", .{ n, k });
-
         if (kit.zeroMlxEnabled()) {
-            var xb = try borrowContigZeroMlx(x, s);
+            if (qs.mlx.currentSession() != null) {
+                noteActiveSessionRefusal(sw);
+                return null;
+            }
+            var xb = (try borrowContigZeroMlx(x, s)) orelse return null;
             defer xb.deinit();
-            var wb = try borrowContigZeroMlx(w_kn, s);
+            var wb = (try borrowContigZeroMlx(w_kn, s)) orelse return null;
             defer wb.deinit();
 
             const x_2d = if (xb.tensor.ndim == 3)
@@ -827,43 +751,65 @@ const QsBridge = if (kit.has_quicksilver) struct {
             else
                 xb.tensor;
             const qw: qs.llm.Weight = .{ .format = .bf16_nn, .weight = wb.tensor };
+            const m_u32: u32 = @intCast(x_2d.shape[0]);
+            const n_u32: u32 = @intCast(n);
+            const k_u32: u32 = @intCast(k);
 
-            if (qs.mlx.currentSession()) |sess| {
-                const out = try allocEmptyZeroMlx(out_sh[0..x_sh.len], .bfloat16, s);
-                errdefer _ = mlx.mlx_array_free(out);
-                const out_t = try qs.mlx.asTensor(toQsArr(out));
-                const out_2d = if (out_t.ndim == 3)
-                    try out_t.reshape(&.{ out_t.shape[0] * out_t.shape[1], out_t.shape[2] })
-                else
-                    out_t;
-                prepareSessionOp(sess, &.{ xb.arr, wb.arr }, &.{out});
-                try qs.ext.llm.quantLinear(sess.ctx.dev, &sess.ctx.pipelines, sess.enc, x_2d, qw, out_2d);
-                return out;
-            }
-
-            try mlx.check(mlx.mlx_synchronize(s));
+            try qs.mlx.syncAll();
             const out = try allocEmptyZeroMlx(out_sh[0..x_sh.len], .bfloat16, s);
             errdefer _ = mlx.mlx_array_free(out);
             const out_t = try qs.mlx.asTensor(toQsArr(out));
+            if (out_t.mtl_buf == null) return null;
             const out_2d = if (out_t.ndim == 3)
                 try out_t.reshape(&.{ out_t.shape[0] * out_t.shape[1], out_t.shape[2] })
             else
                 out_t;
             const ctx = try qs.mlx.getContext();
+
+            // Match MLX Steel NAX split-K reduction order for M >= 2 when split-K scratch is needed.
+            const splitk_elems: usize = if (ctx.dev.info.supportsNax() and m_u32 >= 2 and n_u32 >= 2)
+                qs.mlx_nax_gemm.splitKScratchElemsFor(m_u32, n_u32, k_u32, false)
+            else
+                0;
+            var sc_arr: Array = .{ .ctx = null };
+            defer cmm.freeArr(&sc_arr);
+            var sc_t: ?Tensor = null;
+            if (splitk_elems > 0) {
+                const sc_len: c_int = std.math.cast(c_int, splitk_elems) orelse return error.InvalidShape;
+                sc_arr = try allocEmptyZeroMlx(&.{sc_len}, .float32, s);
+                sc_t = try qs.mlx.asTensor(toQsArr(sc_arr));
+            }
+
+            recordEngaged(sw, "qs.llm.linear(bf16_nn) M={d} N={d} K={d} splitk={d}", .{ m_u32, n, k, splitk_elems });
             var cmd = try ctx.beginCommandBuffer(false);
             defer cmd.release();
             var enc = try cmd.beginCompute();
-            try qs.ext.llm.quantLinear(ctx.dev, &ctx.pipelines, &enc, x_2d, qw, out_2d);
+            if (sc_t != null) {
+                try qs.mlx_nax_gemm.bf16GemmMlxNax(ctx.dev, &ctx.pipelines, &enc, x_2d, wb.tensor, out_2d, sc_t, false);
+            } else {
+                try qs.ext.llm.quantLinear(ctx.dev, &ctx.pipelines, &enc, x_2d, qw, out_2d);
+            }
             enc.end();
             _ = try cmd.commitAndWait();
             return out;
         }
 
+        if (comptime !builtin.is_test) return null;
+
+        // Test-only Stock MLX bridge for synthetic kernel parity tests.
         _ = std.c.pthread_mutex_lock(&g_bridge_mu);
         defer _ = std.c.pthread_mutex_unlock(&g_bridge_mu);
         const ctx = try getStandaloneContextLocked();
         const m_rows_u64: u64 = @intCast(if (x_sh.len == 3) x_sh[0] * x_sh[1] else x_sh[0]);
-        const est_bytes = cmm.arrayNbytes(x) + cmm.arrayNbytes(w_kn) + m_rows_u64 * @as(u64, @intCast(n)) * 4 + (4 * 1024 * 1024);
+        const m_u32: u32 = @intCast(m_rows_u64);
+        const n_u32: u32 = @intCast(n);
+        const k_u32: u32 = @intCast(k);
+        const splitk_elems: usize = if (ctx.dev.info.supportsNax() and m_u32 >= 2 and n_u32 >= 2)
+            qs.mlx_nax_gemm.splitKScratchElemsFor(m_u32, n_u32, k_u32, false)
+        else
+            0;
+        const est_bytes = cmm.arrayNbytes(x) + cmm.arrayNbytes(w_kn) + m_rows_u64 * @as(u64, @intCast(n)) * 4 +
+            @as(u64, splitk_elems) * 4 + (4 * 1024 * 1024);
         const arena = try getScratchArenaLocked(ctx, @intCast(est_bytes));
         const mark = arena.mark();
         defer arena.restore(mark);
@@ -873,9 +819,15 @@ const QsBridge = if (kit.has_quicksilver) struct {
         const x_2d = if (xt.ndim == 3) try xt.reshape(&.{ xt.shape[0] * xt.shape[1], xt.shape[2] }) else xt;
         const qw: qs.llm.Weight = .{ .format = .bf16_nn, .weight = wt };
 
+        recordEngaged(sw, "qs.llm.linear(bf16_nn) M={d} N={d} K={d} splitk={d}", .{ m_u32, n, k, splitk_elems });
         var step = try qs.llm.Step.begin(ctx, arena);
         defer step.deinit();
-        const y_2d = try step.linear(x_2d, qw);
+        const y_2d = if (splitk_elems > 0) blk_sk: {
+            const sc_t = try arena.allocTensor(&.{@intCast(splitk_elems)}, .float32);
+            const y_t = try arena.allocTensor(&.{ x_2d.shape[0], @intCast(n) }, .bfloat16);
+            try qs.mlx_nax_gemm.bf16GemmMlxNax(ctx.dev, &ctx.pipelines, &step.enc, x_2d, wt, y_t, sc_t, false);
+            break :blk_sk y_t;
+        } else try step.linear(x_2d, qw);
         try step.submit();
         _ = try step.wait();
 
@@ -910,32 +862,24 @@ const QsBridge = if (kit.has_quicksilver) struct {
         };
         const out_dims = [_]c_int{ m, k };
 
-        logEngaged(sw, "qs.ext.llm.moeRouteTopK M={d} E={d} K={d}", .{ m, e, k });
-
         if (kit.zeroMlxEnabled()) {
-            var lb = try borrowContigZeroMlx(logits_bf, s);
+            if (qs.mlx.currentSession() != null) {
+                noteActiveSessionRefusal(sw);
+                return null;
+            }
+            var lb = (try borrowContigZeroMlx(logits_bf, s)) orelse return null;
             defer lb.deinit();
 
-            if (qs.mlx.currentSession()) |sess| {
-                const ids_arr = try allocEmptyZeroMlx(&out_dims, .int32, s);
-                errdefer _ = mlx.mlx_array_free(ids_arr);
-                const w_arr = try allocEmptyZeroMlx(&out_dims, out_dt, s);
-                errdefer _ = mlx.mlx_array_free(w_arr);
-                const ids_t = try qs.mlx.asTensor(toQsArr(ids_arr));
-                const w_t = try qs.mlx.asTensor(toQsArr(w_arr));
-                prepareSessionOp(sess, &.{lb.arr}, &.{ ids_arr, w_arr });
-                try qs.ext.llm.moeRouteTopK(sess.ctx.dev, &sess.ctx.pipelines, sess.enc, lb.tensor, null, ids_t, w_t, cfg);
-                return .{ .inds = ids_arr, .scores = w_arr };
-            }
-
-            try mlx.check(mlx.mlx_synchronize(s));
+            try qs.mlx.syncAll();
             const ids_arr = try allocEmptyZeroMlx(&out_dims, .int32, s);
             errdefer _ = mlx.mlx_array_free(ids_arr);
             const w_arr = try allocEmptyZeroMlx(&out_dims, out_dt, s);
             errdefer _ = mlx.mlx_array_free(w_arr);
             const ids_t = try qs.mlx.asTensor(toQsArr(ids_arr));
             const w_t = try qs.mlx.asTensor(toQsArr(w_arr));
+            if (ids_t.mtl_buf == null or w_t.mtl_buf == null) return null;
             const ctx = try qs.mlx.getContext();
+            recordEngaged(sw, "qs.ext.llm.moeRouteTopK M={d} E={d} K={d}", .{ m, e, k });
             var cmd = try ctx.beginCommandBuffer(false);
             defer cmd.release();
             var enc = try cmd.beginCompute();
@@ -945,6 +889,9 @@ const QsBridge = if (kit.has_quicksilver) struct {
             return .{ .inds = ids_arr, .scores = w_arr };
         }
 
+        if (comptime !builtin.is_test) return null;
+
+        // Test-only Stock MLX bridge for synthetic kernel parity tests.
         _ = std.c.pthread_mutex_lock(&g_bridge_mu);
         defer _ = std.c.pthread_mutex_unlock(&g_bridge_mu);
         const ctx = try getStandaloneContextLocked();
@@ -958,6 +905,7 @@ const QsBridge = if (kit.has_quicksilver) struct {
         const ids_t = try arena.allocTensor(&.{ m, k }, .int32);
         const w_t = try arena.allocTensor(&.{ m, k }, q_out_dt);
 
+        recordEngaged(sw, "qs.ext.llm.moeRouteTopK M={d} E={d} K={d}", .{ m, e, k });
         var step = try qs.llm.Step.begin(ctx, arena);
         defer step.deinit();
         try qs.ext.llm.moeRouteTopK(ctx.dev, &ctx.pipelines, &step.enc, lt, null, ids_t, w_t, cfg);
@@ -995,37 +943,35 @@ const QsBridge = if (kit.has_quicksilver) struct {
         const cap_u32 = std.math.cast(u32, kd_sh[2]) orelse return false;
         if (step_u32 > cap_u32 or add_u32 > cap_u32 - step_u32) return false;
 
-        logEngaged(sw, "qs.ops.kvAppendPairBf16 HKV={d} D={d} S={d}", .{ ks_sh[1], ks_sh[3], ks_sh[2] });
-
         if (kit.zeroMlxEnabled()) {
+            if (qs.mlx.currentSession() != null) {
+                noteActiveSessionRefusal(sw);
+                return false;
+            }
             const kd_t = try qs.mlx.asTensor(toQsArr(k_buf.*));
             const vd_t = try qs.mlx.asTensor(toQsArr(v_buf.*));
+            if (kd_t.mtl_buf == null or vd_t.mtl_buf == null) return false;
             if (kd_t.strides[3] != 1 or vd_t.strides[3] != 1) return false;
             if (kd_t.strides[0] < 0 or kd_t.strides[1] < 0 or kd_t.strides[2] < 0) return false;
             if (vd_t.strides[0] < 0 or vd_t.strides[1] < 0 or vd_t.strides[2] < 0) return false;
 
             const ks_t0 = try qs.mlx.asTensor(toQsArr(k_src));
-            var ksb: ContigBorrow = if (ks_t0.strides[3] == 1 and ks_t0.strides[0] >= 0 and ks_t0.strides[1] >= 0 and ks_t0.strides[2] >= 0)
+            var ksb: ContigBorrow = if (ks_t0.mtl_buf != null and ks_t0.strides[3] == 1 and ks_t0.strides[0] >= 0 and ks_t0.strides[1] >= 0 and ks_t0.strides[2] >= 0)
                 .{ .arr = k_src, .owned = false, .tensor = ks_t0 }
             else
-                try borrowContigZeroMlx(k_src, s);
+                (try borrowContigZeroMlx(k_src, s)) orelse return false;
             defer ksb.deinit();
 
             const vs_t0 = try qs.mlx.asTensor(toQsArr(v_src));
-            var vsb: ContigBorrow = if (vs_t0.strides[3] == 1 and vs_t0.strides[0] >= 0 and vs_t0.strides[1] >= 0 and vs_t0.strides[2] >= 0)
+            var vsb: ContigBorrow = if (vs_t0.mtl_buf != null and vs_t0.strides[3] == 1 and vs_t0.strides[0] >= 0 and vs_t0.strides[1] >= 0 and vs_t0.strides[2] >= 0)
                 .{ .arr = v_src, .owned = false, .tensor = vs_t0 }
             else
-                try borrowContigZeroMlx(v_src, s);
+                (try borrowContigZeroMlx(v_src, s)) orelse return false;
             defer vsb.deinit();
 
-            if (qs.mlx.currentSession()) |sess| {
-                prepareSessionOp(sess, &.{ ksb.arr, vsb.arr }, &.{ k_buf.*, v_buf.* });
-                try qs.ops.kvAppendPairBf16(sess.ctx.dev, &sess.ctx.pipelines, sess.enc, ksb.tensor, vsb.tensor, kd_t, vd_t, step_u32);
-                return true;
-            }
-
-            try mlx.check(mlx.mlx_synchronize(s));
+            try qs.mlx.syncAll();
             const ctx = try qs.mlx.getContext();
+            recordEngaged(sw, "qs.ops.kvAppendPairBf16 HKV={d} D={d} S={d}", .{ ks_sh[1], ks_sh[3], ks_sh[2] });
             var cmd = try ctx.beginCommandBuffer(false);
             defer cmd.release();
             var enc = try cmd.beginCompute();
@@ -1035,6 +981,9 @@ const QsBridge = if (kit.has_quicksilver) struct {
             return true;
         }
 
+        if (comptime !builtin.is_test) return false;
+
+        // Test-only Stock MLX bridge for synthetic kernel parity tests.
         _ = std.c.pthread_mutex_lock(&g_bridge_mu);
         defer _ = std.c.pthread_mutex_unlock(&g_bridge_mu);
         const ctx = try getStandaloneContextLocked();
@@ -1048,6 +997,7 @@ const QsBridge = if (kit.has_quicksilver) struct {
         const ks_t = try uploadToArena(arena, k_src, s);
         const vs_t = try uploadToArena(arena, v_src, s);
 
+        recordEngaged(sw, "qs.ops.kvAppendPairBf16 HKV={d} D={d} S={d}", .{ ks_sh[1], ks_sh[3], ks_sh[2] });
         var step_enc = try qs.llm.Step.begin(ctx, arena);
         defer step_enc.deinit();
         try qs.ops.kvAppendPairBf16(ctx.dev, &ctx.pipelines, &step_enc.enc, ks_t, vs_t, kd_t, vd_t, step_u32);
@@ -1076,26 +1026,21 @@ const QsBridge = if (kit.has_quicksilver) struct {
         for (sh, 0..) |d, i| out_sh[i] = d;
         out_sh[sh.len - 1] = inter;
 
-        logEngaged(sw, "qs.ext.llm.fusedSwiglu I={d} ndim={d}", .{ inter, sh.len });
-
         if (kit.zeroMlxEnabled()) {
-            var gb = try borrowContigZeroMlx(gate_up, s);
+            if (qs.mlx.currentSession() != null) {
+                noteActiveSessionRefusal(sw);
+                return null;
+            }
+            var gb = (try borrowContigZeroMlx(gate_up, s)) orelse return null;
             defer gb.deinit();
 
-            if (qs.mlx.currentSession()) |sess| {
-                const out = try allocEmptyZeroMlx(out_sh[0..sh.len], .bfloat16, s);
-                errdefer _ = mlx.mlx_array_free(out);
-                const out_t = try qs.mlx.asTensor(toQsArr(out));
-                prepareSessionOp(sess, &.{gb.arr}, &.{out});
-                try qs.ext.llm.fusedSwiglu(sess.ctx.dev, &sess.ctx.pipelines, sess.enc, gb.tensor, out_t);
-                return out;
-            }
-
-            try mlx.check(mlx.mlx_synchronize(s));
+            try qs.mlx.syncAll();
             const out = try allocEmptyZeroMlx(out_sh[0..sh.len], .bfloat16, s);
             errdefer _ = mlx.mlx_array_free(out);
             const out_t = try qs.mlx.asTensor(toQsArr(out));
+            if (out_t.mtl_buf == null) return null;
             const ctx = try qs.mlx.getContext();
+            recordEngaged(sw, "qs.ext.llm.fusedSwiglu I={d} ndim={d}", .{ inter, sh.len });
             var cmd = try ctx.beginCommandBuffer(false);
             defer cmd.release();
             var enc = try cmd.beginCompute();
@@ -1105,6 +1050,9 @@ const QsBridge = if (kit.has_quicksilver) struct {
             return out;
         }
 
+        if (comptime !builtin.is_test) return null;
+
+        // Test-only Stock MLX bridge for synthetic kernel parity tests.
         _ = std.c.pthread_mutex_lock(&g_bridge_mu);
         defer _ = std.c.pthread_mutex_unlock(&g_bridge_mu);
         const ctx = try getStandaloneContextLocked();
@@ -1114,6 +1062,7 @@ const QsBridge = if (kit.has_quicksilver) struct {
         defer arena.restore(mark);
 
         const gt = try uploadToArena(arena, gate_up, s);
+        recordEngaged(sw, "qs.ext.llm.fusedSwiglu I={d} ndim={d}", .{ inter, sh.len });
         var step = try qs.llm.Step.begin(ctx, arena);
         defer step.deinit();
         const act_t = try step.gated(gt, .silu);
@@ -1132,36 +1081,27 @@ const QsBridge = if (kit.has_quicksilver) struct {
         const h = sh[sh.len - 1];
         if (h <= 0) return null;
 
-        logEngaged(sw, "qs.ops.rmsNorm H={d} ndim={d}", .{ h, sh.len });
-
         if (kit.zeroMlxEnabled()) {
-            var xb = try borrowContigZeroMlx(x, s);
+            if (qs.mlx.currentSession() != null) {
+                noteActiveSessionRefusal(sw);
+                return null;
+            }
+            var xb = (try borrowContigZeroMlx(x, s)) orelse return null;
             defer xb.deinit();
             var wb: ContigBorrow = .{ .arr = .{ .ctx = null }, .owned = false, .tensor = .{} };
             defer wb.deinit();
             const wt_opt: ?Tensor = if (weight.ctx != null) blk_w: {
-                wb = try borrowContigZeroMlx(weight, s);
+                wb = (try borrowContigZeroMlx(weight, s)) orelse return null;
                 break :blk_w wb.tensor;
             } else null;
 
-            if (qs.mlx.currentSession()) |sess| {
-                const out = try allocEmptyZeroMlx(sh, dt, s);
-                errdefer _ = mlx.mlx_array_free(out);
-                const out_t = try qs.mlx.asTensor(toQsArr(out));
-                if (weight.ctx != null) {
-                    prepareSessionOp(sess, &.{ xb.arr, wb.arr }, &.{out});
-                } else {
-                    prepareSessionOp(sess, &.{xb.arr}, &.{out});
-                }
-                try qs.ops.rmsNorm(sess.ctx.dev, &sess.ctx.pipelines, sess.enc, xb.tensor, wt_opt, out_t, eps);
-                return out;
-            }
-
-            try mlx.check(mlx.mlx_synchronize(s));
+            try qs.mlx.syncAll();
             const out = try allocEmptyZeroMlx(sh, dt, s);
             errdefer _ = mlx.mlx_array_free(out);
             const out_t = try qs.mlx.asTensor(toQsArr(out));
+            if (out_t.mtl_buf == null) return null;
             const ctx = try qs.mlx.getContext();
+            recordEngaged(sw, "qs.ops.rmsNorm H={d} ndim={d}", .{ h, sh.len });
             var cmd = try ctx.beginCommandBuffer(false);
             defer cmd.release();
             var enc = try cmd.beginCompute();
@@ -1171,6 +1111,9 @@ const QsBridge = if (kit.has_quicksilver) struct {
             return out;
         }
 
+        if (comptime !builtin.is_test) return null;
+
+        // Test-only Stock MLX bridge for synthetic kernel parity tests.
         _ = std.c.pthread_mutex_lock(&g_bridge_mu);
         defer _ = std.c.pthread_mutex_unlock(&g_bridge_mu);
         const ctx = try getStandaloneContextLocked();
@@ -1182,6 +1125,7 @@ const QsBridge = if (kit.has_quicksilver) struct {
         const xt = try uploadToArena(arena, x, s);
         const wt_opt: ?Tensor = if (weight.ctx != null) try uploadToArena(arena, weight, s) else null;
 
+        recordEngaged(sw, "qs.ops.rmsNorm H={d} ndim={d}", .{ h, sh.len });
         var step = try qs.llm.Step.begin(ctx, arena);
         defer step.deinit();
         const out_t = if (dt == .bfloat16)
@@ -1210,28 +1154,24 @@ const QsBridge = if (kit.has_quicksilver) struct {
         if (v <= 0 or h <= 0 or m <= 0) return null;
 
         const out_dims = [_]c_int{ m, h };
-        logEngaged(sw, "qs.ops.embedTake V={d} H={d} M={d}", .{ v, h, m });
 
         if (kit.zeroMlxEnabled()) {
-            var tb = try borrowContigZeroMlx(table, s);
+            if (qs.mlx.currentSession() != null) {
+                noteActiveSessionRefusal(sw);
+                return null;
+            }
+            var tb = (try borrowContigZeroMlx(table, s)) orelse return null;
             defer tb.deinit();
-            var ib = try borrowContigZeroMlx(ids, s);
+            var ib = (try borrowContigZeroMlx(ids, s)) orelse return null;
             defer ib.deinit();
 
-            if (qs.mlx.currentSession()) |sess| {
-                const out = try allocEmptyZeroMlx(&out_dims, dt, s);
-                errdefer _ = mlx.mlx_array_free(out);
-                const out_t = try qs.mlx.asTensor(toQsArr(out));
-                prepareSessionOp(sess, &.{ tb.arr, ib.arr }, &.{out});
-                try qs.ops.embedTake(sess.ctx.dev, &sess.ctx.pipelines, sess.enc, tb.tensor, ib.tensor, out_t);
-                return out;
-            }
-
-            try mlx.check(mlx.mlx_synchronize(s));
+            try qs.mlx.syncAll();
             const out = try allocEmptyZeroMlx(&out_dims, dt, s);
             errdefer _ = mlx.mlx_array_free(out);
             const out_t = try qs.mlx.asTensor(toQsArr(out));
+            if (out_t.mtl_buf == null) return null;
             const ctx = try qs.mlx.getContext();
+            recordEngaged(sw, "qs.ops.embedTake V={d} H={d} M={d}", .{ v, h, m });
             var cmd = try ctx.beginCommandBuffer(false);
             defer cmd.release();
             var enc = try cmd.beginCompute();
@@ -1241,6 +1181,9 @@ const QsBridge = if (kit.has_quicksilver) struct {
             return out;
         }
 
+        if (comptime !builtin.is_test) return null;
+
+        // Test-only Stock MLX bridge for synthetic kernel parity tests.
         _ = std.c.pthread_mutex_lock(&g_bridge_mu);
         defer _ = std.c.pthread_mutex_unlock(&g_bridge_mu);
         const ctx = try getStandaloneContextLocked();
@@ -1253,6 +1196,7 @@ const QsBridge = if (kit.has_quicksilver) struct {
         const tt = try uploadToArena(arena, table, s);
         const it = try uploadToArena(arena, ids, s);
 
+        recordEngaged(sw, "qs.ops.embedTake V={d} H={d} M={d}", .{ v, h, m });
         var step = try qs.llm.Step.begin(ctx, arena);
         defer step.deinit();
         const out_t = if (dt == .bfloat16)
@@ -1269,8 +1213,8 @@ const QsBridge = if (kit.has_quicksilver) struct {
     }
 } else struct {};
 
-/// Composable Q4-G64 affine linear via Quicksilver `qs.llm.Step.linear` / `qs.ext.llm.quantLinear`.
-/// Returns `null` when `sw` is disabled, Quicksilver is not compiled in, or the shape/dtype is ineligible.
+/// Composable Q4-G64 affine linear via Quicksilver `qs.ops.q4G64GemmWithScratch` / `qs.llm.Step.linear`.
+/// Returns `null` when `sw` is disabled, Quicksilver is not compiled in, or the call is ineligible.
 pub fn q4G64Linear(sw: Switch, x: Array, w: Array, scales: Array, biases: Array, s: Stream) !?Array {
     if (!active(sw)) return null;
     if (!mlx.streamIsGpu(s)) return null;
@@ -1281,7 +1225,7 @@ pub fn q4G64Linear(sw: Switch, x: Array, w: Array, scales: Array, biases: Array,
 }
 
 /// Composable Q4-G64 routed MoE via Quicksilver `qs.llm.Step` (`groupedLinear -> gated -> groupedLinear -> combine`).
-/// Returns `null` when `sw` is disabled, Quicksilver is not compiled in, or the shape/dtype is ineligible.
+/// Refuses (returns `null`) under MLX math order because the fused F32 SwiGLU and combine drop BF16 rounding points.
 pub fn routedQ4G64Moe(
     sw: Switch,
     x_2d: Array,
@@ -1308,7 +1252,8 @@ pub const RouteTopKResult = struct {
     scores: Array,
 };
 
-/// Composable BF16 dense linear (`x @ w_kn`, `w_kn` pre-transposed `[K, N]`) via `qs.llm.Step.linear(.bf16_nn)`.
+/// Composable BF16 dense linear (`x @ w_kn`, `w_kn` pre-transposed `[K, N]`) via `qs.mlx_nax_gemm.bf16GemmMlxNax`
+/// (with split-K scratch when required) / `qs.llm.Step.linear(.bf16_nn)`.
 pub fn bf16LinearNn(sw: Switch, x: Array, w_kn: Array, s: Stream) !?Array {
     if (!active(sw)) return null;
     if (!mlx.streamIsGpu(s)) return null;
@@ -1396,6 +1341,7 @@ test "qwen4_hint8: composable switches default off and parse valid/invalid value
     clearAllOverridesForTest();
     defer clearAllOverridesForTest();
     for (Switch.all) |sw| {
+        try testing.expectEqual(@as(u64, 0), engageCountForTest(sw));
         if (std.c.getenv(sw.envName().ptr) == null) {
             try testing.expect(!isEnabled(sw));
         }
@@ -1418,10 +1364,12 @@ test "qwen4_hint8: composable test overrides isolate per switch and format load 
     try testing.expect(anyEnabled());
 
     _ = setOverrideForTest(.drf04, true);
-    const expected = if (kit.has_quicksilver)
-        "active=[MTP-01,DRF-04] quicksilver=yes"
+    const expected = if (!kit.has_quicksilver)
+        "active=[MTP-01,DRF-04] quicksilver=no (ignored)"
+    else if (kit.zeroMlxEnabled())
+        "active=[MTP-01,DRF-04] quicksilver=yes zero_mlx=yes"
     else
-        "active=[MTP-01,DRF-04] quicksilver=no";
+        "active=[MTP-01,DRF-04] quicksilver=yes zero_mlx=no (ignored in serving)";
     try testing.expectEqualStrings(expected, formatActiveSummary(&buf));
 
     _ = setOverrideForTest(.mtp01, prev);

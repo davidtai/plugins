@@ -24,6 +24,7 @@ const mlx = kit.mlx;
 const log = kit.log;
 const tnx = @import("turbonax");
 const cmm = @import("common.zig");
+const composable = @import("composable.zig");
 const h8l = @import("hint8_linear.zig");
 const dflash2 = @import("dflash2.zig");
 
@@ -517,11 +518,19 @@ fn matmulQ4RowInv(x: Array, lw: *const h8l.LinearWeight, max_m: i64, s: Stream) 
             }
         }
     }
+    if (lw.* == .q4) return h8l.q4MatmulDirect(x, &lw.q4, s);
     return try h8l.matmul(x, lw, null, s);
 }
 
 fn matmulContextLinear(x: Array, lw: *const h8l.LinearWeight, s: Stream) !Array {
     if (dflash2.q4RowInvEnabled()) return matmulQ4RowInv(x, lw, 64, s);
+    if (lw.* == .q4 and lw.q4.bits == 4 and lw.q4.group_size == 64) {
+        if (try composable.q4G64Linear(.drf01, x, lw.q4.w, lw.q4.scales, lw.q4.biases, s)) |out| return out;
+    }
+    if (lw.* == .bf16) {
+        if (try composable.bf16LinearNn(.drf02, x, lw.bf16, s)) |out| return out;
+    }
+    if (lw.* == .q4) return h8l.q4MatmulDirect(x, &lw.q4, s);
     return h8l.matmul(x, lw, null, s);
 }
 
