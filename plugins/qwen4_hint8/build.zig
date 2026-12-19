@@ -144,15 +144,37 @@ const QuicksilverModules = struct {
     bridge_mod: *std.Build.Module,
 };
 
-const qs_precompiled_metal_shaders = [_][]const u8{
-    "src/metal/qs_ops.metal",
-    "src/metal/qs_elem_ops.metal",
-    "src/metal/qs_llm.metal",
-    "src/metal/qs_nax_ops.metal",
-    "src/metal/qs_mlx_nax_qmm.metal",
-    "src/metal/qs_mlx_nax_sdpa.metal",
-    "src/metal/qs_mlx_nax_gemm_thin.metal",
-};
+fn createQsMetalUnitsModule(
+    b: *std.Build,
+    qs_root: std.Build.LazyPath,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+    kg_hdr_mod: *std.Build.Module,
+    kg_llm_mod: *std.Build.Module,
+) *std.Build.Module {
+    const kg_smoke_msl = b.createModule(.{
+        .root_source_file = qs_root.path(b, "packages/groups/common/smoke_msl.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "quickgroup_common_header", .module = kg_hdr_mod }},
+    });
+    const kg_formats_msl = b.createModule(.{
+        .root_source_file = qs_root.path(b, "packages/groups/formats/msl.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "quickgroup_common_header", .module = kg_hdr_mod }},
+    });
+    return b.createModule(.{
+        .root_source_file = qs_root.path(b, "src/metal_units.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "quickgroup_llm", .module = kg_llm_mod },
+            .{ .name = "quickgroup_common_smoke_msl", .module = kg_smoke_msl },
+            .{ .name = "quickgroup_formats_msl", .module = kg_formats_msl },
+        },
+    });
+}
 
 fn attachPrecompiledMetallibs(
     b: *std.Build,
@@ -163,13 +185,37 @@ fn attachPrecompiledMetallibs(
     precompile_metal: bool,
 ) void {
     if (precompile_metal and target.result.os.tag == .macos) {
-        const cmd = b.addSystemCommand(&.{"bash"});
-        cmd.setName("precompile-metallibs");
-        cmd.addFileArg(qs_root.path(b, "scripts/precompile_metallibs.sh"));
-        const out_dir = cmd.addOutputDirectoryArg2("precompiled_metallibs", .{});
-        for (qs_precompiled_metal_shaders) |rel_path| {
-            cmd.addFileArg(qs_root.path(b, rel_path));
-        }
+        const host = b.graph.host;
+        const kg_hdr_host = b.createModule(.{
+            .root_source_file = qs_root.path(b, "packages/groups/common/header.zig"),
+            .target = host,
+            .optimize = .ReleaseFast,
+        });
+        const kg_llm_host = b.createModule(.{
+            .root_source_file = qs_root.path(b, "packages/groups/llm/root.zig"),
+            .target = host,
+            .optimize = .ReleaseFast,
+            .imports = &.{.{ .name = "quickgroup_common_header", .module = kg_hdr_host }},
+        });
+        const metal_units_host = createQsMetalUnitsModule(b, qs_root, host, .ReleaseFast, kg_hdr_host, kg_llm_host);
+        const aot_exe = b.addExecutable(.{
+            .name = "qs-aot",
+            .root_module = b.createModule(.{
+                .root_source_file = qs_root.path(b, "scripts/qs_aot.zig"),
+                .target = host,
+                .optimize = .ReleaseFast,
+                .imports = &.{.{ .name = "metal_units", .module = metal_units_host }},
+            }),
+        });
+        const run_aot = b.addRunArtifact(aot_exe);
+        run_aot.setName("precompile-metallibs");
+        const out_dir = run_aot.addOutputDirectoryArg("precompiled_metallibs");
+        run_aot.addFileArg(qs_root.path(b, "scripts/ci/fetch-pinned.sh"));
+        run_aot.addFileInput(qs_root.path(b, "scripts/ci/pins.tsv"));
+        const dev_dir = b.graph.environ_map.get("DEVELOPER_DIR") orelse "";
+        const toolchains = b.graph.environ_map.get("TOOLCHAINS") orelse "";
+        run_aot.addArg("--toolchain-env");
+        run_aot.addArg(b.fmt("{s}|{s}", .{ dev_dir, toolchains }));
         const precompiled_mod = b.createModule(.{
             .root_source_file = out_dir.path(b, "precompiled_metallibs.zig"),
             .target = target,
@@ -280,6 +326,7 @@ fn buildQuicksilverModules(
         .optimize = optimize,
         .imports = &.{.{ .name = "quickgroup_common_header", .module = kg_hdr_mod }},
     });
+    const metal_units_mod = createQsMetalUnitsModule(b, qs_root, target, optimize, kg_hdr_mod, kg_llm_mod);
     const qs_metal_c_tc = b.addTranslateC(.{
         .root_source_file = qs_root.path(b, "src/c/qs_metal.h"),
         .target = target,
@@ -299,6 +346,7 @@ fn buildQuicksilverModules(
             .{ .name = "devmatch", .module = devmatch_mod },
             .{ .name = "quickgroup_common_header", .module = kg_hdr_mod },
             .{ .name = "quickgroup_llm", .module = kg_llm_mod },
+            .{ .name = "metal_units", .module = metal_units_mod },
             .{ .name = "qs_metal_c", .module = qs_metal_c_tc.createModule() },
         },
     });
