@@ -1037,11 +1037,15 @@ pub fn load(ctx: *const abi.LoadCtx, out: *abi.Verdict) callconv(.c) ?*anyopaque
             kit.qs.mlx.commitResidency();
         }
     }
+    const ws_counts = mlx.writeSetCounts();
+    log.info("[qwen4_hint8] write-set: declared={d} undeclared={d}\n", .{ ws_counts.declared, ws_counts.undeclared });
     out.* = .ok;
     return sv;
 }
 
 pub fn unload(mp: *anyopaque) callconv(.c) void {
+    const ws_counts = mlx.writeSetCounts();
+    log.info("[qwen4_hint8] write-set (unload): declared={d} undeclared={d}\n", .{ ws_counts.declared, ws_counts.undeclared });
     kit.clearSuppressMaskCache();
     hessian.deinit();
     const sv = servedOf(mp);
