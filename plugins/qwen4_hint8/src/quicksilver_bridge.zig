@@ -1667,6 +1667,7 @@ pub const DirectSession = struct {
         const replay = &g_direct_replay.?;
 
         const ds = try alloc.create(DirectSession);
+        errdefer alloc.destroy(ds);
         ds.* = .{
             .ctx = ctx,
             .locked_mu = locked.mu,
@@ -1682,7 +1683,7 @@ pub const DirectSession = struct {
             .t0_ns = t0,
             .t_sync_ns = t1,
         };
-        ds.enc.attachRecorder(replay);
+        try ds.enc.attachRecorder(replay);
         ds.sess = .{
             .ctx = ctx,
             .arena = cap_arena,
@@ -2644,12 +2645,10 @@ pub fn compileGraph(
         cap_contig.deinit(alloc);
     }
 
-    var cb = try ctx.beginCommandBuffer(true);
-    errdefer cb.release();
-    var enc = try cb.beginCompute();
-    var enc_ended = false;
-    errdefer if (!enc_ended) enc.end();
-    enc.attachRecorder(&g.replay);
+    // Recorder-only capture (`raw = null`, live XOR recording): records dispatches into
+    // `g.replay` without opening a live Metal encoder during graph construction.
+    var enc: ext.Encoder = .{ .vt = ctx.dev.vt, .raw = null };
+    try enc.attachRecorder(&g.replay);
 
     var sess: Session = .{
         .ctx = ctx,
@@ -2715,10 +2714,22 @@ pub fn compileGraph(
         out_specs[i] = if (t.isRowContiguous()) t else try ensureContiguousTensor(&sess, t);
     }
 
-    enc.end();
-    enc_ended = true;
     const tc2 = if (logEnabled()) monoNs() else 0;
-    const timing = try cb.commitAndWait();
+    var gpu_ms: f64 = 0.0;
+    if (verifyParityEnabled()) {
+        // Replay once onto `cap_arena` before compaction so `sess.trace` and `verifyGraphParity`
+        // compare exact step-1 GPU outputs without live-encoding during capture.
+        var cb = try ctx.beginCommandBuffer(true);
+        errdefer cb.release();
+        var live_enc = try cb.beginCompute();
+        var live_ended = false;
+        errdefer if (!live_ended) live_enc.end();
+        try g.replay.replay(&live_enc, in_specs);
+        live_enc.end();
+        live_ended = true;
+        const timing = try cb.commitAndWait();
+        gpu_ms = timing.elapsedMs();
+    }
     const tc3 = if (logEnabled()) monoNs() else 0;
 
     g.out_specs = out_specs;
@@ -2822,7 +2833,7 @@ pub fn compileGraph(
                 g.out_pool.len,
                 g.arenaHighWater() / 1024,
                 raw_hw / 1024,
-                timing.elapsedMs(),
+                gpu_ms,
                 @as(f64, @floatFromInt(tc1 - tc0)) / 1e6,
                 @as(f64, @floatFromInt(tc2 - tc1)) / 1e6,
                 sess.prof_ck_cnt,

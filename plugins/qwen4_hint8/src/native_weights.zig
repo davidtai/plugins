@@ -151,7 +151,7 @@ pub const NativeWeightSource = struct {
         self.* = .{
             .allocator = allocator,
             .shards = shards,
-            .aligned_arena = qs.AlignedWeightArena.init(allocator),
+            .aligned_arena = ctx.createAlignedWeightArena(allocator),
             .align_max_bytes = qs.AlignedWeightArena.DEFAULT_MAX_TENSOR_BYTES,
             .cached_handles = .empty,
             .ctx = ctx,
@@ -513,8 +513,6 @@ const CountingBackend = struct {
     var events_buf: [64]Event = undefined;
     var event_len: usize = 0;
     var fake_alloc: std.mem.Allocator = undefined;
-    var dev_sentinel: u8 = 0;
-    var stream_sentinel: u8 = 0;
 
     fn reset(alloc: std.mem.Allocator) void {
         event_len = 0;
@@ -597,7 +595,7 @@ const CountingBackend = struct {
     }
 
     fn makeVTable(with_residency: bool) qs.backend.VTable {
-        var vt = qs.backend.metal.vtable;
+        var vt = qs.backend.stubVTable(.metal);
         vt.bufferAlloc = &bufferAlloc;
         vt.bufferWrapHostNoCopy = &wrapHostNoCopy;
         vt.bufferRetain = &bufferRetain;
@@ -607,53 +605,8 @@ const CountingBackend = struct {
             vt.residencyAdd = &residencyAdd;
             vt.residencyRemove = &residencyRemove;
             vt.residencyCommit = &residencyCommit;
-        } else {
-            vt.residencyAdd = null;
-            vt.residencyRemove = null;
-            vt.residencyCommit = null;
         }
         return vt;
-    }
-
-    fn makeContext(alloc: std.mem.Allocator, vt: *const qs.backend.VTable) !qs.Context {
-        const stream_raw: *anyopaque = @ptrCast(&stream_sentinel);
-        const hold_ctx = try qs.HoldContext.createForQueue(
-            stream_raw,
-            vt.residencyAdd,
-            vt.residencyRemove,
-            vt.residencyCommit,
-        );
-        return .{
-            .allocator = alloc,
-            .dev = .{
-                .vt = vt,
-                .raw = @ptrCast(&dev_sentinel),
-                .info = .{
-                    .backend = .metal,
-                    .has_unified_memory = true,
-                },
-            },
-            .queue = .{
-                .vt = vt,
-                .raw = stream_raw,
-            },
-            .pipelines = qs.PipelineCache.init(alloc),
-            .wraps = qs.WrapCache.initWithVTableAndHoldContext(alloc, vt, hold_ctx),
-            .hold_ctx = hold_ctx,
-        };
-    }
-
-    fn deinitContext(ctx: *qs.Context) void {
-        if (ctx.hold_ctx) |hc| {
-            hc.closeOwner();
-            hc.waitForInflightHandlers();
-        }
-        ctx.wraps.deinit();
-        ctx.pipelines.deinit();
-        if (ctx.hold_ctx) |hc| {
-            hc.destroy();
-            ctx.hold_ctx = null;
-        }
     }
 };
 
@@ -679,8 +632,8 @@ test "qwen4_hint8: native_weights residencyAdd/Remove/Commit counts and ordering
     {
         CountingBackend.reset(alloc);
         const vt = CountingBackend.makeVTable(true);
-        var ctx = try CountingBackend.makeContext(alloc, &vt);
-        defer CountingBackend.deinitContext(&ctx);
+        var ctx = try qs.Context.initWithVTable(alloc, &vt);
+        defer ctx.deinit();
         try std.testing.expect(ctx.queue.supportsResidency());
 
         const bufs = [_][]align(std.heap.page_size_min) const u8{page_buf[0..total_len]};
@@ -734,8 +687,8 @@ test "qwen4_hint8: native_weights residencyAdd/Remove/Commit counts and ordering
     {
         CountingBackend.reset(alloc);
         const vt = CountingBackend.makeVTable(false);
-        var ctx = try CountingBackend.makeContext(alloc, &vt);
-        defer CountingBackend.deinitContext(&ctx);
+        var ctx = try qs.Context.initWithVTable(alloc, &vt);
+        defer ctx.deinit();
         try std.testing.expect(!ctx.queue.supportsResidency());
 
         const bufs = [_][]align(std.heap.page_size_min) const u8{page_buf[0..total_len]};
@@ -771,8 +724,8 @@ test "qwen4_hint8: native_weights FP8 null-dtype fails closed with UnsupportedDT
 
     CountingBackend.reset(alloc);
     const vt = CountingBackend.makeVTable(true);
-    var ctx = try CountingBackend.makeContext(alloc, &vt);
-    defer CountingBackend.deinitContext(&ctx);
+    var ctx = try qs.Context.initWithVTable(alloc, &vt);
+    defer ctx.deinit();
 
     const bufs = [_][]align(std.heap.page_size_min) const u8{page_buf[0..total_len]};
     const shards = try qs.ShardedSafetensors.parseFromBuffers(alloc, &bufs);
@@ -783,7 +736,7 @@ test "qwen4_hint8: native_weights FP8 null-dtype fails closed with UnsupportedDT
     try std.testing.expectEqual(@as(?qs.DType, null), fp8_meta.dtype);
 
     // Direct copyAlignedMeta call must refuse null dtype with UnsupportedDType.
-    var probe_arena = qs.AlignedWeightArena.init(alloc);
+    var probe_arena = ctx.createAlignedWeightArena(alloc);
     defer probe_arena.deinit();
     try std.testing.expectError(
         error.UnsupportedDType,
