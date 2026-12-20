@@ -954,6 +954,74 @@ pub const mlx = struct {
 
     // ── Custom Metal Kernel Seam ─────────────────────────────────────────────
 
+    /// Explicitly audited write-input masks for pinned `turbonax` (`25b193e`) custom Metal kernels.
+    /// Every in-place `turbonax` writer is matched by exact kernel name first; remaining read-only
+    /// `turbonax` kernel families return `0`. Unknown kernels return `null` (fail-closed undeclared).
+    fn turbonaxDeclaredWriteInputs(name: []const u8) ?u32 {
+        // 1. Exact in-place writers audited against `turbonax` `25b193e`:
+        // QSA KV pool / tail commit writers (`attention/qsa.zig` + `attention/qsa.metal`)
+        if (std.mem.eql(u8, name, "tnx_qsa_kv_pool_append_batch") or
+            std.mem.eql(u8, name, "tnx_qsa_kv_pool_append_batch_pathpack"))
+            return 1 << 0; // kv_pool
+        if (std.mem.eql(u8, name, "tnx_qsa_pool_commit_tails_blocks") or
+            std.mem.eql(u8, name, "tnx_qsa_pool_commit_tails_blocks_pathpack"))
+            return (1 << 0) | (1 << 1); // raw_tail_pool, pooled_k_pool
+
+        // GDN in-place committed-state writers (`qwen4/epilogue.zig` + `qwen4/epilogue.metal`)
+        if (std.mem.eql(u8, name, "tnx_gdn_verify_1disp_lazy_commit_i8_v2_inplace") or
+            std.mem.eql(u8, name, "tnx_gdn_verify_1disp_lazy_commit_i8_row_map_v2_inplace") or
+            std.mem.eql(u8, name, "tnx_gdn_verify_1disp_lazy_commit_i8_fork_v2_inplace") or
+            std.mem.eql(u8, name, "tnx_gdn_verify_1disp_lazy_commit_i8_fork_row_map_v2_inplace") or
+            std.mem.eql(u8, name, "tnx_gdn_verify_1disp_solo_lazy_inplace") or
+            std.mem.eql(u8, name, "tnx_gdn_verify_1disp_solo_lazy_fused_inplace"))
+            return 1 << 3; // state_in
+
+        // HINT4L MoE in-place writers (`hint4l/moe.zig` + `hint4l/moe.metal`)
+        if (std.mem.eql(u8, name, "hint4l_moe_regdirect_s1_swiglu_inplace"))
+            return 1 << 8; // ACT_SW_IN
+        if (std.mem.eql(u8, name, "hint4l_moe_regdirect_s2_sorted_inplace"))
+            return 1 << 9; // Y2_IN
+
+        // HINT8 MoE in-place / striped writers (`w8a8/hint8_moe_fused.zig` + `w8a8/hint8_moe_fused.metal`)
+        if (std.mem.eql(u8, name, "hint8_moe_coop_stage2_det_i32_det5_inplace_b256") or
+            std.mem.eql(u8, name, "hint8_moe_coop_stage2_det_i32_det5_inplace_rc_b256"))
+            return (1 << 8) | (1 << 9); // Y_IN, OVF_CNT_IN
+        if (std.mem.eql(u8, name, "hint8_moe_coop_stage2_det_i32_det5_striped_b256") or
+            std.mem.eql(u8, name, "hint8_moe_coop_stage2_det_i32_det5_striped_rc_b256"))
+            return (1 << 10) | (1 << 11) | (1 << 12) | (1 << 13); // Y_IN, OVF_IDX_IN, OVF_VAL_IN, OVF_CNT_IN
+        if (std.mem.eql(u8, name, "hint8_moe_coop_stage1_split_sw_direct_striped_b256"))
+            return 1 << 9; // ACT_SW_IN
+
+        // 2. Remaining pinned `turbonax` kernel families are strictly read-only on inputs.
+        const ro_prefixes = [_][]const u8{
+            "tnx_",
+            "hint4l_",
+            "hint8_",
+            "nax2_",
+            "mlxserve_",
+            "msv_int8_",
+            "msv_qmm_",
+            "dit_",
+        };
+        for (ro_prefixes) |pfx| {
+            if (std.mem.startsWith(u8, name, pfx)) return 0;
+        }
+        return null;
+    }
+
+    pub fn setFastMetalKernelWriteMask(k: base.mlx_fast_metal_kernel, write_in_mask: u32) void {
+        if (k.ctx == null) return;
+        if (comptime has_quicksilver) {
+            if (zeroMlxEnabled()) {
+                if (@hasDecl(qs.mlx, "setFastMetalKernelWriteMask")) {
+                    qs.mlx.setFastMetalKernelWriteMask(toQsKern(k).ctx, write_in_mask) catch {};
+                }
+                return;
+            }
+        }
+        qs_b.recordKernelWriteMask(k, write_in_mask);
+    }
+
     pub fn mlx_fast_metal_kernel_new(
         name: [*:0]const u8,
         input_names: base.mlx_vector_string,
@@ -963,29 +1031,37 @@ pub const mlx = struct {
         ensure_row_contiguous: bool,
         atomic_outputs: bool,
     ) base.mlx_fast_metal_kernel {
-        if (comptime has_quicksilver) {
-            if (zeroMlxEnabled()) {
-                return fromQsKern(qs.mlx.mlx_fast_metal_kernel_new(
-                    name,
-                    toQsVecStr(input_names),
-                    toQsVecStr(output_names),
-                    source,
-                    header,
-                    ensure_row_contiguous,
-                    atomic_outputs,
-                ));
+        const k: base.mlx_fast_metal_kernel = blk: {
+            if (comptime has_quicksilver) {
+                if (zeroMlxEnabled()) {
+                    break :blk fromQsKern(qs.mlx.mlx_fast_metal_kernel_new(
+                        name,
+                        toQsVecStr(input_names),
+                        toQsVecStr(output_names),
+                        source,
+                        header,
+                        ensure_row_contiguous,
+                        atomic_outputs,
+                    ));
+                }
+            }
+            const mk = metal_launch.mlx_fast_metal_kernel_new(
+                name,
+                input_names,
+                output_names,
+                source,
+                header,
+                ensure_row_contiguous,
+                atomic_outputs,
+            );
+            qs_b.recordKernelNew(mk, name, input_names, output_names, source, header, ensure_row_contiguous, atomic_outputs);
+            break :blk mk;
+        };
+        if (k.ctx != null) {
+            if (turbonaxDeclaredWriteInputs(std.mem.span(name))) |mask| {
+                setFastMetalKernelWriteMask(k, mask);
             }
         }
-        const k = metal_launch.mlx_fast_metal_kernel_new(
-            name,
-            input_names,
-            output_names,
-            source,
-            header,
-            ensure_row_contiguous,
-            atomic_outputs,
-        );
-        qs_b.recordKernelNew(k, name, input_names, output_names, source, header, ensure_row_contiguous, atomic_outputs);
         return k;
     }
 

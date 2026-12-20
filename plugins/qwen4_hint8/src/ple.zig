@@ -1287,6 +1287,7 @@ fn getTreeConvAddKernel(has_prev: bool) !mlx.mlx_fast_metal_kernel {
         false,
     );
     if (k_new.ctx == null) return error.MetalKernelCompileFailed;
+    mlx.setFastMetalKernelWriteMask(k_new, 0);
     g_tree_conv_kernels[k_idx] = k_new;
     return k_new;
 }

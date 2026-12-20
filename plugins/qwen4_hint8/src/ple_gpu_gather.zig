@@ -627,6 +627,7 @@ fn getGatherKernel() !mlx.mlx_fast_metal_kernel {
         false,
     );
     if (k.ctx == null) return error.MetalKernelCompileFailed;
+    mlx.setFastMetalKernelWriteMask(k, 0);
     g_gather_kernel = k;
     return k;
 }
@@ -651,6 +652,7 @@ fn getGatherDeviceIdsKernel() !mlx.mlx_fast_metal_kernel {
         false,
     );
     if (k.ctx == null) return error.MetalKernelCompileFailed;
+    mlx.setFastMetalKernelWriteMask(k, 0);
     g_gather_dev_ids_kernel = k;
     return k;
 }
@@ -675,6 +677,7 @@ fn getGatherDeviceIdsForkKernel() !mlx.mlx_fast_metal_kernel {
         false,
     );
     if (k.ctx == null) return error.MetalKernelCompileFailed;
+    mlx.setFastMetalKernelWriteMask(k, 0);
     g_gather_dev_ids_fork_kernel = k;
     return k;
 }

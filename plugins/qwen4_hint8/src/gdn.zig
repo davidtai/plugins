@@ -1519,6 +1519,7 @@ fn getW1DecodeI8Kernel() !mlx.mlx_fast_metal_kernel {
         false,
     );
     if (k.ctx == null) return error.MetalKernelCompileFailed;
+    mlx.setFastMetalKernelWriteMask(k, 0);
     g_w1_i8_kernel = k;
     return k;
 }

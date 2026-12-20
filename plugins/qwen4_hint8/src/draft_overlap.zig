@@ -179,6 +179,7 @@ fn getVerdictKernel(key: VerdictKey) !struct { kern: mlx.mlx_fast_metal_kernel, 
         defer _ = mlx.mlx_vector_string_free(ov);
         const k = mlx.mlx_fast_metal_kernel_new("msv_q4dflash2_overlap_verdict", iv, ov, VERDICT_SOURCE, "", true, false);
         if (k.ctx == null) return error.MetalKernelCompileFailed;
+        mlx.setFastMetalKernelWriteMask(k, 0);
         g_verdict_kern = k;
         break :blk_k k;
     };
