@@ -1,5 +1,6 @@
 //! Builds qwen4_hint8 against the public mlx-serve plugin kit and TurboNAX (`turbonax`).
 //! - `zig build` / `zig build install`: ReleaseFast dylib (`zig-out/lib/libqwen4_hint8.dylib`).
+//! - `zig build check`: semantic analysis only (`-fno-emit-bin`), rooted at the served dylib's exports (no link, no mlx libs, no GPU).
 //! - `zig build test`: config.zig's MLX-free tests.
 //! - `zig build mlx-free-test`: config.zig and plugin-rooted MLX-free tests.
 //! - `zig build gpu-test -Dmlx-lib=<dir>` / `gpu-test-build`: GPU parity & HINT8 tests against the server's MLX.
@@ -114,22 +115,35 @@ pub fn build(b: *std.Build) void {
         \\}
         \\
     );
+    const lib_mod = b.createModule(.{
+        .root_source_file = entry,
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "mlx_serve", .module = mlx_serve_raw },
+            .{ .name = "plugin", .module = root },
+        },
+    });
     const lib = b.addLibrary(.{
         .name = "qwen4_hint8",
         .linkage = .dynamic,
-        .root_module = b.createModule(.{
-            .root_source_file = entry,
-            .target = target,
-            .optimize = optimize,
-            .link_libc = true,
-            .imports = &.{
-                .{ .name = "mlx_serve", .module = mlx_serve_raw },
-                .{ .name = "plugin", .module = root },
-            },
-        }),
+        .root_module = lib_mod,
     });
     lib.linker_allow_shlib_undefined = true;
     b.installArtifact(lib);
+
+    // Semantic-only check rooted at the exact same entry module and exports as the served dylib.
+    // Because this Compile step is never installed (getEmittedBin is not requested), Zig passes
+    // -fno-emit-bin: all reachable plugin and Quicksilver code is type-checked with no link or GPU.
+    const check_lib = b.addLibrary(.{
+        .name = "qwen4_hint8-check",
+        .linkage = .dynamic,
+        .root_module = lib_mod,
+    });
+    check_lib.linker_allow_shlib_undefined = true;
+    const check_step = b.step("check", "Type-check the served plugin library without emitting a binary");
+    check_step.dependOn(&check_lib.step);
 
     const cfg_test = b.addTest(.{
         .root_module = b.createModule(.{
