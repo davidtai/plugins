@@ -954,11 +954,11 @@ pub const mlx = struct {
 
     // ── Custom Metal Kernel Seam ─────────────────────────────────────────────
 
-    /// Explicitly audited write-input masks for pinned `turbonax` (`25b193e`) custom Metal kernels.
-    /// Every in-place `turbonax` writer is matched by exact kernel name first; remaining read-only
-    /// `turbonax` kernel families return `0`. Unknown kernels return `null` (fail-closed undeclared).
+    /// Explicitly audited write-input masks for pinned `turbonax` (`25b193e`) in-place custom Metal
+    /// kernels, matched strictly by exact kernel name. All other `turbonax` kernels return `null`
+    /// (fail-closed undeclared — zero prefix wildcards).
     fn turbonaxDeclaredWriteInputs(name: []const u8) ?u32 {
-        // 1. Exact in-place writers audited against `turbonax` `25b193e`:
+        // Exact in-place writers audited against `turbonax` `25b193e`:
         // QSA KV pool / tail commit writers (`attention/qsa.zig` + `attention/qsa.metal`)
         if (std.mem.eql(u8, name, "tnx_qsa_kv_pool_append_batch") or
             std.mem.eql(u8, name, "tnx_qsa_kv_pool_append_batch_pathpack"))
@@ -992,20 +992,6 @@ pub const mlx = struct {
         if (std.mem.eql(u8, name, "hint8_moe_coop_stage1_split_sw_direct_striped_b256"))
             return 1 << 9; // ACT_SW_IN
 
-        // 2. Remaining pinned `turbonax` kernel families are strictly read-only on inputs.
-        const ro_prefixes = [_][]const u8{
-            "tnx_",
-            "hint4l_",
-            "hint8_",
-            "nax2_",
-            "mlxserve_",
-            "msv_int8_",
-            "msv_qmm_",
-            "dit_",
-        };
-        for (ro_prefixes) |pfx| {
-            if (std.mem.startsWith(u8, name, pfx)) return 0;
-        }
         return null;
     }
 
