@@ -1408,6 +1408,19 @@ pub fn draftStep(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) ca
         if (sv.zero_mlx) freeInternalForwardOut(out, f_eff.capture_layers.len);
         return abi.Verdict.named(.failed, @errorName(e));
     };
+    if (std.c.getenv("QS_ROUND_TRACE")) |rt| {
+        const s_rt = std.mem.span(rt);
+        if (s_rt.len > 0 and s_rt[0] == '1') {
+            const p0: u64 = if (f_eff.positions.len > 0) f_eff.positions.slice()[0] else 0;
+            const copy_len: usize = if (f_eff.size >= @offsetOf(abi.Forward, "draft_ids") + @sizeOf(abi.Span(u32)))
+                f_eff.draft_ids.len
+            else
+                0;
+            log.info("[round_trace] p0={d} copy={d} cap={d} rows={d} acc={d} next={d}\n", .{
+                p0, copy_len, f_eff.accept_cap, out.round.rows, out.round.accepted, out.round.next_token,
+            });
+        }
+    }
     if (sv.zero_mlx) {
         truncateNativeCacheToRoundPos(sv, slot_id, out.round.position);
         exportForwardOut(out, f_eff.capture_layers.len) catch |e| return abi.Verdict.named(.failed, @errorName(e));
