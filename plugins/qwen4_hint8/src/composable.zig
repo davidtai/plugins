@@ -160,7 +160,7 @@ pub inline fn active(sw: Switch) bool {
 /// Returns whether Quicksilver is currently executing in MLX-exact math order.
 pub fn isMlxMathOrder() bool {
     if (comptime kit.has_quicksilver) {
-        return kit.qs.types.isMlxMathOrder();
+        return kit.qs.types.isMlxMathOrder() catch true;
     }
     return true;
 }
@@ -316,7 +316,7 @@ const QsBridge = if (kit.has_quicksilver) struct {
         const want = @max(min_bytes, 16 * 1024 * 1024);
         if (g_scratch_arena) |*a| {
             if (g_scratch_ctx == ctx and a.capacity() >= want) {
-                a.reset();
+                try a.reset();
                 return a;
             }
             a.deinit();
@@ -583,7 +583,7 @@ const QsBridge = if (kit.has_quicksilver) struct {
         // The composed routed MoE fuses F32 SwiGLU and F32 weighted combine, dropping two BF16
         // rounding points present in the MLX gather_qmm -> swiglu -> gather_qmm -> mul -> sum chain.
         // Under MLX math order, refuse and keep the bit-exact MLX hand chain.
-        if (qs.types.isMlxMathOrder()) return null;
+        if (qs.types.isMlxMathOrder() catch true) return null;
 
         if (mlx.mlx_array_dtype(gu_w) != .uint32 or mlx.mlx_array_dtype(dn_w) != .uint32) return null;
         if (mlx.mlx_array_dtype(gu_s) != .bfloat16 or mlx.mlx_array_dtype(gu_b) != .bfloat16) return null;
