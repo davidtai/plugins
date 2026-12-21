@@ -134,6 +134,225 @@ fn validateOpenJsonFields(o: *const qe.Open) qe.Verdict {
     return qe.Verdict.ok;
 }
 
+// ── Reserved-Token & Padding-Row Suppression Mask (exact `mlx-serve` derivation) ─
+
+pub const FlaggedSpecial = struct {
+    id: u32,
+    content: []const u8,
+};
+
+fn isOutputOnlySpecial(content: []const u8) bool {
+    return std.mem.eql(u8, content, "<|constrain|>");
+}
+
+/// Exact mirror of `mlx-serve` `sdk/tokenizer/tokenizer.zig:reservedOutputIds`:
+/// masks `special: true` added tokens minus EOS/stop ids, minus template-emitted
+/// markers, minus output-only specials (`<|constrain|>`), plus media placeholders.
+pub fn reservedOutputIds(
+    allocator: Allocator,
+    flagged: []const FlaggedSpecial,
+    template_source: []const u8,
+    exempt_ids: []const u32,
+    placeholder_ids: []const u32,
+) ![]u32 {
+    if (template_source.len == 0) return allocator.alloc(u32, 0);
+    var out: std.ArrayListUnmanaged(u32) = .empty;
+    errdefer out.deinit(allocator);
+    for (placeholder_ids) |id| {
+        if (id != 0 and std.mem.indexOfScalar(u32, exempt_ids, id) == null) {
+            try out.append(allocator, id);
+        }
+    }
+    outer: for (flagged) |sp| {
+        for (exempt_ids) |e| {
+            if (sp.id == e) continue :outer;
+        }
+        if (sp.id != 0 and std.mem.indexOfScalar(u32, placeholder_ids, sp.id) != null) continue;
+        if (std.mem.indexOf(u8, template_source, sp.content) != null) continue;
+        if (isOutputOnlySpecial(sp.content)) continue;
+        try out.append(allocator, sp.id);
+    }
+    return out.toOwnedSlice(allocator);
+}
+
+/// Exact mirror of `mlx-serve` `sampling/params.zig:fillSuppressMask`:
+/// marks `ids` and padding rows `[defined_vocab, buf.len)` as `true` (never sample).
+pub fn fillSuppressMask(buf: []bool, ids: []const u32, defined_vocab: usize) void {
+    @memset(buf, false);
+    for (ids) |id| {
+        if (id < buf.len) buf[id] = true;
+    }
+    if (defined_vocab > 0 and defined_vocab < buf.len) {
+        @memset(buf[defined_vocab..], true);
+    }
+}
+
+pub fn applyHostSuppressMask(logits: []f32, mask_opt: ?[]const bool) void {
+    const mask = mask_opt orelse return;
+    const n = @min(logits.len, mask.len);
+    for (0..n) |i| {
+        if (mask[i]) logits[i] = -std.math.inf(f32);
+    }
+}
+
+/// Exact mirror of `mlx-serve` `spec/dspark.zig` `accept_cap` computation:
+/// `min(native_block - 1, rem - 1, max_round_tokens - 1)` (0 when `rem <= 1`).
+pub fn resolveAcceptCap(rem: u32, native_block: u32) u32 {
+    if (rem <= 1) return 0;
+    const max_abi: u32 = @intCast(plugin_abi.max_round_tokens - 1);
+    const block_cap: u32 = if (native_block > 0) native_block - 1 else max_abi;
+    return @min(block_cap, @min(rem - 1, max_abi));
+}
+
+fn parseOptionalU32Field(obj: std.json.ObjectMap, key: []const u8) u32 {
+    const v = obj.get(key) orelse return 0;
+    return switch (v) {
+        .integer => |i| if (i >= 0) std.math.cast(u32, i) orelse 0 else 0,
+        else => 0,
+    };
+}
+
+/// Derives the exact `mlx-serve` `[vocab_size]bool` suppression mask from the model
+/// directory's own `tokenizer.json`, `chat_template.jinja` / `tokenizer_config.json`,
+/// and `config.json` (zero hardcoded token IDs).
+fn buildSuppressMaskFromModelDir(
+    allocator: Allocator,
+    model_dir: []const u8,
+    config_json: []const u8,
+    base_eos: []const u32,
+    vocab_size: usize,
+) ?[]bool {
+    if (model_dir.len == 0 or vocab_size == 0) return null;
+
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // 1. Parse `tokenizer.json` for `defined_vocab` (max id + 1) and `flagged_specials` (`special: true`).
+    const tok_raw = readFileInDirAlloc(arena, model_dir, "tokenizer.json", 64 * 1024 * 1024) catch |err| {
+        log.warn("[qwen4_hint8/suppress] tokenizer.json unreadable ({s}); suppression off\n", .{@errorName(err)});
+        return null;
+    };
+    const tok_parsed = std.json.parseFromSlice(std.json.Value, arena, tok_raw, .{}) catch |err| {
+        log.warn("[qwen4_hint8/suppress] tokenizer.json parse failed ({s}); suppression off\n", .{@errorName(err)});
+        return null;
+    };
+    if (tok_parsed.value != .object) return null;
+    const tok_root = tok_parsed.value.object;
+
+    var highest_id: ?u32 = null;
+    var special_lookup = std.StringHashMapUnmanaged(u32).empty;
+    var flagged: std.ArrayListUnmanaged(FlaggedSpecial) = .empty;
+
+    if (tok_root.get("model")) |mv| {
+        if (mv == .object) {
+            if (mv.object.get("vocab")) |vv| {
+                if (vv == .object) {
+                    var vit = vv.object.iterator();
+                    while (vit.next()) |e| {
+                        if (e.value_ptr.* == .integer and e.value_ptr.integer >= 0) {
+                            const id = std.math.cast(u32, e.value_ptr.integer) orelse continue;
+                            if (highest_id == null or id > highest_id.?) highest_id = id;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if (tok_root.get("added_tokens")) |atv| {
+        if (atv == .array) {
+            for (atv.array.items) |item| {
+                if (item != .object) continue;
+                const id_v = item.object.get("id") orelse continue;
+                const content_v = item.object.get("content") orelse continue;
+                if (id_v != .integer or id_v.integer < 0 or content_v != .string) continue;
+                const id = std.math.cast(u32, id_v.integer) orelse continue;
+                if (highest_id == null or id > highest_id.?) highest_id = id;
+                special_lookup.put(arena, content_v.string, id) catch {};
+                if (item.object.get("special")) |sv| {
+                    if (sv == .bool and sv.bool) {
+                        flagged.append(arena, .{ .id = id, .content = content_v.string }) catch {};
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Load chat template source (`chat_template.jinja`, else `tokenizer_config.json["chat_template"]`)
+    //    and merge `tokenizer_config.json["eos_token"]` into exempt EOS ids (exact `mlx-serve` behavior).
+    var exempt_eos: std.ArrayListUnmanaged(u32) = .empty;
+    exempt_eos.appendSlice(arena, base_eos) catch {};
+    for ([_][]const u8{ "<eos>", "<|im_end|>", "<|endoftext|>", "[SEP]" }) |cand| {
+        if (special_lookup.get(cand)) |id| {
+            if (std.mem.indexOfScalar(u32, exempt_eos.items, id) == null) {
+                exempt_eos.append(arena, id) catch {};
+            }
+            break;
+        }
+    }
+
+    var template_source: []const u8 = readFileInDirAlloc(arena, model_dir, "chat_template.jinja", 4 * 1024 * 1024) catch "";
+    if (readFileInDirAlloc(arena, model_dir, "tokenizer_config.json", 4 * 1024 * 1024)) |tc_raw| {
+        if (std.json.parseFromSlice(std.json.Value, arena, tc_raw, .{})) |tc_parsed| {
+            if (tc_parsed.value == .object) {
+                if (template_source.len == 0) {
+                    if (tc_parsed.value.object.get("chat_template")) |ctv| {
+                        if (ctv == .string) template_source = ctv.string;
+                    }
+                }
+                if (tc_parsed.value.object.get("eos_token")) |etv| {
+                    const eos_str: ?[]const u8 = switch (etv) {
+                        .string => |s| s,
+                        .object => |obj| if (obj.get("content")) |cv| (if (cv == .string) cv.string else null) else null,
+                        else => null,
+                    };
+                    if (eos_str) |es| {
+                        if (special_lookup.get(es)) |eid| {
+                            if (std.mem.indexOfScalar(u32, exempt_eos.items, eid) == null) {
+                                exempt_eos.append(arena, eid) catch {};
+                            }
+                        }
+                    }
+                }
+            }
+        } else |_| {}
+    } else |_| {}
+
+    // 3. Optional `config.json` fields (`image/video/audio_token_id`, `unpadded_vocab_size`).
+    var placeholders = [_]u32{ 0, 0, 0 };
+    var unpadded_vocab_size: usize = 0;
+    if (config_json.len > 0) {
+        if (std.json.parseFromSlice(std.json.Value, arena, config_json, .{})) |cfg_parsed| {
+            if (cfg_parsed.value == .object) {
+                const co = cfg_parsed.value.object;
+                placeholders = .{
+                    parseOptionalU32Field(co, "image_token_id"),
+                    parseOptionalU32Field(co, "video_token_id"),
+                    parseOptionalU32Field(co, "audio_token_id"),
+                };
+                unpadded_vocab_size = parseOptionalU32Field(co, "unpadded_vocab_size");
+            }
+        } else |_| {}
+    }
+
+    const ids = reservedOutputIds(arena, flagged.items, template_source, exempt_eos.items, &placeholders) catch |err| {
+        log.warn("[qwen4_hint8/suppress] reservedOutputIds failed ({s}); suppression off\n", .{@errorName(err)});
+        return null;
+    };
+    const logits_dim: usize = if (unpadded_vocab_size > 0 and unpadded_vocab_size <= vocab_size) unpadded_vocab_size else vocab_size;
+    const defined_vocab: usize = if (unpadded_vocab_size > 0) 0 else if (highest_id) |h| @as(usize, h) + 1 else 0;
+    const pad_rows: usize = if (defined_vocab > 0 and defined_vocab < logits_dim) logits_dim - defined_vocab else 0;
+    if (ids.len == 0 and pad_rows == 0) return null;
+
+    const mask = allocator.alloc(bool, vocab_size) catch return null;
+    fillSuppressMask(mask, ids, defined_vocab);
+    log.info(
+        "[qwen4_hint8/suppress] {d} of {d} flagged specials masked from sampling (template + eos exempt); {d} padding rows past id {d} of {d}\n",
+        .{ ids.len, flagged.items.len, pad_rows, defined_vocab, logits_dim },
+    );
+    return mask;
+}
+
 // ── Atomic Lock-Free Snapshots (for `status()` / `memory()` from any thread) ─
 
 const AtomicTriple = struct {
@@ -503,6 +722,7 @@ const RequestInbox = struct {
 
 const OpenHandshake = struct {
     model_dir: []const u8,
+    config_json: []const u8,
     parsed: *const plugin_abi.Parsed,
     mu: std.Io.Mutex = .init,
     cond: std.Io.Condition = .init,
@@ -522,6 +742,8 @@ const Qwen4Engine = struct {
     max_concurrent: u32 = 1,
     prefill_chunk: u32 = default_prefill_chunk,
     draft_active: bool = false,
+    suppress_mask_host: ?[]bool = null,
+    suppress_mask_arr: mlx.mlx_array = .{ .ctx = null },
 
     eos_owned: []u32 = &.{},
     startup_buf: [256]u8 = @splat(0),
@@ -598,6 +820,18 @@ const Qwen4Engine = struct {
             .batches = false,
         };
         self.prefill_chunk = resolvePrefillChunk(self.context_window);
+
+        // Build exact `mlx-serve` reserved-special + padding-row suppression mask once per load.
+        if (buildSuppressMaskFromModelDir(self.allocator, hs.model_dir, hs.config_json, self.eos_owned, @intCast(self.vocab_size))) |host_mask| {
+            self.suppress_mask_host = host_mask;
+            const m_shape = [_]c_int{@intCast(host_mask.len)};
+            const m_arr = mlx.mlx_array_new_data(host_mask.ptr, &m_shape, 1, .bool_);
+            if (mlx.mlx_array_eval(m_arr) == 0) {
+                self.suppress_mask_arr = m_arr;
+            } else {
+                _ = mlx.mlx_array_free(m_arr);
+            }
+        }
         self.refreshMemorySnapshot();
 
         const startup_msg = std.fmt.bufPrint(
@@ -630,6 +864,10 @@ const Qwen4Engine = struct {
 
         self.workerLoop(sv);
 
+        if (self.suppress_mask_arr.ctx != null) {
+            _ = mlx.mlx_array_free(self.suppress_mask_arr);
+            self.suppress_mask_arr = .{ .ctx = null };
+        }
         serve.unload(mp.?);
         self.sv = null;
         self.inbox.markWorkerExited();
@@ -840,19 +1078,24 @@ const Qwen4Engine = struct {
             self.reportProgress(.prefill_todo, -@as(i64, @intCast(prompt_len)));
         }
 
-        // ── Phase 1: Prefill via `model_mod.forward` (exact `mlx-serve` path) ──
+        // ── Phase 1: Prefill via `model_mod.forward` (exact `mlx-serve` calling sequence) ──
+        // Match `mlx-serve` `generate/init.zig` + `plugin/driver.zig`:
+        //   1A. Prefill `prompt[0 .. prompt_len - 1]` with `.mode = .prefill`, `.logits = .none`.
+        //   1B. Forward final prompt token `prompt[prompt_len - 1]` with `.mode = .decode`,
+        //       `.logits = .last_row`, `.rows = 1`, `.prefill = true`, so row `N-1` takes the
+        //       identical decode kernel path as `mlx-serve`.
         sv.followZeroMlxCbDispatches(false);
         mtp_mod.clearLazyGdnCommitForModel(@intFromPtr(&sv.loaded));
         mtp_mod.clearBatchDf2OverlapForModel(@intFromPtr(&sv.loaded));
 
+        const prefix_len: u32 = prompt_len - 1;
         var pos: u32 = 0;
-        while (pos < prompt_len) {
+        while (pos < prefix_len) {
             if (req.isCancelled()) {
                 self.inbox.complete(req, .cancelled, .{}, self.host);
                 return;
             }
-            const step_len: u32 = @min(chunk_size, prompt_len - pos);
-            const is_last = (pos + step_len == prompt_len);
+            const step_len: u32 = @min(chunk_size, prefix_len - pos);
 
             var slot_arr = [_]u32{slot_id};
             var pos_arr = [_]u32{pos};
@@ -860,7 +1103,7 @@ const Qwen4Engine = struct {
 
             const f: plugin_abi.Forward = .{
                 .mode = .prefill,
-                .logits = if (is_last) .last_row else .none,
+                .logits = .none,
                 .rows = step_len,
                 .tokens = plugin_abi.Span(u32).of(req.prompt[pos .. pos + step_len]),
                 .slots = plugin_abi.Span(u32).of(&slot_arr),
@@ -882,17 +1125,56 @@ const Qwen4Engine = struct {
                 if (out.hidden.ctx != null) _ = mlx.mlx_array_free(.{ .ctx = out.hidden.ctx });
             }
 
-            if (is_last) {
-                extractLogitsRow(.{ .ctx = out.logits.ctx }, sv.loaded.s, logits_work) catch |e| {
-                    self.inbox.complete(req, .failed, qe.Verdict.named(.failed, @errorName(e)), self.host);
-                    return;
-                };
-            }
-
             pos += step_len;
             progress_done += step_len;
             self.refreshMemorySnapshot();
             self.reportProgress(.prefill_done, @intCast(step_len));
+        }
+
+        if (req.isCancelled()) {
+            self.inbox.complete(req, .cancelled, .{}, self.host);
+            return;
+        }
+
+        // Phase 1B: final prompt token (`rows = 1`, `.mode = .decode`, `.logits = .last_row`, `.prefill = true`).
+        {
+            var slot_arr = [_]u32{slot_id};
+            var pos_arr = [_]u32{pos};
+            var cache_arr = [_]plugin_abi.Handle{nc.handle()};
+
+            const f_last: plugin_abi.Forward = .{
+                .mode = .decode,
+                .logits = .last_row,
+                .rows = 1,
+                .tokens = plugin_abi.Span(u32).of(req.prompt[pos .. pos + 1]),
+                .slots = plugin_abi.Span(u32).of(&slot_arr),
+                .positions = plugin_abi.Span(u32).of(&pos_arr),
+                .caches = plugin_abi.Span(plugin_abi.Handle).of(&cache_arr),
+                .cache_ops = &native_cache_mod.ops,
+                .prefill = true,
+            };
+            var out_last: plugin_abi.ForwardOut = .{};
+
+            model_mod.forward(&sv.loaded, slot, mtp_slot, &f_last, &out_last) catch |e| {
+                if (out_last.logits.ctx != null) _ = mlx.mlx_array_free(.{ .ctx = out_last.logits.ctx });
+                if (out_last.hidden.ctx != null) _ = mlx.mlx_array_free(.{ .ctx = out_last.hidden.ctx });
+                self.inbox.complete(req, .failed, qe.Verdict.named(.failed, @errorName(e)), self.host);
+                return;
+            };
+            defer {
+                if (out_last.logits.ctx != null) _ = mlx.mlx_array_free(.{ .ctx = out_last.logits.ctx });
+                if (out_last.hidden.ctx != null) _ = mlx.mlx_array_free(.{ .ctx = out_last.hidden.ctx });
+            }
+
+            extractLogitsRow(.{ .ctx = out_last.logits.ctx }, sv.loaded.s, logits_work) catch |e| {
+                self.inbox.complete(req, .failed, qe.Verdict.named(.failed, @errorName(e)), self.host);
+                return;
+            };
+
+            pos += 1;
+            progress_done += 1;
+            self.refreshMemorySnapshot();
+            self.reportProgress(.prefill_done, 1);
         }
 
         if (req.isCancelled()) {
@@ -921,14 +1203,17 @@ const Qwen4Engine = struct {
             return;
         }
 
-        // Sample first token from prefill's final logits row.
+        // Sample first token from final prompt token's logits (raw logits preserved for logprobs;
+        // suppress_mask applied before sampling, matching `mlx-serve`).
         var last_token: u32 = 0;
         {
             const shaped = sampler.hasShaping(req.sampling);
-            const lp_src: []const f32 = if (req.logprobs > 0 and shaped) blk: {
+            const has_mask = self.suppress_mask_host != null;
+            const lp_src: []const f32 = if (req.logprobs > 0 and (shaped or has_mask)) blk: {
                 @memcpy(raw_logits_work, logits_work);
                 break :blk raw_logits_work;
             } else logits_work;
+            applyHostSuppressMask(logits_work, self.suppress_mask_host);
 
             const tok = sampler.sampleShaped(self.allocator, logits_work, req.sampling, &history, &rng, scratch) catch |e| {
                 self.inbox.complete(req, .failed, qe.Verdict.named(.failed, @errorName(e)), self.host);
@@ -955,6 +1240,7 @@ const Qwen4Engine = struct {
         const mw_opt: ?*const mtp_mod.MtpWeights = if (sv.loaded.mtp) |*m| m else null;
         const shaped = sampler.hasShaping(req.sampling);
         const is_greedy_unshaped = (req.sampling.temperature <= 0.0) and !shaped;
+        const native_block: u32 = self.parsed.spec.native_block;
 
         while (req.emitted < req.max_tokens) {
             if (req.isCancelled()) {
@@ -972,9 +1258,9 @@ const Qwen4Engine = struct {
                 return;
             }
 
-            if (use_spec_req and mtp_slot != null and req.logprobs == 0 and rem > 1) {
+            if (use_spec_req and mtp_slot != null and req.logprobs == 0 and (is_greedy_unshaped or rem > 1)) {
                 const ms = mtp_slot.?;
-                const accept_cap: u32 = @min(rem - 1, plugin_abi.max_round_tokens - 1);
+                const accept_cap: u32 = resolveAcceptCap(rem, native_block);
 
                 var tok_arr = [_]u32{last_token};
                 var slot_arr = [_]u32{slot_id};
@@ -982,10 +1268,10 @@ const Qwen4Engine = struct {
                 var cache_arr = [_]plugin_abi.Handle{nc.handle()};
 
                 if (is_greedy_unshaped) {
-                    // Exact `mlx-serve` greedy speculative round (`mtp_mod.draftStep`):
-                    // handles DFlash2 branching tree verify, chain2, EV drafting, draft_overlap, and MTP.
+                    // Exact `mlx-serve` greedy speculative round (`mtp_mod.draftStep`, including
+                    // `rem == 1` with `accept_cap = 0`, matching `plugin/driver.zig:nativeRound`):
                     const f: plugin_abi.Forward = .{
-                        .mode = .verify,
+                        .mode = .decode,
                         .logits = .last_row,
                         .rows = 1,
                         .tokens = plugin_abi.Span(u32).of(&tok_arr),
@@ -994,6 +1280,7 @@ const Qwen4Engine = struct {
                         .caches = plugin_abi.Span(plugin_abi.Handle).of(&cache_arr),
                         .cache_ops = &native_cache_mod.ops,
                         .accept_cap = accept_cap,
+                        .suppress_mask = .{ .ctx = self.suppress_mask_arr.ctx },
                         .stop_ids = plugin_abi.Span(u32).of(req.eos),
                         .settles_round = true,
                     };
@@ -1032,7 +1319,7 @@ const Qwen4Engine = struct {
                 } else {
                     // Exact `mlx-serve` sampled / shaped speculative round (`draftVerify` -> reject-sample -> `draftFinish`).
                     const f: plugin_abi.Forward = .{
-                        .mode = .verify,
+                        .mode = .decode,
                         .logits = .all_rows,
                         .rows = 1,
                         .tokens = plugin_abi.Span(u32).of(&tok_arr),
@@ -1041,6 +1328,7 @@ const Qwen4Engine = struct {
                         .caches = plugin_abi.Span(plugin_abi.Handle).of(&cache_arr),
                         .cache_ops = &native_cache_mod.ops,
                         .accept_cap = accept_cap,
+                        .suppress_mask = .{ .ctx = self.suppress_mask_arr.ctx },
                         .stop_ids = plugin_abi.Span(u32).of(req.eos),
                         .draft_temperature = if (req.sampling.temperature > 0.0) req.sampling.temperature else 0.0,
                         .draft_seed = rng.nextU64(),
@@ -1073,6 +1361,7 @@ const Qwen4Engine = struct {
                     var row_slices: [plugin_abi.max_round_tokens][]f32 = undefined;
                     for (0..n_rows) |ri| {
                         row_slices[ri] = logits_flat[ri * vocab .. (ri + 1) * vocab];
+                        applyHostSuppressMask(row_slices[ri], self.suppress_mask_host);
                     }
 
                     var dp_row_slices: [plugin_abi.max_round_tokens][]const f32 = undefined;
@@ -1182,10 +1471,12 @@ const Qwen4Engine = struct {
             pos += 1;
             req.stats.rounds += 1;
 
-            const lp_src: []const f32 = if (req.logprobs > 0 and shaped) blk: {
+            const has_mask = self.suppress_mask_host != null;
+            const lp_src: []const f32 = if (req.logprobs > 0 and (shaped or has_mask)) blk: {
                 @memcpy(raw_logits_work, logits_work);
                 break :blk raw_logits_work;
             } else logits_work;
+            applyHostSuppressMask(logits_work, self.suppress_mask_host);
 
             const tok = sampler.sampleShaped(self.allocator, logits_work, req.sampling, &history, &rng, scratch) catch |e| {
                 self.inbox.complete(req, .failed, qe.Verdict.named(.failed, @errorName(e)), self.host);
@@ -1214,6 +1505,7 @@ const Qwen4Engine = struct {
         self.inbox.markClosing();
         self.worker.join();
         self.inbox.deinit();
+        if (self.suppress_mask_host) |m| self.allocator.free(m);
         if (self.eos_owned.len > 0) self.allocator.free(self.eos_owned);
         self.allocator.destroy(self.config);
         self.allocator.destroy(self);
@@ -1462,10 +1754,12 @@ fn cOpen(o: *const qe.Open, info: *qe.Info, out: *qe.Verdict) callconv(.c) ?*any
 
     var hs: OpenHandshake = .{
         .model_dir = model_dir,
+        .config_json = resolved.text,
         .parsed = &rt.parsed,
     };
     rt.worker = std.Thread.spawn(.{}, Qwen4Engine.workerEntry, .{ rt, &hs }) catch {
         rt.inbox.deinit();
+        if (rt.suppress_mask_host) |m| gpa.free(m);
         gpa.free(rt.eos_owned);
         gpa.destroy(rt.config);
         gpa.destroy(rt);
@@ -1483,6 +1777,7 @@ fn cOpen(o: *const qe.Open, info: *qe.Info, out: *qe.Verdict) callconv(.c) ?*any
     if (!open_verdict.isOk()) {
         rt.worker.join();
         rt.inbox.deinit();
+        if (rt.suppress_mask_host) |m| gpa.free(m);
         gpa.free(rt.eos_owned);
         gpa.destroy(rt.config);
         gpa.destroy(rt);
@@ -1573,4 +1868,53 @@ comptime {
     }
     // Reference log to prevent unused warning while keeping kit.log usable.
     _ = log;
+}
+
+test "suppress mask: reservedOutputIds, padding rows, and host logit masking match mlx-serve" {
+    const testing = std.testing;
+    const flagged = [_]FlaggedSpecial{
+        .{ .id = 10, .content = "<|im_end|>" },
+        .{ .id = 11, .content = "<|im_start|>" },
+        .{ .id = 12, .content = "<|fim_hole|>" },
+        .{ .id = 13, .content = "<|constrain|>" },
+        .{ .id = 14, .content = "<|image_pad|>" },
+    };
+    const tpl = "<|im_start|>user\n<|image_pad|><|im_end|>";
+    const eos = [_]u32{10};
+    const placeholders = [_]u32{ 14, 0, 0 };
+    const ids = try reservedOutputIds(testing.allocator, &flagged, tpl, &eos, &placeholders);
+    defer testing.allocator.free(ids);
+    try testing.expectEqual(@as(usize, 2), ids.len);
+    try testing.expect(std.mem.indexOfScalar(u32, ids, 12) != null); // <|fim_hole|>
+    try testing.expect(std.mem.indexOfScalar(u32, ids, 14) != null); // media placeholder
+
+    var mask: [20]bool = undefined;
+    fillSuppressMask(&mask, ids, 17);
+    try testing.expect(!mask[10]); // EOS exempt
+    try testing.expect(!mask[11]); // template-emitted exempt
+    try testing.expect(mask[12]); // reserved special masked
+    try testing.expect(!mask[13]); // <|constrain|> output-only exempt
+    try testing.expect(mask[14]); // media placeholder masked
+    try testing.expect(!mask[16]); // last defined token
+    try testing.expect(mask[17]); // padding row
+    try testing.expect(mask[18]); // padding row
+    try testing.expect(mask[19]); // padding row
+
+    var logits: [20]f32 = @splat(0.0);
+    logits[12] = 99.0; // masked special
+    logits[19] = 100.0; // masked padding row
+    logits[5] = 10.0; // highest valid token
+    applyHostSuppressMask(&logits, &mask);
+    try testing.expect(std.math.isNegativeInf(logits[12]));
+    try testing.expect(std.math.isNegativeInf(logits[19]));
+    try testing.expectEqual(@as(u32, 5), sampler.argmaxDeterministic(&logits));
+}
+
+test "resolveAcceptCap: rem==1 returns 0 and respects native_block - 1" {
+    const testing = std.testing;
+    try testing.expectEqual(@as(u32, 0), resolveAcceptCap(0, 12));
+    try testing.expectEqual(@as(u32, 0), resolveAcceptCap(1, 12));
+    try testing.expectEqual(@as(u32, 1), resolveAcceptCap(2, 12));
+    try testing.expectEqual(@as(u32, 11), resolveAcceptCap(255, 12));
+    try testing.expectEqual(@as(u32, 4), resolveAcceptCap(5, 12));
 }
