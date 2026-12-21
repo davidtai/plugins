@@ -2105,3 +2105,144 @@ test "qwen4_hint8: DirectSegInSig hash ignores struct padding bytes" {
     sk_b.qsa_mode = 2;
     try testing.expect(sk_a.hashWithSeed(1) != sk_b.hashWithSeed(1));
 }
+
+test "qwen4_hint8: DirectSession replay scheduler orders in-place external buffer writes before later reads" {
+    if (comptime !kit.has_quicksilver) return;
+    const testing = std.testing;
+    const ext = kit.qs.ext;
+    const alloc = std.heap.c_allocator;
+
+    var cap_sentinel: u64 = 1;
+    var kv_sentinel: u64 = 2;
+    var weight_sentinel: u64 = 3;
+    const cap_raw: *anyopaque = @ptrCast(&cap_sentinel);
+    const kv_raw: *anyopaque = @ptrCast(&kv_sentinel);
+    const weight_raw: *anyopaque = @ptrCast(&weight_sentinel);
+
+    var replay = ext.ReplayGraph.init(alloc);
+    defer replay.deinit();
+
+    const allocs = [_]qs_b.bridge_impl.TestArenaAlloc{
+        .{ .old_off = 0, .size = 256 },
+        .{ .old_off = 256, .size = 256 },
+        .{ .old_off = 512, .size = 256 },
+        .{ .old_off = 768, .size = 256 },
+    };
+
+    const dummy_pso: kit.qs.device.Pipeline = .{
+        .vt = undefined,
+        .raw = cap_raw,
+        .max_tg_threads = 256,
+        .simd_width = 32,
+        .math_mode = .fast,
+        .kernel_id = 0,
+    };
+
+    // Cmd 0: in-place custom-kernel write to external KV buffer (`kv_raw != cap_raw`, `is_write = true`)
+    // plus a distinct arena output at offset 0.
+    {
+        var b0 = replay.beginCmd();
+        try b0.bindBuffer(0, kv_raw, 0);
+        replay.bindings.items[replay.bindings.items.len - 1].is_write = true;
+        try b0.bindBuffer(1, cap_raw, 0);
+        replay.bindings.items[replay.bindings.items.len - 1].is_write = true;
+        try b0.finish(dummy_pso, .{ 1, 1, 1 }, .{ 1, 1, 1 }, true, false);
+    }
+    // Cmd 1: later consumer reading external KV buffer (`is_write = false`, sub-offset 64)
+    // and writing arena offset 256. Must wait for Cmd 0 via RAW barrier (wave 1).
+    {
+        var b1 = replay.beginCmd();
+        try b1.bindBuffer(0, kv_raw, 64);
+        replay.bindings.items[replay.bindings.items.len - 1].is_write = false;
+        try b1.bindBuffer(1, cap_raw, 256);
+        replay.bindings.items[replay.bindings.items.len - 1].is_write = true;
+        try b1.finish(dummy_pso, .{ 1, 1, 1 }, .{ 1, 1, 1 }, true, false);
+    }
+    // Cmd 2: second in-place write to external KV buffer (`is_write = true`, sub-offset 128)
+    // and writing arena offset 512. Must wait for Cmd 1 via WAR/WAW barrier (wave 2).
+    {
+        var b2 = replay.beginCmd();
+        try b2.bindBuffer(0, kv_raw, 128);
+        replay.bindings.items[replay.bindings.items.len - 1].is_write = true;
+        try b2.bindBuffer(1, cap_raw, 512);
+        replay.bindings.items[replay.bindings.items.len - 1].is_write = true;
+        try b2.finish(dummy_pso, .{ 1, 1, 1 }, .{ 1, 1, 1 }, true, false);
+    }
+    // Cmd 3: independent read of immutable external weight buffer (`weight_raw`, never written)
+    // writing arena offset 768. Must remain in wave 0 with zero spurious barriers.
+    {
+        var b3 = replay.beginCmd();
+        try b3.bindBuffer(0, weight_raw, 0);
+        replay.bindings.items[replay.bindings.items.len - 1].is_write = false;
+        try b3.bindBuffer(1, cap_raw, 768);
+        replay.bindings.items[replay.bindings.items.len - 1].is_write = true;
+        try b3.finish(dummy_pso, .{ 1, 1, 1 }, .{ 1, 1, 1 }, true, false);
+    }
+
+    var sched = try qs_b.bridge_impl.scheduleDirectReplayForTest(&replay, &allocs, cap_raw, true);
+    defer sched.deinit(alloc);
+
+    try testing.expectEqual(@as(u32, 3), sched.n_waves);
+    try testing.expectEqualSlices(u32, &.{ 0, 0, 1, 2 }, sched.cmd_waves);
+    try testing.expect(!replay.cmds.items[0].barrier_before);
+    try testing.expect(!replay.cmds.items[1].barrier_before);
+    try testing.expect(replay.cmds.items[2].barrier_before);
+    try testing.expect(replay.cmds.items[3].barrier_before);
+}
+
+test "qwen4_hint8: compileGraph replay scheduler unifies aliased patch_tensor and external buffer writes" {
+    if (comptime !kit.has_quicksilver) return;
+    const testing = std.testing;
+    const ext = kit.qs.ext;
+    const alloc = std.heap.c_allocator;
+
+    var cap_sentinel: u64 = 1;
+    var kv_sentinel: u64 = 2;
+    const cap_raw: *anyopaque = @ptrCast(&cap_sentinel);
+    const kv_raw: *anyopaque = @ptrCast(&kv_sentinel);
+
+    var replay = ext.ReplayGraph.init(alloc);
+    defer replay.deinit();
+
+    const allocs = [_]qs_b.bridge_impl.TestArenaAlloc{
+        .{ .old_off = 0, .size = 256 },
+        .{ .old_off = 256, .size = 256 },
+    };
+
+    const dummy_pso: kit.qs.device.Pipeline = .{
+        .vt = undefined,
+        .raw = cap_raw,
+        .max_tg_threads = 256,
+        .simd_width = 32,
+        .math_mode = .fast,
+        .kernel_id = 0,
+    };
+
+    // Cmd 0: writes patch_tensor 0 (backed by `kv_raw`).
+    {
+        var b0 = replay.beginCmd();
+        try b0.bindPatchSlot(0, 0);
+        replay.bindings.items[replay.bindings.items.len - 1].is_write = true;
+        try b0.bindBuffer(1, cap_raw, 0);
+        replay.bindings.items[replay.bindings.items.len - 1].is_write = true;
+        try b0.finish(dummy_pso, .{ 1, 1, 1 }, .{ 1, 1, 1 }, true, false);
+    }
+    // Cmd 1: reads external `.buffer` binding backed by the same `kv_raw` at a sub-offset.
+    {
+        var b1 = replay.beginCmd();
+        try b1.bindBuffer(0, kv_raw, 128);
+        replay.bindings.items[replay.bindings.items.len - 1].is_write = false;
+        try b1.bindBuffer(1, cap_raw, 256);
+        replay.bindings.items[replay.bindings.items.len - 1].is_write = true;
+        try b1.finish(dummy_pso, .{ 1, 1, 1 }, .{ 1, 1, 1 }, true, false);
+    }
+
+    const patch_bufs = [_]?*anyopaque{kv_raw};
+    var sched = try qs_b.bridge_impl.scheduleCompiledReplayForTest(&replay, &allocs, cap_raw, 1, &patch_bufs, true);
+    defer sched.deinit(alloc);
+
+    try testing.expectEqual(@as(u32, 2), sched.n_waves);
+    try testing.expectEqualSlices(u32, &.{ 0, 1 }, sched.cmd_waves);
+    try testing.expect(!replay.cmds.items[0].barrier_before);
+    try testing.expect(replay.cmds.items[1].barrier_before);
+}

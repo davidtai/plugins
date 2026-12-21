@@ -33,6 +33,7 @@ pub const quicksilver_bridge = struct {
     pub const ArenaDomain = raw_qs_b.ArenaDomain;
     pub const QsGraph = raw_qs_b.QsGraph;
     pub const PinnedRange = raw_qs_b.PinnedRange;
+    pub const bridge_impl = if (has_quicksilver) raw_qs_b else struct {};
 
     pub const has_native_direct: bool = has_quicksilver and @hasDecl(qs.mlx, "NativeDirectSession");
     pub const has_native_graph: bool = has_quicksilver and @hasDecl(qs.mlx, "NativeGraph");
