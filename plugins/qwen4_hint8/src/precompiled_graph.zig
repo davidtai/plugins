@@ -2256,6 +2256,7 @@ test "qwen4_hint8: B1 (#1022) overlapping unequal WrapCache spans order whole->s
     {
         const v_whole = try wraps.wrapExternal(dev, host_a.ptr, TOTAL);
         const v_slice = try wraps.wrapExternal(dev, host_a.ptr + SLICE_OFF, SLICE_LEN);
+        try testing.expectEqual(v_whole.mtl_buf, v_slice.mtl_buf);
         var replay = ext.ReplayGraph.init(alloc);
         defer replay.deinit();
         {
@@ -2287,6 +2288,7 @@ test "qwen4_hint8: B1 (#1022) overlapping unequal WrapCache spans order whole->s
         _ = try wraps.wrapExternal(dev, host_b.ptr + SLICE_OFF, SLICE_LEN);
         const v_whole = try wraps.wrapExternal(dev, host_b.ptr, TOTAL);
         const v_slice = try wraps.wrapExternal(dev, host_b.ptr + SLICE_OFF, SLICE_LEN);
+        try testing.expectEqual(v_whole.mtl_buf, v_slice.mtl_buf);
         var replay = ext.ReplayGraph.init(alloc);
         defer replay.deinit();
         {
@@ -2313,7 +2315,7 @@ test "qwen4_hint8: B1 (#1022) overlapping unequal WrapCache spans order whole->s
     }
 }
 
-test "qwen4_hint8: B2 live patch alias check refuses unmodeled external or cross-patch mutable aliases" {
+test "qwen4_hint8: B2 live patch alias check delegates to core ReplayGraph.hasUnmodeledPatchAlias" {
     if (comptime !kit.has_quicksilver) return;
     const testing = std.testing;
     const ext = kit.qs.ext;
@@ -2321,66 +2323,134 @@ test "qwen4_hint8: B2 live patch alias check refuses unmodeled external or cross
     var buf_a: [4096]u8 align(16) = @splat(0);
     var buf_b: [4096]u8 align(16) = @splat(0);
     var buf_ext: [4096]u8 align(16) = @splat(0);
+    var cap_sentinel: u64 = 0xCAFE;
+    const cap_raw: *anyopaque = @ptrCast(&cap_sentinel);
     var h_a: u64 = 1;
     var h_b: u64 = 2;
     var h_ext: u64 = 3;
     var h_ext_dup: u64 = 4;
 
-    var compiled_patch_bufs = [_]?*anyopaque{ @ptrCast(&h_a), @ptrCast(&h_b) };
-    var patch_is_written = [_]bool{ false, true };
-    var ext_alias_bufs = [_]qs_b.bridge_impl.ExtAliasInfo{
-        .{
-            .mtl_buf = @ptrCast(&h_ext),
-            .host_start = @intFromPtr(&buf_ext[0]),
-            .host_end = @intFromPtr(&buf_ext[0]) + buf_ext.len,
-            .is_written = true,
-        },
+    const allocs = [_]qs_b.bridge_impl.TestArenaAlloc{
+        .{ .old_off = 0, .size = 256 },
+        .{ .old_off = 256, .size = 256 },
+    };
+    const vt = kit.qs.backend.stubVTable(.metal);
+    const dummy_pso: kit.qs.device.Pipeline = .{
+        .vt = &vt,
+        .raw = cap_raw,
+        .max_tg_threads = 256,
+        .simd_width = 32,
+        .static_tg_memory_bytes = null,
+        .math_mode = .fast,
+        .kernel_id = 0,
     };
 
-    var g: qs_b.bridge_impl.QsGraph = .{
-        .domain = .trunk,
-        .const_arena = undefined,
-        .replay = ext.ReplayGraph.init(testing.allocator),
-        .in_count = 2,
-        .out_specs = &.{},
-        .compiled_patch_bufs = &compiled_patch_bufs,
-        .patch_is_written = &patch_is_written,
-        .ext_alias_bufs = &ext_alias_bufs,
-        .use_concurrent = true,
-        .arena_hw = 0,
-    };
-    defer g.replay.deinit();
+    var t_ext = try ext.Tensor.initContiguous(@ptrCast(&h_ext), 0, null, &.{1024}, .float32);
+    t_ext.host_ptr = @ptrCast(&buf_ext);
+    var t_a = try ext.Tensor.initContiguous(@ptrCast(&h_a), 0, null, &.{16}, .float32);
+    t_a.host_ptr = @ptrCast(&buf_a);
+    var t_b = try ext.Tensor.initContiguous(@ptrCast(&h_b), 0, null, &.{16}, .float32);
+    t_b.host_ptr = @ptrCast(&buf_b);
 
-    const t_a = try ext.Tensor.initContiguous(@ptrCast(&h_a), 0, null, &.{16}, .float32);
-    var t_a_host = t_a;
-    t_a_host.host_ptr = @ptrCast(&buf_a);
-    const t_b = try ext.Tensor.initContiguous(@ptrCast(&h_b), 0, null, &.{16}, .float32);
-    var t_b_host = t_b;
-    t_b_host.host_ptr = @ptrCast(&buf_b);
+    const buildAndSchedule = struct {
+        fn run(
+            allocator: std.mem.Allocator,
+            cap: *anyopaque,
+            a_slice: []const qs_b.bridge_impl.TestArenaAlloc,
+            pso: kit.qs.device.Pipeline,
+            ext_t: ext.Tensor,
+            ext_written: bool,
+            patch1_written: bool,
+            compiled_bufs: []const ?*anyopaque,
+        ) !ext.ReplayGraph {
+            var replay = ext.ReplayGraph.init(allocator);
+            errdefer replay.deinit();
+            {
+                var b0 = replay.beginCmd();
+                try b0.bindPatchSlot(0, 0);
+                replay.bindings.items[replay.bindings.items.len - 1].is_write = false;
+                try b0.bindTensor(1, ext_t);
+                replay.bindings.items[replay.bindings.items.len - 1].is_write = ext_written;
+                try b0.bindBuffer(2, cap, 0);
+                replay.bindings.items[replay.bindings.items.len - 1].is_write = true;
+                try b0.finish(pso, .{ 1, 1, 1 }, .{ 1, 1, 1 }, true, false);
+            }
+            {
+                var b1 = replay.beginCmd();
+                try b1.bindPatchSlot(0, 1);
+                replay.bindings.items[replay.bindings.items.len - 1].is_write = patch1_written;
+                try b1.bindBuffer(1, cap, 256);
+                replay.bindings.items[replay.bindings.items.len - 1].is_write = true;
+                try b1.finish(pso, .{ 1, 1, 1 }, .{ 1, 1, 1 }, true, false);
+            }
+            var sched = try qs_b.bridge_impl.scheduleCompiledReplayForTest(&replay, a_slice, cap, 2, compiled_bufs, true);
+            sched.deinit(allocator);
+            return replay;
+        }
+    }.run;
 
-    // 1. Disjoint live inputs matching compile-time snapshot -> allowed.
-    try testing.expect(!g.hasUnmodeledLivePatchAlias(&.{ t_a_host, t_b_host }));
-
-    // 2. Live patch 0 suddenly shares `h_ext` (a written external buffer NOT aliased at compile time) -> refused.
-    var t_alias_same_handle = t_a_host;
+    var t_alias_same_handle = t_a;
     t_alias_same_handle.mtl_buf = @ptrCast(&h_ext);
-    try testing.expect(g.hasUnmodeledLivePatchAlias(&.{ t_alias_same_handle, t_b_host }));
-
-    // 3. Live patch 0 has a distinct Metal handle but overlaps `buf_ext` by host address range -> refused.
-    var t_alias_host_overlap = t_a_host;
+    var t_alias_host_overlap = t_a;
     t_alias_host_overlap.mtl_buf = @ptrCast(&h_ext_dup);
     t_alias_host_overlap.host_ptr = @ptrCast(&buf_ext[512]);
-    try testing.expect(g.hasUnmodeledLivePatchAlias(&.{ t_alias_host_overlap, t_b_host }));
 
-    // 4. Two live patches newly alias each other when patch 1 is written -> refused.
-    try testing.expect(g.hasUnmodeledLivePatchAlias(&.{ t_b_host, t_b_host }));
+    // Cases 1–4: ext written, patch 1 written, compile-time disjoint patches [h_a, h_b].
+    {
+        var replay = try buildAndSchedule(
+            testing.allocator,
+            cap_raw,
+            &allocs,
+            dummy_pso,
+            t_ext,
+            true,
+            true,
+            &.{ @ptrCast(&h_a), @ptrCast(&h_b) },
+        );
+        defer replay.deinit();
+
+        // 1. Disjoint live inputs matching compile-time snapshot -> allowed.
+        try testing.expect(!replay.hasUnmodeledPatchAlias(&.{ t_a, t_b }));
+
+        // 2. Live patch 0 suddenly shares `h_ext` (a written external buffer NOT aliased at compile time) -> refused.
+        try testing.expect(replay.hasUnmodeledPatchAlias(&.{ t_alias_same_handle, t_b }));
+
+        // 3. Live patch 0 has a distinct Metal handle but overlaps `buf_ext` by host address range -> refused.
+        try testing.expect(replay.hasUnmodeledPatchAlias(&.{ t_alias_host_overlap, t_b }));
+
+        // 4. Two live patches newly alias each other when patch 1 is written -> refused.
+        try testing.expect(replay.hasUnmodeledPatchAlias(&.{ t_b, t_b }));
+    }
 
     // 5. If the alias WAS present at compile time (sample patch 0 == h_ext), matching live replay is allowed.
-    compiled_patch_bufs[0] = @ptrCast(&h_ext);
-    try testing.expect(!g.hasUnmodeledLivePatchAlias(&.{ t_alias_same_handle, t_b_host }));
-    compiled_patch_bufs[0] = @ptrCast(&h_a);
+    {
+        var replay = try buildAndSchedule(
+            testing.allocator,
+            cap_raw,
+            &allocs,
+            dummy_pso,
+            t_ext,
+            true,
+            true,
+            &.{ @ptrCast(&h_ext), @ptrCast(&h_b) },
+        );
+        defer replay.deinit();
+        try testing.expect(!replay.hasUnmodeledPatchAlias(&.{ t_alias_same_handle, t_b }));
+    }
 
     // 6. Read-only external buffer + read-only patch 0 aliasing -> allowed (no mutable hazard).
-    ext_alias_bufs[0].is_written = false;
-    try testing.expect(!g.hasUnmodeledLivePatchAlias(&.{ t_alias_same_handle, t_b_host }));
+    {
+        var replay = try buildAndSchedule(
+            testing.allocator,
+            cap_raw,
+            &allocs,
+            dummy_pso,
+            t_ext,
+            false,
+            false,
+            &.{ @ptrCast(&h_a), @ptrCast(&h_b) },
+        );
+        defer replay.deinit();
+        try testing.expect(!replay.hasUnmodeledPatchAlias(&.{ t_alias_same_handle, t_b }));
+    }
 }
