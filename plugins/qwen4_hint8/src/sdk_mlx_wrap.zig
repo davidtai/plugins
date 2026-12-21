@@ -1049,7 +1049,7 @@ pub const mlx = struct {
                 return;
             }
         }
-        qs_b.recordKernelWriteMask(k, write_in_mask);
+        qs_b.recordKernelWriteMask(k, write_in_mask) catch {};
     }
 
     pub fn mlx_fast_metal_kernel_new(

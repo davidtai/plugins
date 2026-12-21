@@ -206,7 +206,7 @@ pub inline fn hookDepends(_: *raw_mlx.mlx_vector_array, _: raw_mlx.mlx_vector_ar
 pub inline fn hookFastMetalKernelApply(_: *raw_mlx.mlx_vector_array, _: raw_mlx.mlx_fast_metal_kernel, _: raw_mlx.mlx_vector_array, _: raw_mlx.mlx_fast_metal_kernel_config) ?c_int {
     return null;
 }
-pub inline fn recordKernelWriteMask(_: raw_mlx.mlx_fast_metal_kernel, _: u32) void {}
+pub inline fn recordKernelWriteMask(_: raw_mlx.mlx_fast_metal_kernel, _: u32) anyerror!void {}
 pub inline fn hookReshape(_: *raw_mlx.mlx_array, _: raw_mlx.mlx_array, _: [*]const c_int, _: usize) ?c_int {
     return null;
 }
