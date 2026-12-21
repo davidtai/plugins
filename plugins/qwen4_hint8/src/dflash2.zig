@@ -8984,6 +8984,7 @@ fn getDynConvKernelAndCfg(
         defer _ = mlx.mlx_vector_string_free(out_vec);
         const k = mlx.mlx_fast_metal_kernel_new("msv_q4dflash2_dyn_conv", in_vec, out_vec, DYN_CONV_SOURCE, "", true, false);
         if (k.ctx == null) return error.MetalKernelCompileFailed;
+        mlx.setFastMetalKernelWriteMask(k, 0);
         g_dyn_conv_kernel = k;
         break :blk_k k;
     };
@@ -9283,6 +9284,7 @@ fn getDynConvV2KernelAndCfg(
         defer _ = mlx.mlx_vector_string_free(out_vec);
         const k = mlx.mlx_fast_metal_kernel_new("msv_q4dflash2_dyn_conv_v2", in_vec, out_vec, DYN_CONV_V2_SOURCE, "", true, false);
         if (k.ctx == null) return error.MetalKernelCompileFailed;
+        mlx.setFastMetalKernelWriteMask(k, 0);
         g_dyn_conv_v2_kernel = k;
         break :blk_k k;
     };
@@ -9617,6 +9619,7 @@ fn getDynConvFinishRmsNormV2KernelAndCfg(
             false,
         );
         if (k.ctx == null) return error.MetalKernelCompileFailed;
+        mlx.setFastMetalKernelWriteMask(k, 0);
         g_dyn_conv_norm_v2_kernel = k;
         break :blk_k k;
     };
@@ -10492,6 +10495,7 @@ fn getOrCreateAttnMergeKernelAndCfgLocked(
         defer _ = mlx.mlx_vector_string_free(ov);
         const k = mlx.mlx_fast_metal_kernel_new("msv_q4dflash2_attn_merge", iv, ov, DFLASH_ATTN_MERGE_SOURCE, "", true, false);
         if (k.ctx == null) return error.MetalKernelCompileFailed;
+        mlx.setFastMetalKernelWriteMask(k, 0);
         g_dflash_attn_merge_kern = k;
         break :blk_mk k;
     };
@@ -10532,6 +10536,7 @@ fn newDflashAttnKernel(
         break :blk_mp mlx.mlx_fast_metal_kernel_new(name, iv, ov, src, header, true, false);
     };
     if (k.ctx == null) return error.MetalKernelCompileFailed;
+    mlx.setFastMetalKernelWriteMask(k, 0);
     return k;
 }
 
@@ -10814,6 +10819,7 @@ fn dflashRingWriteInplace(
             defer _ = mlx.mlx_vector_string_free(ov);
             const k = mlx.mlx_fast_metal_kernel_new("msv_df2_ring_write_inplace", iv, ov, DFLASH_RING_WRITE_INPLACE_SOURCE, "", true, false);
             if (k.ctx == null) return error.MetalKernelCompileFailed;
+            mlx.setFastMetalKernelWriteMask(k, 1 << 1); // writes `kv_buf` in place
             g_dflash_ring_write_inplace_kern = k;
             break :blk_k k;
         };
@@ -10956,6 +10962,7 @@ fn dflashRingWriteBatch(
             _ = std.c.pthread_mutex_unlock(&g_dflash_pool_mu);
             return error.MetalKernelCompileFailed;
         }
+        mlx.setFastMetalKernelWriteMask(k, 1 << 1); // writes `pool_kv` in place
         g_dflash_ring_write_kern = k;
         break :blk_k k;
     };
@@ -11050,6 +11057,7 @@ fn dflashPoolImportRow(
             _ = std.c.pthread_mutex_unlock(&g_dflash_pool_mu);
             return error.MetalKernelCompileFailed;
         }
+        mlx.setFastMetalKernelWriteMask(k, 1 << 1); // writes `pool_kv` in place
         g_dflash_pool_import_kern = k;
         break :blk_k k;
     };
@@ -11115,6 +11123,7 @@ fn dflashPoolExportRow(
             _ = std.c.pthread_mutex_unlock(&g_dflash_pool_mu);
             return error.MetalKernelCompileFailed;
         }
+        mlx.setFastMetalKernelWriteMask(k, 0);
         g_dflash_pool_export_kern = k;
         break :blk_k k;
     };
@@ -12331,6 +12340,7 @@ fn getGreedySelBatchKernelAndCfg(
         defer _ = mlx.mlx_vector_string_free(ov);
         const k = mlx.mlx_fast_metal_kernel_new("msv_q4dflash2_greedy_select_batch", iv, ov, DFLASH_GREEDY_SELECT_BATCH_SOURCE, DFLASH_GREEDY_SELECT_HEADER, true, false);
         if (k.ctx == null) return error.MetalKernelCompileFailed;
+        mlx.setFastMetalKernelWriteMask(k, 0);
         g_greedy_sel_batch_kern = k;
         break :blk_k k;
     };
@@ -12616,6 +12626,7 @@ fn getGreedySelForkBatchKernelAndCfg(
         defer _ = mlx.mlx_vector_string_free(ov);
         const k = mlx.mlx_fast_metal_kernel_new("msv_q4dflash2_greedy_select_fork_batch", iv, ov, DFLASH_GREEDY_SELECT_FORK_BATCH_SOURCE, DFLASH_GREEDY_SELECT_HEADER, true, false);
         if (k.ctx == null) return error.MetalKernelCompileFailed;
+        mlx.setFastMetalKernelWriteMask(k, 0);
         g_greedy_sel_fork_batch_kern = k;
         break :blk_k k;
     };
@@ -12788,6 +12799,7 @@ fn getGreedySelKernelAndCfg(
         defer _ = mlx.mlx_vector_string_free(ov);
         const k = mlx.mlx_fast_metal_kernel_new("msv_q4dflash2_greedy_select", iv, ov, DFLASH_GREEDY_SELECT_SOURCE, DFLASH_GREEDY_SELECT_HEADER, true, false);
         if (k.ctx == null) return error.MetalKernelCompileFailed;
+        mlx.setFastMetalKernelWriteMask(k, 0);
         g_greedy_sel_kern = k;
         break :blk_k k;
     };
@@ -13052,6 +13064,7 @@ fn getSampledSelKernelAndCfg(
         defer _ = mlx.mlx_vector_string_free(ov);
         const k = mlx.mlx_fast_metal_kernel_new("msv_q4dflash2_sampled_select", iv, ov, DFLASH_SAMPLED_SELECT_SOURCE, DFLASH_GREEDY_SELECT_HEADER, true, false);
         if (k.ctx == null) return error.MetalKernelCompileFailed;
+        mlx.setFastMetalKernelWriteMask(k, 0);
         g_sampled_sel_kern = k;
         break :blk_k k;
     };
@@ -13344,6 +13357,7 @@ fn getQkvNormRopeKernelAndCfg(
         defer _ = mlx.mlx_vector_string_free(ov);
         const k = mlx.mlx_fast_metal_kernel_new("msv_q4dflash2_qkv_norm_rope", iv, ov, DFLASH_QKV_NORM_ROPE_SOURCE, DFLASH_GREEDY_SELECT_HEADER, true, false);
         if (k.ctx == null) return error.MetalKernelCompileFailed;
+        mlx.setFastMetalKernelWriteMask(k, 0);
         g_qkv_rope_kern = k;
         break :blk_k k;
     };
@@ -13383,6 +13397,7 @@ fn getQkvNormRopeBatchKernelAndCfg(
         defer _ = mlx.mlx_vector_string_free(ov);
         const k = mlx.mlx_fast_metal_kernel_new("msv_q4dflash2_qkv_norm_rope_batch", iv, ov, DFLASH_QKV_NORM_ROPE_BATCH_SOURCE, DFLASH_GREEDY_SELECT_HEADER, true, false);
         if (k.ctx == null) return error.MetalKernelCompileFailed;
+        mlx.setFastMetalKernelWriteMask(k, 0);
         g_qkv_rope_batch_kern = k;
         break :blk_k k;
     };
@@ -13625,6 +13640,7 @@ fn getScatterProbsKernelAndCfg(
         defer _ = mlx.mlx_vector_string_free(ov);
         const k = mlx.mlx_fast_metal_kernel_new("msv_q4dflash2_scatter_probs", iv, ov, DFLASH_SCATTER_PROBS_SOURCE, "", true, false);
         if (k.ctx == null) return error.MetalKernelCompileFailed;
+        mlx.setFastMetalKernelWriteMask(k, 0);
         g_scatter_probs_kern = k;
         break :blk_k k;
     };
@@ -13804,6 +13820,7 @@ fn getKvNormRopeKernel(comptime pos_is_array: bool) !mlx.mlx_fast_metal_kernel {
         const src: [*:0]const u8 = if (pos_is_array) DFLASH_KV_NORM_ROPE_POSARR_SOURCE else DFLASH_KV_NORM_ROPE_SOURCE;
         const k = mlx.mlx_fast_metal_kernel_new(name, iv, ov, src, DFLASH_GREEDY_SELECT_HEADER, true, false);
         if (k.ctx == null) return error.MetalKernelCompileFailed;
+        mlx.setFastMetalKernelWriteMask(k, 0);
         slot.* = k;
         break :blk_k k;
     };
@@ -13997,6 +14014,7 @@ fn getKvNormRopeUnifiedKernel() !mlx.mlx_fast_metal_kernel {
         defer _ = mlx.mlx_vector_string_free(ov);
         const k = mlx.mlx_fast_metal_kernel_new("msv_q4dflash2_kv_norm_rope_posarr_u", iv, ov, DFLASH_KV_NORM_ROPE_POSARR_UNIFIED_SOURCE, DFLASH_GREEDY_SELECT_HEADER, true, false);
         if (k.ctx == null) return error.MetalKernelCompileFailed;
+        mlx.setFastMetalKernelWriteMask(k, 0);
         g_kv_rope_posarr_u_kern = k;
         break :blk_k k;
     };
@@ -14108,6 +14126,7 @@ fn getGatherTapsKernel() !mlx.mlx_fast_metal_kernel {
         defer _ = mlx.mlx_vector_string_free(ov);
         const k = mlx.mlx_fast_metal_kernel_new("msv_q4dflash2_gather_taps5", iv, ov, DFLASH_GATHER_TAPS5_SOURCE, DFLASH_GREEDY_SELECT_HEADER, true, false);
         if (k.ctx == null) return error.MetalKernelCompileFailed;
+        mlx.setFastMetalKernelWriteMask(k, 0);
         g_gather_taps_kern = k;
         break :blk_k k;
     };
@@ -14208,6 +14227,7 @@ fn getSwigluKernelAndCfg(
         defer _ = mlx.mlx_vector_string_free(ov);
         const k = mlx.mlx_fast_metal_kernel_new("msv_q4dflash2_swiglu", iv, ov, DFLASH_SWIGLU_SOURCE, "", true, false);
         if (k.ctx == null) return error.MetalKernelCompileFailed;
+        mlx.setFastMetalKernelWriteMask(k, 0);
         g_swiglu_kern = k;
         break :blk_k k;
     };
@@ -14317,6 +14337,7 @@ fn getScatterTop32KernelAndCfg(
         defer _ = mlx.mlx_vector_string_free(ov);
         const k = mlx.mlx_fast_metal_kernel_new("msv_q4dflash2_scatter_top32_probs", iv, ov, DFLASH_SCATTER_TOP32_PROBS_SOURCE, "", true, false);
         if (k.ctx == null) return error.MetalKernelCompileFailed;
+        mlx.setFastMetalKernelWriteMask(k, 0);
         g_scatter_top32_kern = k;
         break :blk_k k;
     };
@@ -14488,6 +14509,7 @@ fn getEdgesProbsKernelAndCfg(
         defer _ = mlx.mlx_vector_string_free(ov);
         const k = mlx.mlx_fast_metal_kernel_new("msv_q4dflash2_edges_probs", iv, ov, DFLASH_EDGES_PROBS_SOURCE, DFLASH_GREEDY_SELECT_HEADER, true, false);
         if (k.ctx == null) return error.MetalKernelCompileFailed;
+        mlx.setFastMetalKernelWriteMask(k, 0);
         g_edges_probs_kern = k;
         break :blk_k k;
     };
@@ -15653,6 +15675,7 @@ fn getTopKKernelAndCfg(
         defer _ = mlx.mlx_vector_string_free(out_vec);
         const k_new = mlx.mlx_fast_metal_kernel_new("msv_q4dflash2_topk_rows", in_vec, out_vec, TOPK_SOURCE, "", true, false);
         if (k_new.ctx == null) return error.MetalKernelCompileFailed;
+        mlx.setFastMetalKernelWriteMask(k_new, 0);
         g_topk_kernel = k_new;
         break :blk_k k_new;
     };

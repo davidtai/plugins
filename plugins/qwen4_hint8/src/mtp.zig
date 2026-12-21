@@ -22284,6 +22284,7 @@ fn getSampleMassKernelAndCfg(key: SampleMassCfgKey) !struct { kern: mlx.mlx_fast
         defer _ = mlx.mlx_vector_string_free(ov);
         const k_new = mlx.mlx_fast_metal_kernel_new("msv_qwen4_sample_mass", iv, ov, SAMPLE_TREE_MASS_SRC, "", true, false);
         if (k_new.ctx == null) return error.MetalKernelCompileFailed;
+        mlx.setFastMetalKernelWriteMask(k_new, 0);
         g_sample_mass_kern = k_new;
         break :blk_k k_new;
     };
@@ -22320,6 +22321,7 @@ fn getSampleSearchKernelAndCfg(key: SampleSearchCfgKey) !struct { kern: mlx.mlx_
         defer _ = mlx.mlx_vector_string_free(ov);
         const k_new = mlx.mlx_fast_metal_kernel_new("msv_qwen4_sample_search", iv, ov, SAMPLE_TREE_SEARCH_SRC, "", true, false);
         if (k_new.ctx == null) return error.MetalKernelCompileFailed;
+        mlx.setFastMetalKernelWriteMask(k_new, 0);
         g_sample_search_kern = k_new;
         break :blk_k k_new;
     };
@@ -22358,6 +22360,7 @@ fn getSampleDrawKernelAndCfg(key: SampleDrawCfgKey) !struct { kern: mlx.mlx_fast
         defer _ = mlx.mlx_vector_string_free(ov);
         const k_new = mlx.mlx_fast_metal_kernel_new("msv_qwen4_sample_draw", iv, ov, SAMPLE_TREE_DRAW_SRC, "", true, false);
         if (k_new.ctx == null) return error.MetalKernelCompileFailed;
+        mlx.setFastMetalKernelWriteMask(k_new, 0);
         g_sample_draw_kern = k_new;
         break :blk_k k_new;
     };
@@ -22394,6 +22397,7 @@ fn getSampleTopkShardKernelAndCfg(key: SampleTopkShardCfgKey) !struct { kern: ml
         defer _ = mlx.mlx_vector_string_free(ov);
         const k_new = mlx.mlx_fast_metal_kernel_new("msv_qwen4_sample_topk_shard", iv, ov, SAMPLE_TREE_TOPK_SHARD_SRC, "", true, false);
         if (k_new.ctx == null) return error.MetalKernelCompileFailed;
+        mlx.setFastMetalKernelWriteMask(k_new, 0);
         g_sample_topk_shard_kern = k_new;
         break :blk_k k_new;
     };
@@ -22432,6 +22436,7 @@ fn getSampleTopkMergeKernelAndCfg(key: SampleTopkMergeCfgKey) !struct { kern: ml
         defer _ = mlx.mlx_vector_string_free(ov);
         const k_new = mlx.mlx_fast_metal_kernel_new("msv_qwen4_sample_topk_merge", iv, ov, SAMPLE_TREE_TOPK_MERGE_SRC, "", true, false);
         if (k_new.ctx == null) return error.MetalKernelCompileFailed;
+        mlx.setFastMetalKernelWriteMask(k_new, 0);
         g_sample_topk_merge_kern = k_new;
         break :blk_k k_new;
     };

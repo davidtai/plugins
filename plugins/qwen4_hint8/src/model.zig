@@ -463,6 +463,7 @@ fn getGdnBatchPreworkKernel() !mlx.mlx_fast_metal_kernel {
         false,
     );
     if (k.ctx == null) return error.MetalKernelCompileFailed;
+    mlx.setFastMetalKernelWriteMask(k, 0);
     g_gdn_bat_prework_kern = k;
     return k;
 }
@@ -806,6 +807,7 @@ fn getKvPoolGatherBucketKernel() !mlx.mlx_fast_metal_kernel {
         false,
     );
     if (k.ctx == null) return error.MetalKernelCompileFailed;
+    mlx.setFastMetalKernelWriteMask(k, 0);
     g_kv_pool_gather_bkt_kern = k;
     return k;
 }

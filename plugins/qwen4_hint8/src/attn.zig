@@ -3688,6 +3688,7 @@ fn trunkKvPoolWriteRow(
             _ = std.c.pthread_mutex_unlock(&g_trunk_kv_pool_mu);
             return error.MetalKernelCompileFailed;
         }
+        mlx.setFastMetalKernelWriteMask(k, 1 << 2); // writes `kv_pool` in place
         g_trunk_kv_import_kern = k;
         break :blk_k k;
     };
@@ -3749,6 +3750,7 @@ fn trunkQsaPoolWriteRow(
             _ = std.c.pthread_mutex_unlock(&g_trunk_kv_pool_mu);
             return error.MetalKernelCompileFailed;
         }
+        mlx.setFastMetalKernelWriteMask(k, 1 << 1); // writes `dst_pool` in place
         g_trunk_qsa_import_kern = k;
         break :blk_k k;
     };
@@ -4233,6 +4235,7 @@ pub const TrunkGroupKvPool = struct {
                     _ = std.c.pthread_mutex_unlock(&g_trunk_kv_pool_mu);
                     return error.MetalKernelCompileFailed;
                 }
+                mlx.setFastMetalKernelWriteMask(k, 0);
                 g_trunk_qsa_barrier_knorm_kern = k;
                 break :blk_k k;
             };
@@ -4279,6 +4282,7 @@ pub const TrunkGroupKvPool = struct {
                 _ = std.c.pthread_mutex_unlock(&g_trunk_kv_pool_mu);
                 return error.MetalKernelCompileFailed;
             }
+            mlx.setFastMetalKernelWriteMask(k, 0);
             g_trunk_qsa_barrier_tail_kern = k;
             break :blk_k k;
         };

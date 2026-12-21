@@ -475,6 +475,7 @@ const KernelMeta = struct {
     header: []u8,
     ensure_row_contiguous: bool,
     atomic_outputs: bool,
+    declared_write_inputs: ?u32 = null,
 
     fn deinit(self: *KernelMeta, a: Allocator) void {
         a.free(self.name);
@@ -645,6 +646,15 @@ pub fn recordKernelNew(
         var m = meta_with_gen;
         m.deinit(a);
     };
+}
+
+pub fn recordKernelWriteMask(handle: raw_mlx.mlx_fast_metal_kernel, write_in_mask: u32) void {
+    const key = @intFromPtr(handle.ctx orelse return);
+    _ = std.c.pthread_mutex_lock(&g_meta_mu);
+    defer _ = std.c.pthread_mutex_unlock(&g_meta_mu);
+    if (g_kernels.getPtr(key)) |km| {
+        km.declared_write_inputs = if (write_in_mask == 0xFFFF_FFFF) null else write_in_mask;
+    }
 }
 
 /// Note: intentionally retains metadata on free because `metal_launch` deduplicates host-owned
@@ -4005,6 +4015,7 @@ pub fn hookFastMetalKernelApply(
         defer tmp_arena.deinit();
         const tmp_a = tmp_arena.allocator();
         var desc: ext.custom_kernel.KernelDesc = undefined;
+        var declared_write_inputs: ?u32 = null;
         var in_name_slices: [31][]const u8 = undefined;
         var out_name_slices: [16][]const u8 = undefined;
         var tmpls_duped: [32]ext.custom_kernel.TemplateBinding = undefined;
@@ -4013,6 +4024,7 @@ pub fn hookFastMetalKernelApply(
             defer _ = std.c.pthread_mutex_unlock(&g_meta_mu);
             const km = g_kernels.get(k_key) orelse return logFail("hookFastMetalKernelApply", "kernel vanished on miss");
             const cm = g_configs.get(c_key) orelse return logFail("hookFastMetalKernelApply", "config vanished on miss");
+            declared_write_inputs = km.declared_write_inputs;
             for (km.input_names, 0..) |s, i| in_name_slices[i] = tmp_a.dupe(u8, s) catch |err| return logFailErr("hookFastMetalKernelApply.dupeIn", err);
             for (km.output_names, 0..) |s, i| out_name_slices[i] = tmp_a.dupe(u8, s) catch |err| return logFailErr("hookFastMetalKernelApply.dupeOut", err);
             desc = .{
@@ -4023,6 +4035,9 @@ pub fn hookFastMetalKernelApply(
                 .header = tmp_a.dupe(u8, km.header) catch |err| return logFailErr("hookFastMetalKernelApply.dupeHeader", err),
                 .atomic_outputs = km.atomic_outputs,
             };
+            if (@hasField(ext.custom_kernel.KernelDesc, "write_inputs")) {
+                desc.write_inputs = declared_write_inputs;
+            }
             for (cm.templates.items, 0..) |tb, i| {
                 var tb_copy = tb;
                 tb_copy.name = tmp_a.dupe(u8, tb.name) catch |err| return logFailErr("hookFastMetalKernelApply.dupeTmpl", err);
@@ -4049,9 +4064,16 @@ pub fn hookFastMetalKernelApply(
             }
             return -1;
         };
-        // Delegate writable-input detection to Quicksilver's single-owner fail-closed scanner
-        // (respects `// @qs_write_inputs:` annotations when available and catches C-style `(device T*)` casts).
-        const write_in_mask = if (@hasDecl(ext.custom_kernel, "effectiveWriteInMask"))
+        // Resolve written-input bitmask via Quicksilver's single-owner `WriteSet.resolve`
+        // (with fallback for pre-WriteSet Quicksilver `main`).
+        const write_in_mask: u32 = if (@hasDecl(ext.custom_kernel, "WriteSet")) blk_ws: {
+            if (declared_write_inputs) |decl| {
+                ext.custom_kernel.WriteSet.checkDeclared(decl, n_ins) catch |err|
+                    return logFailErr("hookFastMetalKernelApply.checkDeclared", err);
+            }
+            const ws = ext.custom_kernel.WriteSet.resolve(declared_write_inputs, in_tensors[0..n_ins], 0);
+            break :blk_ws ws.may_write;
+        } else if (@hasDecl(ext.custom_kernel, "effectiveWriteInMask"))
             ext.custom_kernel.effectiveWriteInMask(desc)
         else
             ext.custom_kernel.computeWriteInMaskDesc(desc);

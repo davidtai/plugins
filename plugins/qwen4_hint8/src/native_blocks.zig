@@ -102,6 +102,7 @@ pub fn Blocks(
                 false,
             );
             if (kern.ctx == null) return error.MetalKernelCompileFailed;
+            mlx.setFastMetalKernelWriteMask(kern, 0);
             return kern;
         }
 

@@ -81,6 +81,7 @@ comptime {
         _ = precompiled_graph;
         _ = group_planner;
         _ = ple_gpu_gather;
+        _ = kit.mlx.turbonax_write_sets;
         if (@import("qs_options").has_quicksilver) {
             _ = @import("src/native_weights.zig");
         }
