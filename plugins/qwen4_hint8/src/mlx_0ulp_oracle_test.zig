@@ -1,4 +1,5 @@
-//! Permanent 0-ULP Differential Oracle Test: Stock `libmlx` vs Quicksilver `QUICKSILVER_MATH_ORDER=mlx`.
+//! Permanent 0-ULP Differential Oracle Test: Stock `libmlx` vs Quicksilver's `mlx_*` ABI, which always
+//! runs MLX's math order.
 //!
 //! Runs identical BF16/F32/Q4/Q2/I64/U64 inputs across Qwen4-35B-A3B, DFlash2, and all
 //! Round-1 Audit + Lean 4 counterexample boundary shapes through BOTH Stock `libmlx` (`mlx_c`)
@@ -3257,10 +3258,6 @@ fn benchQ4G64Batched(
 
 test "gpu-q4h8: MathOrder.mlx 0-ULP oracle vs Stock libmlx" {
     if (comptime !qs_opts.has_quicksilver) return error.SkipZigTest;
-    const prev_order = qs.getMathOrder();
-    qs.setMathOrder(.mlx);
-    defer qs.setMathOrder(prev_order);
-
     const alloc = std.heap.c_allocator;
     const sr = raw.mlx_default_gpu_stream_new();
     const sq = qs.mlx.gpuStream();

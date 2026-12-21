@@ -20,6 +20,8 @@ const raw_mlx = raw_kit.mlx;
 const mlx_c = @import("mlx_c");
 const qs = @import("quicksilver");
 const ext = qs.ext;
+/// The hooks stand in for `mlx_*` calls, so they run the `mlx_*` ABI's math order.
+const abi_order = qs.mlx.abi_order;
 
 const Allocator = std.mem.Allocator;
 
@@ -4223,7 +4225,7 @@ pub fn hookFastRmsNorm(res: *raw_mlx.mlx_array, x: raw_mlx.mlx_array, w: raw_mlx
         if (!w_val.isRowContiguous()) wt = ensureContiguousTensor(sess, w_val) catch |err| return logFailErr("hookFastRmsNorm.ensureContigW", err);
     }
     const dst = sess.allocArenaTensor(xt.shapeSlice(), xt.dtype) catch |err| return logFailErr("hookFastRmsNorm.allocTensor", err);
-    ext.ops.rmsNorm(sess.ctx.dev, &sess.ctx.pipelines, sess.enc, xt, wt, dst, eps) catch |err| return logFailErr("hookFastRmsNorm.rmsNorm", err);
+    ext.ops.rmsNorm(sess.ctx.dev, &sess.ctx.pipelines, sess.enc, xt, wt, dst, eps, abi_order) catch |err| return logFailErr("hookFastRmsNorm.rmsNorm", err);
     return assignSlot(sess, res, dst);
 }
 
@@ -4241,11 +4243,11 @@ pub fn hookMatmul(res: *raw_mlx.mlx_array, a: raw_mlx.mlx_array, b: raw_mlx.mlx_
         var w_nk = ext.Tensor.initContiguous(bt.mtl_buf, bt.byte_offset, bt.host_ptr, &.{ bt.shape[1], bt.shape[0] }, bt.dtype) catch |err| return logFailErr("hookMatmul.initContigNt", err);
         w_nk.patch_id = bt.patch_id;
         w_nk.patch_rel_offset = bt.patch_rel_offset;
-        ext.ops.bf16GemmNt(sess.ctx.dev, &sess.ctx.pipelines, sess.enc, at, w_nk, dst) catch |err| return logFailErr("hookMatmul.bf16GemmNt", err);
+        ext.ops.bf16GemmNt(sess.ctx.dev, &sess.ctx.pipelines, sess.enc, at, w_nk, dst, abi_order) catch |err| return logFailErr("hookMatmul.bf16GemmNt", err);
         sess.recordTrace("qs_bf16_gemm_nt", .{ 0, 0, 0 }, .{ 0, 0, 0 }, dst);
     } else {
         const b_rc = if (bt.isRowContiguous()) bt else (ensureContiguousTensor(sess, bt) catch |err| return logFailErr("hookMatmul.ensureContigB", err));
-        ext.ops.bf16GemmNn(sess.ctx.dev, &sess.ctx.pipelines, sess.enc, at, b_rc, dst) catch |err| return logFailErr("hookMatmul.bf16GemmNn", err);
+        ext.ops.bf16GemmNn(sess.ctx.dev, &sess.ctx.pipelines, sess.enc, at, b_rc, dst, abi_order) catch |err| return logFailErr("hookMatmul.bf16GemmNn", err);
         sess.recordTrace("qs_bf16_gemm_nn", .{ 0, 0, 0 }, .{ 0, 0, 0 }, dst);
     }
     return assignSlot(sess, res, dst);
@@ -4311,9 +4313,9 @@ pub fn hookQuantizedMatmul(
         scratch_opt = sess.allocArenaTensor(&.{s_len}, .uint8) catch |err| return logFailErr("hookQuantizedMatmul.allocScratch", err);
     }
     if (b == 4) {
-        ext.ops.q4G64GemmWithScratch(sess.ctx.dev, &sess.ctx.pipelines, sess.enc, xt, wt, st, bt, dst, scratch_opt) catch |err| return logFailErr("hookQuantizedMatmul.q4G64GemmWithScratch", err);
+        ext.ops.q4G64GemmWithScratch(sess.ctx.dev, &sess.ctx.pipelines, sess.enc, xt, wt, st, bt, dst, scratch_opt, abi_order) catch |err| return logFailErr("hookQuantizedMatmul.q4G64GemmWithScratch", err);
     } else {
-        ext.ops.q2G64GemmWithScratch(sess.ctx.dev, &sess.ctx.pipelines, sess.enc, xt, wt, st, bt, dst, scratch_opt) catch |err| return logFailErr("hookQuantizedMatmul.q2G64GemmWithScratch", err);
+        ext.ops.q2G64GemmWithScratch(sess.ctx.dev, &sess.ctx.pipelines, sess.enc, xt, wt, st, bt, dst, scratch_opt, abi_order) catch |err| return logFailErr("hookQuantizedMatmul.q2G64GemmWithScratch", err);
     }
     return assignSlot(sess, res, dst);
 }
@@ -4463,7 +4465,7 @@ pub fn hookSigmoid(res: *raw_mlx.mlx_array, a: raw_mlx.mlx_array) ?c_int {
     var src = resolveTensor(sess, a) catch |err| return logFailErr("hookSigmoid.resolveTensor", err);
     if (!src.isRowContiguous()) src = ensureContiguousTensor(sess, src) catch |err| return logFailErr("hookSigmoid.ensureContiguous", err);
     const dst = sess.allocArenaTensor(src.shapeSlice(), src.dtype) catch |err| return logFailErr("hookSigmoid.allocTensor", err);
-    ext.ops.sigmoid(sess.ctx.dev, &sess.ctx.pipelines, sess.enc, src, dst) catch |err| return logFailErr("hookSigmoid.sigmoid", err);
+    ext.ops.sigmoid(sess.ctx.dev, &sess.ctx.pipelines, sess.enc, src, dst, abi_order) catch |err| return logFailErr("hookSigmoid.sigmoid", err);
     return assignSlot(sess, res, dst);
 }
 
@@ -4529,21 +4531,42 @@ pub fn hookFastSdpa(
     if (is_causal and sk < sq) return logFail("hookFastSdpa", "causal sk < sq");
     const causal_off: u32 = if (is_causal) sk - sq else 0;
     const dst = sess.allocArenaTensor(qt.shapeSlice(), qt.dtype) catch |err| return logFailErr("hookFastSdpa.allocTensor", err);
-    const n_splits: u32 = if (sk > 64) @min(@as(u32, 64), (sk + 63) / 64) else 1;
-    if (n_splits > 1) {
-        const b_i: i32 = qt.shape[0];
-        const hq_i: i32 = qt.shape[1];
-        const sq_i: i32 = qt.shape[2];
-        const d_i: i32 = qt.shape[3];
-        const ns_i: i32 = @intCast(n_splits);
-        const pm = sess.allocArenaTensor(&.{ b_i * hq_i, sq_i, ns_i }, .float32) catch |err| return logFailErr("hookFastSdpa.allocPm", err);
-        const pl = sess.allocArenaTensor(&.{ b_i * hq_i, sq_i, ns_i }, .float32) catch |err| return logFailErr("hookFastSdpa.allocPl", err);
-        const po = sess.allocArenaTensor(&.{ b_i * hq_i, sq_i, ns_i, d_i }, .float32) catch |err| return logFailErr("hookFastSdpa.allocPo", err);
-        ext.ops.denseSdpaSplitKBf16(sess.ctx.dev, &sess.ctx.pipelines, sess.enc, qt, kt, vt, pm, pl, po, dst, scale, is_causal, causal_off, n_splits) catch |err| return logFailErr("hookFastSdpa.denseSdpaSplitKBf16", err);
+    const b_u = std.math.cast(u32, qt.shape[0]) orelse return logFail("hookFastSdpa", "batch cast overflow");
+    const hq_u = std.math.cast(u32, qt.shape[1]) orelse return logFail("hookFastSdpa", "hq cast overflow");
+    const hkv_u = std.math.cast(u32, kt.shape[1]) orelse return logFail("hookFastSdpa", "hkv cast overflow");
+    const d_u = std.math.cast(u32, qt.shape[3]) orelse return logFail("hookFastSdpa", "head dim cast overflow");
+    // Decode steps run the kernel mlx_fast_scaled_dot_product_attention picks; wider steps run its generic branch.
+    if (ext.ops.decodeMlxBf16Kernel(sess.ctx.dev, b_u, hq_u, hkv_u, sq, sk, d_u)) |kernel| {
+        var scratch: [3]?ext.Tensor = .{ null, null, null };
+        if (ext.ops.decodeMlxBf16Scratch(kernel, b_u, hq_u, sq, d_u)) |specs| {
+            for (specs, 0..) |spec, i| {
+                scratch[i] = sess.allocArenaTensor(spec.shape(), spec.dtype) catch |err| return logFailErr("hookFastSdpa.allocScratch", err);
+            }
+        }
+        ext.ops.sdpaDecodeMlxBf16(sess.ctx.dev, &sess.ctx.pipelines, sess.enc, kernel, qt, kt, vt, scratch, dst, scale, is_causal, causal_off, abi_order) catch |err| return logFailErr("hookFastSdpa.sdpaDecodeMlxBf16", err);
     } else {
-        ext.ops.denseSdpaBf16(sess.ctx.dev, &sess.ctx.pipelines, sess.enc, qt, kt, vt, dst, scale, is_causal, causal_off) catch |err| return logFailErr("hookFastSdpa.denseSdpaBf16", err);
+        ext.ops.sdpa(sess.ctx.dev, &sess.ctx.pipelines, sess.enc, qt, kt, vt, dst, scale, is_causal, causal_off, abi_order) catch |err| return logFailErr("hookFastSdpa.sdpa", err);
     }
     return assignSlot(sess, res, dst);
+}
+
+/// Test seam: runs `hookFastSdpa` in a session on `ctx` over q/k/v and returns its output tensor.
+pub fn fastSdpaInSessionForTest(ctx: *qs.Context, arena: *ext.Arena, enc: *ext.Encoder, q: ext.Tensor, k: ext.Tensor, v: ext.Tensor, scale: f32, causal: bool) !ext.Tensor {
+    if (comptime !builtin.is_test) @compileError("fastSdpaInSessionForTest is test-only");
+    var owned: std.ArrayListUnmanaged(ext.Buffer) = .empty;
+    defer owned.deinit(std.heap.c_allocator);
+    var sess: Session = .{ .ctx = ctx, .arena = arena, .const_arena = arena, .owned_const_bufs = &owned, .enc = enc, .stream = .{ .ctx = null } };
+    defer sess.deinit();
+    const qa = try sess.allocSlot(q);
+    const ka = try sess.allocSlot(k);
+    const va = try sess.allocSlot(v);
+    const prev = tls_session;
+    tls_session = &sess;
+    defer tls_session = prev;
+    var res: raw_mlx.mlx_array = .{ .ctx = null };
+    const rc = hookFastSdpa(&res, qa, ka, va, scale, if (causal) "causal" else null) orelse return error.NoSession;
+    if (rc != 0) return error.HookFailed;
+    return (sess.getSlot(res) orelse return error.HookFailed).tensor;
 }
 
 /// High-level `ext.llm` MoE router hook (`logits [..., E]` bf16 -> `inds [..., K]` i32, `scores [..., K]` dt).
