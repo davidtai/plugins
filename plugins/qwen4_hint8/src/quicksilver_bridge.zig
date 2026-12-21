@@ -853,14 +853,7 @@ const TraceRec = struct {
     out_t: ext.Tensor,
 };
 
-const ArenaAlloc = struct {
-    old_off: usize,
-    size: usize,
-    first_cmd: u32 = std.math.maxInt(u32),
-    last_cmd: u32 = 0,
-    new_off: usize = 0,
-    used: bool = false,
-};
+const ArenaAlloc = ext.replay.ArenaAlloc;
 
 const Session = struct {
     ctx: *qs.Context,
@@ -2289,14 +2282,13 @@ pub const DirectSession = struct {
         tls_session = self.prev_sess;
 
         const use_conc = !serialReplayEnabled();
-        const sched = try scheduleConcurrentGraph(
-            self.replay,
+        var sched = try self.replay.scheduleConcurrentGraph(
             self.sess.arena_allocs.items,
             self.cap_arena.buf.raw,
             0,
             use_conc,
         );
-        defer alloc.free(sched.cmd_waves);
+        defer sched.deinit(self.replay.allocator);
 
         // 2. Promote large unaliased `cap_arena` outputs (>= 64 KiB) directly into `g_shared_out_pool`
         //    so GPU writes straight into resident MLX buffers (zero CPU memcpy on `B=64` Hard TUI!).
@@ -2476,8 +2468,7 @@ pub const DirectSession = struct {
         //      compact resident SLC-hot `locked_arena` (~5-45 MiB instead of 3.5 GiB cold `cap_arena`!).
         var compacted_hw: usize = 0;
         if (self.sess.arena_allocs.items.len > 0) {
-            compacted_hw = try compactGraphArena(
-                self.replay,
+            compacted_hw = try self.replay.compactGraphArena(
                 out_specs,
                 self.sess.arena_allocs.items,
                 sched.cmd_waves,
@@ -2802,8 +2793,17 @@ pub fn compileGraph(
     // and `compactGraphArena`, so concurrent dispatches overlap on the 80-core GPU with zero
     // data races and zero arena aliasing across same-wave intermediates!
     const use_conc = !serialReplayEnabled();
-    const sched = try scheduleConcurrentGraph(&g.replay, sess.arena_allocs.items, cap_arena.buf.raw, g.in_count, use_conc);
-    defer alloc.free(sched.cmd_waves);
+    const patch_bufs = try alloc.alloc(?*anyopaque, g.in_count);
+    defer alloc.free(patch_bufs);
+    for (in_specs, 0..) |in_t, pi| patch_bufs[pi] = in_t.mtl_buf;
+    var sched = try g.replay.scheduleConcurrentGraphWithPatchBufs(
+        sess.arena_allocs.items,
+        cap_arena.buf.raw,
+        g.in_count,
+        patch_bufs,
+        use_conc,
+    );
+    defer sched.deinit(g.replay.allocator);
     g.use_concurrent = use_conc;
     g.n_waves = sched.n_waves;
 
@@ -2814,7 +2814,13 @@ pub fn compileGraph(
 
     // Compact dead intermediate allocations via exact wave-level liveness intervals and remap
     // every binding + out_spec from temporary `cap_arena` onto permanent `locked.arena`!
-    g.arena_hw = try compactGraphArena(&g.replay, out_specs, sess.arena_allocs.items, sched.cmd_waves, cap_arena.buf.raw, locked.arena);
+    g.arena_hw = try g.replay.compactGraphArena(
+        out_specs,
+        sess.arena_allocs.items,
+        sched.cmd_waves,
+        cap_arena.buf.raw,
+        locked.arena,
+    );
     const tc5 = if (logEnabled()) monoNs() else 0;
 
     // Pin all static buffers referenced by this ReplayGraph (arena, const_arena, model weights)
@@ -3053,257 +3059,30 @@ fn promotePooledOutputs(
     _ = ctx;
 }
 
-const ScheduleResult = struct {
-    cmd_waves: []u32,
-    n_waves: u32,
-};
+pub const TestArenaAlloc = ArenaAlloc;
+const ScheduleResult = ext.replay.ScheduleResult;
+const findArenaAlloc = ext.replay.findArenaAlloc;
 
-/// Optimal BFS level-order concurrent scheduler with exact RAW/WAW/WAR dependency barriers.
-/// - `cap_arena` allocations and dynamic `.patch_tensor` inputs use recorded read (`!b.is_write`)
-///   vs write (`b.is_write`) edges derived from `ext.custom_kernel.effectiveWriteInMask` / op binding
-///   read-write contracts (preserving in-place mutations like `gdnVerifyTreeBatchLazyCommitInplace`,
-///   trunk/df2 pool imports, and `df2_kv` ring writes with exact RAW/WAW/WAR barriers).
-/// - Static model weights / `const_arena` / `inline_bytes` are immutable read-only (zero barriers!).
-/// Returns `cmd_waves[ci]` (strictly ordered barrier wave per command) for hazard-free arena compaction.
-fn scheduleConcurrentGraph(
+/// Test seam exercising the exact scheduler used by `DirectSession.executeAndMaterialize`.
+pub fn scheduleDirectReplayForTest(
+    replay: *ext.ReplayGraph,
+    allocs: []const ArenaAlloc,
+    cap_raw: *anyopaque,
+    enable_concurrent: bool,
+) ext.Error!ScheduleResult {
+    return replay.scheduleConcurrentGraph(allocs, cap_raw, 0, enable_concurrent);
+}
+
+/// Test seam exercising the exact scheduler used by `compileGraph`.
+pub fn scheduleCompiledReplayForTest(
     replay: *ext.ReplayGraph,
     allocs: []const ArenaAlloc,
     cap_raw: *anyopaque,
     in_count: usize,
+    patch_bufs: []const ?*anyopaque,
     enable_concurrent: bool,
 ) ext.Error!ScheduleResult {
-    const a_mem = std.heap.c_allocator;
-    const n_cmds = replay.cmds.items.len;
-    const cmd_waves = a_mem.alloc(u32, n_cmds) catch return ext.Error.OutOfMemory;
-    errdefer a_mem.free(cmd_waves);
-    if (n_cmds == 0) return .{ .cmd_waves = cmd_waves, .n_waves = 0 };
-
-    if (!enable_concurrent) {
-        for (0..n_cmds) |ci| cmd_waves[ci] = @intCast(ci);
-        return .{ .cmd_waves = cmd_waves, .n_waves = @intCast(n_cmds) };
-    }
-
-    const n_res = allocs.len + in_count;
-    const last_write_lvl = a_mem.alloc(i32, n_res) catch return ext.Error.OutOfMemory;
-    defer a_mem.free(last_write_lvl);
-    @memset(last_write_lvl, -1);
-
-    const max_read_lvl = a_mem.alloc(i32, n_res) catch return ext.Error.OutOfMemory;
-    defer a_mem.free(max_read_lvl);
-    @memset(max_read_lvl, -1);
-
-    const orig_lvl = a_mem.alloc(i32, n_cmds) catch return ext.Error.OutOfMemory;
-    defer a_mem.free(orig_lvl);
-
-    for (replay.cmds.items, 0..) |cmd, ci| {
-        var lvl: i32 = 0;
-        if (cmd.barrier_before and ci > 0) {
-            lvl = @max(lvl, orig_lvl[ci - 1] + 1);
-        }
-        const start = cmd.binding_start;
-        const end = start + cmd.binding_count;
-        for (replay.bindings.items[start..end]) |b| {
-            var res_id: usize = undefined;
-            var is_w: bool = true;
-            if (b.kind == .buffer and b.mtl_buf == cap_raw) {
-                res_id = findArenaAlloc(allocs, b.offset_or_len) orelse return ext.Error.InvalidShape;
-                is_w = b.is_write;
-            } else if (b.kind == .patch_tensor) {
-                if (b.patch_id >= in_count) return ext.Error.InvalidShape;
-                res_id = allocs.len + b.patch_id;
-                is_w = b.is_write;
-            } else {
-                continue;
-            }
-            if (is_w) {
-                if (last_write_lvl[res_id] >= 0) lvl = @max(lvl, last_write_lvl[res_id] + 1);
-                if (max_read_lvl[res_id] >= 0) lvl = @max(lvl, max_read_lvl[res_id] + 1);
-            } else {
-                if (last_write_lvl[res_id] >= 0) lvl = @max(lvl, last_write_lvl[res_id] + 1);
-            }
-        }
-        orig_lvl[ci] = lvl;
-        for (replay.bindings.items[start..end]) |b| {
-            var res_id: usize = undefined;
-            var is_w: bool = true;
-            if (b.kind == .buffer and b.mtl_buf == cap_raw) {
-                res_id = findArenaAlloc(allocs, b.offset_or_len) orelse return ext.Error.InvalidShape;
-                is_w = b.is_write;
-            } else if (b.kind == .patch_tensor) {
-                res_id = allocs.len + b.patch_id;
-                is_w = b.is_write;
-            } else {
-                continue;
-            }
-            if (is_w) {
-                if (lvl > last_write_lvl[res_id]) last_write_lvl[res_id] = lvl;
-            } else {
-                if (lvl > max_read_lvl[res_id]) max_read_lvl[res_id] = lvl;
-            }
-        }
-    }
-
-    // Stably sort commands by `(orig_lvl[idx], idx)` (BFS level order, 100% deterministic!).
-    const perm = a_mem.alloc(usize, n_cmds) catch return ext.Error.OutOfMemory;
-    defer a_mem.free(perm);
-    for (0..n_cmds) |i| perm[i] = i;
-    const PermSort = struct {
-        lvls: []const i32,
-        pub fn lessThan(self: @This(), lhs: usize, rhs: usize) bool {
-            if (self.lvls[lhs] != self.lvls[rhs]) return self.lvls[lhs] < self.lvls[rhs];
-            return lhs < rhs;
-        }
-    };
-    std.mem.sort(usize, perm, PermSort{ .lvls = orig_lvl }, PermSort.lessThan);
-
-    const sorted_cmds = a_mem.alloc(ext.replay.DispatchCmd, n_cmds) catch return ext.Error.OutOfMemory;
-    defer a_mem.free(sorted_cmds);
-    var max_wave: u32 = 0;
-    for (perm, 0..) |orig_i, k| {
-        var c = replay.cmds.items[orig_i];
-        const w: u32 = @intCast(orig_lvl[orig_i]);
-        c.barrier_before = (k > 0 and orig_lvl[orig_i] > orig_lvl[perm[k - 1]]);
-        sorted_cmds[k] = c;
-        cmd_waves[k] = w;
-        if (w > max_wave) max_wave = w;
-    }
-    @memcpy(replay.cmds.items, sorted_cmds);
-    return .{ .cmd_waves = cmd_waves, .n_waves = max_wave + 1 };
-}
-
-fn findArenaAlloc(allocs: []const ArenaAlloc, off: usize) ?usize {
-    var lo: usize = 0;
-    var hi: usize = allocs.len;
-    while (lo < hi) {
-        const mid = lo + (hi - lo) / 2;
-        const a = allocs[mid];
-        if (off < a.old_off) {
-            hi = mid;
-        } else if (off >= a.old_off + a.size) {
-            lo = mid + 1;
-        } else {
-            return mid;
-        }
-    }
-    return null;
-}
-
-fn compactGraphArena(
-    replay: *ext.ReplayGraph,
-    out_specs: []ext.Tensor,
-    allocs: []ArenaAlloc,
-    cmd_waves: []const u32,
-    cap_raw: *anyopaque,
-    target_arena: *ext.Arena,
-) ext.Error!usize {
-    const a_mem = std.heap.c_allocator;
-    // 1. Compute exact [first_wave, last_wave] liveness interval for every allocation in `cap_raw`.
-    for (replay.cmds.items, 0..) |cmd, ci| {
-        const w_u32: u32 = cmd_waves[ci];
-        const start = cmd.binding_start;
-        const end = start + cmd.binding_count;
-        for (replay.bindings.items[start..end]) |b| {
-            if (b.kind == .buffer and b.mtl_buf == cap_raw) {
-                const ai = findArenaAlloc(allocs, b.offset_or_len) orelse return ext.Error.InvalidShape;
-                allocs[ai].used = true;
-                if (w_u32 < allocs[ai].first_cmd) allocs[ai].first_cmd = w_u32;
-                if (w_u32 > allocs[ai].last_cmd) allocs[ai].last_cmd = w_u32;
-            }
-        }
-    }
-    for (out_specs) |os| {
-        if (os.mtl_buf == cap_raw) {
-            const ai = findArenaAlloc(allocs, os.byte_offset) orelse return ext.Error.InvalidShape;
-            allocs[ai].used = true;
-            if (allocs[ai].first_cmd == std.math.maxInt(u32)) allocs[ai].first_cmd = 0;
-            allocs[ai].last_cmd = std.math.maxInt(u32);
-        }
-    }
-
-    // 2. Sort used allocation indices by (first_cmd, old_off) for greedy first-fit interval packing.
-    var order: std.ArrayListUnmanaged(usize) = .empty;
-    defer order.deinit(a_mem);
-    for (allocs, 0..) |al, i| {
-        if (al.used) order.append(a_mem, i) catch return ext.Error.OutOfMemory;
-    }
-    const SortCtx = struct {
-        allocs: []const ArenaAlloc,
-        pub fn lessThan(self: @This(), lhs: usize, rhs: usize) bool {
-            const a = self.allocs[lhs];
-            const b = self.allocs[rhs];
-            if (a.first_cmd != b.first_cmd) return a.first_cmd < b.first_cmd;
-            return a.old_off < b.old_off;
-        }
-    };
-    std.mem.sort(usize, order.items, SortCtx{ .allocs = allocs }, SortCtx.lessThan);
-
-    const LiveBlock = struct {
-        start: usize,
-        end: usize,
-        last_cmd: u32,
-    };
-    var active: std.ArrayListUnmanaged(LiveBlock) = .empty;
-    defer active.deinit(a_mem);
-
-    const target_cap = target_arena.capacity();
-    var compacted_hw: usize = 0;
-    for (order.items) |ai| {
-        const cur = &allocs[ai];
-        // Expire any block strictly dead BEFORE `cur.first_cmd` (strict `<` prevents aliasing
-        // an input and output of the same dispatch!).
-        var w: usize = 0;
-        for (active.items) |blk| {
-            if (blk.last_cmd >= cur.first_cmd) {
-                active.items[w] = blk;
-                w += 1;
-            }
-        }
-        active.items.len = w;
-
-        // Find lowest 256-byte-aligned gap `[cand, cand + cur.size)` (active is kept sorted by `start`).
-        var cand: usize = 0;
-        var insert_pos: usize = active.items.len;
-        for (active.items, 0..) |blk, bi| {
-            if (cand + cur.size <= blk.start) {
-                insert_pos = bi;
-                break;
-            }
-            if (blk.end > cand) {
-                cand = ext.types.alignUp(blk.end, qs.arena.ARENA_ALIGN);
-            }
-        }
-        const cand_end = std.math.add(usize, cand, cur.size) catch return ext.Error.ArenaOutOfMemory;
-        if (cand_end > target_cap) return ext.Error.ArenaOutOfMemory;
-        cur.new_off = cand;
-        if (cand_end > compacted_hw) compacted_hw = cand_end;
-        active.insert(a_mem, insert_pos, .{
-            .start = cand,
-            .end = cand_end,
-            .last_cmd = cur.last_cmd,
-        }) catch return ext.Error.OutOfMemory;
-    }
-
-    // 3. Remap every ReplayGraph binding + out_spec from `cap_raw` -> `target_arena.buf.raw`.
-    const dst_raw = target_arena.buf.raw;
-    const dst_ptr = target_arena.buf.ptr;
-    for (replay.bindings.items) |*b| {
-        if (b.kind == .buffer and b.mtl_buf == cap_raw) {
-            const ai = findArenaAlloc(allocs, b.offset_or_len) orelse return ext.Error.InvalidShape;
-            const delta = b.offset_or_len - allocs[ai].old_off;
-            b.mtl_buf = dst_raw;
-            b.offset_or_len = allocs[ai].new_off + delta;
-        }
-    }
-    for (out_specs) |*os| {
-        if (os.mtl_buf == cap_raw) {
-            const ai = findArenaAlloc(allocs, os.byte_offset) orelse return ext.Error.InvalidShape;
-            const delta = os.byte_offset - allocs[ai].old_off;
-            os.mtl_buf = dst_raw;
-            os.byte_offset = allocs[ai].new_off + delta;
-            os.host_ptr = if (dst_ptr) |p| p + os.byte_offset else null;
-        }
-    }
-    return compacted_hw;
+    return replay.scheduleConcurrentGraphWithPatchBufs(allocs, cap_raw, in_count, patch_bufs, enable_concurrent);
 }
 
 fn profileDirectCmds(ctx: *qs.Context, replay: *ext.ReplayGraph, sess: *Session, patches: []const ext.Tensor) void {
