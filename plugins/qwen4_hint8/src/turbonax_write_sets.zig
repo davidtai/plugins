@@ -1,6 +1,6 @@
 //! Exact audited write-input masks for pinned `turbonax` (`25b193e`) custom Metal kernels.
 //!
-//! Contains 20 exact in-place writers and 1347 exact read-only kernel names
+//! Contains 20 exact in-place writers and 1361 exact read-only kernel names
 //! across all `turbonax` modules reachable by `qwen4_hint8`. Zero prefix wildcards:
 //! any unknown kernel name returns `null` (fail-closed undeclared).
 
@@ -355,6 +355,10 @@ pub const TABLE = [_]Entry{
     .{ .name = "hint8_moe_swiglu_quant_from_splitk_wrow", .mask = 0 }, // read-only @ src/w8a8/hint8_moe_fused.zig:1264
     .{ .name = "hint8_moe_swiglu_rot", .mask = 0 }, // read-only @ src/w8a8/hint8_moe_fused.zig:1473
     .{ .name = "hint8_moe_swiglu_rot_dep", .mask = 0 }, // read-only @ src/w8a8/hint8_moe_fused.zig:1488
+    .{ .name = "msv_i8attn", .mask = 0 }, // read-only @ src/dit/int8_attn.zig:161
+    .{ .name = "msv_i8attn_vprep", .mask = 0 }, // read-only @ src/dit/int8_attn.zig:160
+    .{ .name = "msv_int8_quant_rows", .mask = 0 }, // read-only @ src/dit/int8_attn.zig:95
+    .{ .name = "msv_int8_quant_rows_contig", .mask = 0 }, // read-only @ src/dit/int8_attn.zig:95
     .{ .name = "msv_w8a8_gemm", .mask = 0 }, // read-only @ src/w8a8/w8a8.zig:100
     .{ .name = "msv_w8a8_swiglu", .mask = 0 }, // read-only @ src/w8a8/w8a8.zig:98
     .{ .name = "tnx_attn_gate_mul_quant_prefill", .mask = 0 }, // read-only @ src/qwen4/epilogue.zig:849
@@ -599,11 +603,17 @@ pub const TABLE = [_]Entry{
     .{ .name = "tnx_h8_mxfp8_to_rf", .mask = 0 }, // read-only @ src/w8a8/hint8_convert.zig:57
     .{ .name = "tnx_h8_nvfp4_to_rf", .mask = 0 }, // read-only @ src/w8a8/hint8_convert.zig:56
     .{ .name = "tnx_hc15_norm_down_silu_quant_rf_prefill_split_f16", .mask = 0 }, // read-only @ src/qwen4/hc.zig:1129
+    .{ .name = "tnx_hc15_norm_down_silu_quant_rf_prefill_split_f16_db2", .mask = 0 }, // read-only @ src/qwen4/hc.zig:1129
     .{ .name = "tnx_hc15_norm_down_silu_quant_rf_prefill_split_inj_f16", .mask = 0 }, // read-only @ src/qwen4/hc.zig:1130
+    .{ .name = "tnx_hc15_norm_down_silu_quant_rf_prefill_split_inj_f16_db2", .mask = 0 }, // read-only @ src/qwen4/hc.zig:1130
     .{ .name = "tnx_hc15_norm_down_silu_quant_rf_prefill_split_inj_regh", .mask = 0 }, // read-only @ src/qwen4/hc.zig:1126
+    .{ .name = "tnx_hc15_norm_down_silu_quant_rf_prefill_split_inj_regh_db2", .mask = 0 }, // read-only @ src/qwen4/hc.zig:1126
     .{ .name = "tnx_hc15_norm_down_silu_quant_rf_prefill_split_inj_regh_f16", .mask = 0 }, // read-only @ src/qwen4/hc.zig:1134
+    .{ .name = "tnx_hc15_norm_down_silu_quant_rf_prefill_split_inj_regh_f16_db2", .mask = 0 }, // read-only @ src/qwen4/hc.zig:1134
     .{ .name = "tnx_hc15_norm_down_silu_quant_rf_prefill_split_regh", .mask = 0 }, // read-only @ src/qwen4/hc.zig:1125
+    .{ .name = "tnx_hc15_norm_down_silu_quant_rf_prefill_split_regh_db2", .mask = 0 }, // read-only @ src/qwen4/hc.zig:1125
     .{ .name = "tnx_hc15_norm_down_silu_quant_rf_prefill_split_regh_f16", .mask = 0 }, // read-only @ src/qwen4/hc.zig:1133
+    .{ .name = "tnx_hc15_norm_down_silu_quant_rf_prefill_split_regh_f16_db2", .mask = 0 }, // read-only @ src/qwen4/hc.zig:1133
     .{ .name = "tnx_hc15_norm_write_down_det5_split", .mask = 0 }, // read-only @ src/qwen4/hc.zig:1219
     .{ .name = "tnx_hc15_norm_write_down_det5_split_db2", .mask = 0 }, // read-only @ src/qwen4/hc.zig:1219
     .{ .name = "tnx_hc15_norm_write_down_det5_split_f16", .mask = 0 }, // read-only @ src/qwen4/hc.zig:1220
@@ -644,7 +654,9 @@ pub const TABLE = [_]Entry{
     .{ .name = "tnx_hc_norm_down_silu_quant_rf_prefill", .mask = 0 }, // read-only @ src/qwen4/hc.zig:1089
     .{ .name = "tnx_hc_norm_down_silu_quant_rf_prefill_db2", .mask = 0 }, // read-only @ src/qwen4/hc.zig:1091
     .{ .name = "tnx_hc_norm_down_silu_quant_rf_prefill_split", .mask = 0 }, // read-only @ src/qwen4/hc.zig:1121
+    .{ .name = "tnx_hc_norm_down_silu_quant_rf_prefill_split_db2", .mask = 0 }, // read-only @ src/qwen4/hc.zig:1121
     .{ .name = "tnx_hc_norm_down_silu_quant_rf_prefill_split_inj", .mask = 0 }, // read-only @ src/qwen4/hc.zig:1122
+    .{ .name = "tnx_hc_norm_down_silu_quant_rf_prefill_split_inj_db2", .mask = 0 }, // read-only @ src/qwen4/hc.zig:1122
     .{ .name = "tnx_hc_norm_quant_dec", .mask = 0 }, // read-only @ src/qwen4/hc.zig:842
     .{ .name = "tnx_hc_norm_quant_dec_write", .mask = 0 }, // read-only @ src/qwen4/hc.zig:840
     .{ .name = "tnx_hc_norm_quant_prefill", .mask = 0 }, // read-only @ src/qwen4/hc.zig:855
@@ -660,7 +672,9 @@ pub const TABLE = [_]Entry{
     .{ .name = "tnx_hc_norm_write_down_silu_quant_rf_prefill", .mask = 0 }, // read-only @ src/qwen4/hc.zig:1090
     .{ .name = "tnx_hc_norm_write_down_silu_quant_rf_prefill_db2", .mask = 0 }, // read-only @ src/qwen4/hc.zig:1092
     .{ .name = "tnx_hc_norm_write_down_silu_quant_rf_prefill_split", .mask = 0 }, // read-only @ src/qwen4/hc.zig:1123
+    .{ .name = "tnx_hc_norm_write_down_silu_quant_rf_prefill_split_db2", .mask = 0 }, // read-only @ src/qwen4/hc.zig:1123
     .{ .name = "tnx_hc_norm_write_down_silu_quant_rf_prefill_split_inj", .mask = 0 }, // read-only @ src/qwen4/hc.zig:1124
+    .{ .name = "tnx_hc_norm_write_down_silu_quant_rf_prefill_split_inj_db2", .mask = 0 }, // read-only @ src/qwen4/hc.zig:1124
     .{ .name = "tnx_hc_router_parts_reduce_topk_gate", .mask = 0 }, // read-only @ src/qwen4/hc.zig:798
     .{ .name = "tnx_hc_silu_quant_rf", .mask = 0 }, // read-only @ src/qwen4/hc.zig:881
     .{ .name = "tnx_hc_silu_quant_rf_fast", .mask = 0 }, // read-only @ src/qwen4/hc.zig:879
@@ -1399,5 +1413,6 @@ test "qwen4_hint8: turbonax_write_sets sorted exact table" {
     try std.testing.expectEqual(@as(?u32, 1 << 0), lookup("tnx_qsa_kv_pool_append_batch"));
     try std.testing.expectEqual(@as(?u32, 1 << 7), lookup("hint4l_moe_hot_s1_ws_bf16"));
     try std.testing.expectEqual(@as(?u32, 0), lookup("tnx_qsa_score"));
+    try std.testing.expectEqual(@as(?u32, 0), lookup("msv_int8_quant_rows_contig"));
     try std.testing.expectEqual(@as(?u32, null), lookup("tnx_unknown_future_writer"));
 }
