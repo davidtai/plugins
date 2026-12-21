@@ -2079,40 +2079,32 @@ test "qwen4_hint8: DirectSession replay scheduler orders in-place external buffe
     // plus a distinct arena output at offset 0.
     {
         var b0 = replay.beginCmd();
-        try b0.bindBuffer(0, kv_raw, 0);
-        replay.bindings.items[replay.bindings.items.len - 1].is_write = true;
-        try b0.bindBuffer(1, cap_raw, 0);
-        replay.bindings.items[replay.bindings.items.len - 1].is_write = true;
+        try b0.bindTensor(0, try ext.Tensor.initContiguous(kv_raw, 0, null, &.{16}, .float32));
+        try b0.bindTensor(1, try ext.Tensor.initContiguous(cap_raw, 0, null, &.{16}, .float32));
         try b0.finish(dummy_pso, .{ 1, 1, 1 }, .{ 1, 1, 1 }, true, false);
     }
     // Cmd 1: later consumer reading external KV buffer (`is_write = false`, sub-offset 64)
     // and writing arena offset 256. Must wait for Cmd 0 via RAW barrier (wave 1).
     {
         var b1 = replay.beginCmd();
-        try b1.bindBuffer(0, kv_raw, 64);
-        replay.bindings.items[replay.bindings.items.len - 1].is_write = false;
-        try b1.bindBuffer(1, cap_raw, 256);
-        replay.bindings.items[replay.bindings.items.len - 1].is_write = true;
+        try b1.bindTensorReadOnly(0, try ext.Tensor.initContiguous(kv_raw, 64, null, &.{16}, .float32));
+        try b1.bindTensor(1, try ext.Tensor.initContiguous(cap_raw, 256, null, &.{16}, .float32));
         try b1.finish(dummy_pso, .{ 1, 1, 1 }, .{ 1, 1, 1 }, true, false);
     }
     // Cmd 2: second in-place write to external KV buffer (`is_write = true`, sub-offset 128)
     // and writing arena offset 512. Must wait for Cmd 1 via WAR/WAW barrier (wave 2).
     {
         var b2 = replay.beginCmd();
-        try b2.bindBuffer(0, kv_raw, 128);
-        replay.bindings.items[replay.bindings.items.len - 1].is_write = true;
-        try b2.bindBuffer(1, cap_raw, 512);
-        replay.bindings.items[replay.bindings.items.len - 1].is_write = true;
+        try b2.bindTensor(0, try ext.Tensor.initContiguous(kv_raw, 128, null, &.{16}, .float32));
+        try b2.bindTensor(1, try ext.Tensor.initContiguous(cap_raw, 512, null, &.{16}, .float32));
         try b2.finish(dummy_pso, .{ 1, 1, 1 }, .{ 1, 1, 1 }, true, false);
     }
     // Cmd 3: independent read of immutable external weight buffer (`weight_raw`, never written)
     // writing arena offset 768. Must remain in wave 0 with zero spurious barriers.
     {
         var b3 = replay.beginCmd();
-        try b3.bindBuffer(0, weight_raw, 0);
-        replay.bindings.items[replay.bindings.items.len - 1].is_write = false;
-        try b3.bindBuffer(1, cap_raw, 768);
-        replay.bindings.items[replay.bindings.items.len - 1].is_write = true;
+        try b3.bindTensorReadOnly(0, try ext.Tensor.initContiguous(weight_raw, 0, null, &.{16}, .float32));
+        try b3.bindTensor(1, try ext.Tensor.initContiguous(cap_raw, 768, null, &.{16}, .float32));
         try b3.finish(dummy_pso, .{ 1, 1, 1 }, .{ 1, 1, 1 }, true, false);
     }
 
@@ -2162,22 +2154,19 @@ test "qwen4_hint8: compileGraph replay scheduler unifies aliased patch_tensor an
         var b0 = replay.beginCmd();
         try b0.bindPatchSlot(0, 0);
         replay.bindings.items[replay.bindings.items.len - 1].is_write = true;
-        try b0.bindBuffer(1, cap_raw, 0);
-        replay.bindings.items[replay.bindings.items.len - 1].is_write = true;
+        try b0.bindTensor(1, try ext.Tensor.initContiguous(cap_raw, 0, null, &.{16}, .float32));
         try b0.finish(dummy_pso, .{ 1, 1, 1 }, .{ 1, 1, 1 }, true, false);
     }
     // Cmd 1: reads external `.buffer` binding backed by the same `kv_raw` at a sub-offset.
     {
         var b1 = replay.beginCmd();
-        try b1.bindBuffer(0, kv_raw, 128);
-        replay.bindings.items[replay.bindings.items.len - 1].is_write = false;
-        try b1.bindBuffer(1, cap_raw, 256);
-        replay.bindings.items[replay.bindings.items.len - 1].is_write = true;
+        try b1.bindTensorReadOnly(0, try ext.Tensor.initContiguous(kv_raw, 128, null, &.{16}, .float32));
+        try b1.bindTensor(1, try ext.Tensor.initContiguous(cap_raw, 256, null, &.{16}, .float32));
         try b1.finish(dummy_pso, .{ 1, 1, 1 }, .{ 1, 1, 1 }, true, false);
     }
 
-    const patch_bufs = [_]?*anyopaque{kv_raw};
-    var sched = try qs_b.bridge_impl.scheduleCompiledReplayForTest(&replay, &allocs, cap_raw, 1, &patch_bufs, true);
+    const patch_ts = [_]ext.Tensor{try ext.Tensor.initContiguous(kv_raw, 0, null, &.{64}, .float32)};
+    var sched = try qs_b.bridge_impl.scheduleCompiledReplayForTest(&replay, &allocs, cap_raw, &patch_ts, true);
     defer sched.deinit(alloc);
 
     try testing.expectEqual(@as(u32, 2), sched.n_waves);
@@ -2261,18 +2250,14 @@ test "qwen4_hint8: B1 (#1022) overlapping unequal WrapCache spans order whole->s
         defer replay.deinit();
         {
             var b0 = replay.beginCmd();
-            try b0.bindBuffer(0, v_whole.mtl_buf, v_whole.byte_offset);
-            replay.bindings.items[replay.bindings.items.len - 1].is_write = true;
-            try b0.bindBuffer(1, cap_raw, 0);
-            replay.bindings.items[replay.bindings.items.len - 1].is_write = true;
+            try b0.bindTensor(0, try ext.Tensor.initContiguous(v_whole.mtl_buf, v_whole.byte_offset, host_a.ptr, &.{@intCast(TOTAL / 4)}, .float32));
+            try b0.bindTensor(1, try ext.Tensor.initContiguous(cap_raw, 0, null, &.{16}, .float32));
             try b0.finish(dummy_pso, .{ 1, 1, 1 }, .{ 1, 1, 1 }, true, false);
         }
         {
             var b1 = replay.beginCmd();
-            try b1.bindBuffer(0, v_slice.mtl_buf, v_slice.byte_offset);
-            replay.bindings.items[replay.bindings.items.len - 1].is_write = false;
-            try b1.bindBuffer(1, cap_raw, 256);
-            replay.bindings.items[replay.bindings.items.len - 1].is_write = true;
+            try b1.bindTensorReadOnly(0, try ext.Tensor.initContiguous(v_slice.mtl_buf, v_slice.byte_offset, host_a.ptr + SLICE_OFF, &.{@intCast(SLICE_LEN / 4)}, .float32));
+            try b1.bindTensor(1, try ext.Tensor.initContiguous(cap_raw, 256, null, &.{16}, .float32));
             try b1.finish(dummy_pso, .{ 1, 1, 1 }, .{ 1, 1, 1 }, true, false);
         }
         var sched = try qs_b.bridge_impl.scheduleDirectReplayForTest(&replay, &allocs, cap_raw, true);
@@ -2293,18 +2278,14 @@ test "qwen4_hint8: B1 (#1022) overlapping unequal WrapCache spans order whole->s
         defer replay.deinit();
         {
             var b0 = replay.beginCmd();
-            try b0.bindBuffer(0, v_slice.mtl_buf, v_slice.byte_offset);
-            replay.bindings.items[replay.bindings.items.len - 1].is_write = true;
-            try b0.bindBuffer(1, cap_raw, 0);
-            replay.bindings.items[replay.bindings.items.len - 1].is_write = true;
+            try b0.bindTensor(0, try ext.Tensor.initContiguous(v_slice.mtl_buf, v_slice.byte_offset, host_b.ptr + SLICE_OFF, &.{@intCast(SLICE_LEN / 4)}, .float32));
+            try b0.bindTensor(1, try ext.Tensor.initContiguous(cap_raw, 0, null, &.{16}, .float32));
             try b0.finish(dummy_pso, .{ 1, 1, 1 }, .{ 1, 1, 1 }, true, false);
         }
         {
             var b1 = replay.beginCmd();
-            try b1.bindBuffer(0, v_whole.mtl_buf, v_whole.byte_offset);
-            replay.bindings.items[replay.bindings.items.len - 1].is_write = false;
-            try b1.bindBuffer(1, cap_raw, 256);
-            replay.bindings.items[replay.bindings.items.len - 1].is_write = true;
+            try b1.bindTensorReadOnly(0, try ext.Tensor.initContiguous(v_whole.mtl_buf, v_whole.byte_offset, host_b.ptr, &.{@intCast(TOTAL / 4)}, .float32));
+            try b1.bindTensor(1, try ext.Tensor.initContiguous(cap_raw, 256, null, &.{16}, .float32));
             try b1.finish(dummy_pso, .{ 1, 1, 1 }, .{ 1, 1, 1 }, true, false);
         }
         var sched = try qs_b.bridge_impl.scheduleDirectReplayForTest(&replay, &allocs, cap_raw, true);
@@ -2315,7 +2296,7 @@ test "qwen4_hint8: B1 (#1022) overlapping unequal WrapCache spans order whole->s
     }
 }
 
-test "qwen4_hint8: B2 live patch alias check delegates to core ReplayGraph.hasUnmodeledPatchAlias" {
+test "qwen4_hint8: B2 live patch alias check delegates to core ReplayGraph.checkLiveQuiet" {
     if (comptime !kit.has_quicksilver) return;
     const testing = std.testing;
     const ext = kit.qs.ext;
@@ -2345,12 +2326,9 @@ test "qwen4_hint8: B2 live patch alias check delegates to core ReplayGraph.hasUn
         .kernel_id = 0,
     };
 
-    var t_ext = try ext.Tensor.initContiguous(@ptrCast(&h_ext), 0, null, &.{1024}, .float32);
-    t_ext.host_ptr = @ptrCast(&buf_ext);
-    var t_a = try ext.Tensor.initContiguous(@ptrCast(&h_a), 0, null, &.{16}, .float32);
-    t_a.host_ptr = @ptrCast(&buf_a);
-    var t_b = try ext.Tensor.initContiguous(@ptrCast(&h_b), 0, null, &.{16}, .float32);
-    t_b.host_ptr = @ptrCast(&buf_b);
+    const t_ext = try ext.Tensor.initContiguous(@ptrCast(&h_ext), 0, &buf_ext, &.{1024}, .float32);
+    const t_a = try ext.Tensor.initContiguous(@ptrCast(&h_a), 0, &buf_a, &.{16}, .float32);
+    const t_b = try ext.Tensor.initContiguous(@ptrCast(&h_b), 0, &buf_b, &.{16}, .float32);
 
     const buildAndSchedule = struct {
         fn run(
@@ -2361,29 +2339,28 @@ test "qwen4_hint8: B2 live patch alias check delegates to core ReplayGraph.hasUn
             ext_t: ext.Tensor,
             ext_written: bool,
             patch1_written: bool,
-            compiled_bufs: []const ?*anyopaque,
+            compiled_patches: []const ext.Tensor,
         ) !ext.ReplayGraph {
             var replay = ext.ReplayGraph.init(allocator);
             errdefer replay.deinit();
             {
                 var b0 = replay.beginCmd();
-                try b0.bindPatchSlot(0, 0);
-                replay.bindings.items[replay.bindings.items.len - 1].is_write = false;
-                try b0.bindTensor(1, ext_t);
-                replay.bindings.items[replay.bindings.items.len - 1].is_write = ext_written;
-                try b0.bindBuffer(2, cap, 0);
-                replay.bindings.items[replay.bindings.items.len - 1].is_write = true;
+                var p0 = compiled_patches[0];
+                p0.patch_id = 0;
+                try b0.bindTensorReadOnly(0, p0);
+                if (ext_written) try b0.bindTensor(1, ext_t) else try b0.bindTensorReadOnly(1, ext_t);
+                try b0.bindTensor(2, try ext.Tensor.initContiguous(cap, 0, null, &.{16}, .float32));
                 try b0.finish(pso, .{ 1, 1, 1 }, .{ 1, 1, 1 }, true, false);
             }
             {
                 var b1 = replay.beginCmd();
-                try b1.bindPatchSlot(0, 1);
-                replay.bindings.items[replay.bindings.items.len - 1].is_write = patch1_written;
-                try b1.bindBuffer(1, cap, 256);
-                replay.bindings.items[replay.bindings.items.len - 1].is_write = true;
+                var p1 = compiled_patches[1];
+                p1.patch_id = 1;
+                if (patch1_written) try b1.bindTensor(0, p1) else try b1.bindTensorReadOnly(0, p1);
+                try b1.bindTensor(1, try ext.Tensor.initContiguous(cap, 256, null, &.{16}, .float32));
                 try b1.finish(pso, .{ 1, 1, 1 }, .{ 1, 1, 1 }, true, false);
             }
-            var sched = try qs_b.bridge_impl.scheduleCompiledReplayForTest(&replay, a_slice, cap, 2, compiled_bufs, true);
+            var sched = try qs_b.bridge_impl.scheduleCompiledReplayForTest(&replay, a_slice, cap, compiled_patches, true);
             sched.deinit(allocator);
             return replay;
         }
@@ -2391,11 +2368,12 @@ test "qwen4_hint8: B2 live patch alias check delegates to core ReplayGraph.hasUn
 
     var t_alias_same_handle = t_a;
     t_alias_same_handle.mtl_buf = @ptrCast(&h_ext);
+    t_alias_same_handle.host_ptr = &buf_ext;
     var t_alias_host_overlap = t_a;
     t_alias_host_overlap.mtl_buf = @ptrCast(&h_ext_dup);
-    t_alias_host_overlap.host_ptr = @ptrCast(&buf_ext[512]);
+    t_alias_host_overlap.host_ptr = buf_ext[512..].ptr;
 
-    // Cases 1–4: ext written, patch 1 written, compile-time disjoint patches [h_a, h_b].
+    // Cases 1–4: ext written, patch 1 written, compile-time disjoint patches [t_a, t_b].
     {
         var replay = try buildAndSchedule(
             testing.allocator,
@@ -2405,24 +2383,24 @@ test "qwen4_hint8: B2 live patch alias check delegates to core ReplayGraph.hasUn
             t_ext,
             true,
             true,
-            &.{ @ptrCast(&h_a), @ptrCast(&h_b) },
+            &.{ t_a, t_b },
         );
         defer replay.deinit();
 
         // 1. Disjoint live inputs matching compile-time snapshot -> allowed.
-        try testing.expect(!replay.hasUnmodeledPatchAlias(&.{ t_a, t_b }));
+        try replay.checkLiveQuiet(&.{ t_a, t_b }, .scheduled, .metal);
 
         // 2. Live patch 0 suddenly shares `h_ext` (a written external buffer NOT aliased at compile time) -> refused.
-        try testing.expect(replay.hasUnmodeledPatchAlias(&.{ t_alias_same_handle, t_b }));
+        try testing.expectError(ext.Error.UnsupportedOperation, replay.checkLiveQuiet(&.{ t_alias_same_handle, t_b }, .scheduled, .metal));
 
         // 3. Live patch 0 has a distinct Metal handle but overlaps `buf_ext` by host address range -> refused.
-        try testing.expect(replay.hasUnmodeledPatchAlias(&.{ t_alias_host_overlap, t_b }));
+        try testing.expectError(ext.Error.UnsupportedOperation, replay.checkLiveQuiet(&.{ t_alias_host_overlap, t_b }, .scheduled, .metal));
 
         // 4. Two live patches newly alias each other when patch 1 is written -> refused.
-        try testing.expect(replay.hasUnmodeledPatchAlias(&.{ t_b, t_b }));
+        try testing.expectError(ext.Error.UnsupportedOperation, replay.checkLiveQuiet(&.{ t_b, t_b }, .scheduled, .metal));
     }
 
-    // 5. If the alias WAS present at compile time (sample patch 0 == h_ext), matching live replay is allowed.
+    // 5. If the alias WAS present at compile time (sample patch 0 == t_alias_same_handle), matching live replay is allowed.
     {
         var replay = try buildAndSchedule(
             testing.allocator,
@@ -2432,10 +2410,10 @@ test "qwen4_hint8: B2 live patch alias check delegates to core ReplayGraph.hasUn
             t_ext,
             true,
             true,
-            &.{ @ptrCast(&h_ext), @ptrCast(&h_b) },
+            &.{ t_alias_same_handle, t_b },
         );
         defer replay.deinit();
-        try testing.expect(!replay.hasUnmodeledPatchAlias(&.{ t_alias_same_handle, t_b }));
+        try replay.checkLiveQuiet(&.{ t_alias_same_handle, t_b }, .scheduled, .metal);
     }
 
     // 6. Read-only external buffer + read-only patch 0 aliasing -> allowed (no mutable hazard).
@@ -2448,9 +2426,174 @@ test "qwen4_hint8: B2 live patch alias check delegates to core ReplayGraph.hasUn
             t_ext,
             false,
             false,
-            &.{ @ptrCast(&h_a), @ptrCast(&h_b) },
+            &.{ t_a, t_b },
         );
         defer replay.deinit();
-        try testing.expect(!replay.hasUnmodeledPatchAlias(&.{ t_alias_same_handle, t_b }));
+        try replay.checkLiveQuiet(&.{ t_alias_same_handle, t_b }, .scheduled, .metal);
     }
+}
+
+test "qwen4_hint8: R2 DirectSession splice updates host_lo/host_hi from live input via core resolvePatch" {
+    if (comptime !kit.has_quicksilver) return;
+    const testing = std.testing;
+    const ext = kit.qs.ext;
+
+    var buf_a: [4096]u8 align(16) = @splat(0);
+    var buf_b: [4096]u8 align(16) = @splat(0);
+    var cap_sentinel: u64 = 0xCAFE;
+    const cap_raw: *anyopaque = @ptrCast(&cap_sentinel);
+    var h_a: u64 = 1;
+    var h_b: u64 = 2;
+    var h_writer_b: u64 = 3;
+    var h_writer_a: u64 = 4;
+
+    const allocs = [_]qs_b.bridge_impl.TestArenaAlloc{
+        .{ .old_off = 0, .size = 256 },
+        .{ .old_off = 256, .size = 256 },
+    };
+    const vt = kit.qs.backend.stubVTable(.metal);
+    const dummy_pso: kit.qs.device.Pipeline = .{
+        .vt = &vt,
+        .raw = cap_raw,
+        .max_tg_threads = 256,
+        .simd_width = 32,
+        .static_tg_memory_bytes = null,
+        .math_mode = .fast,
+        .kernel_id = 0,
+    };
+
+    var t_cap_a = try ext.Tensor.initContiguous(@ptrCast(&h_a), 0, &buf_a, &.{1024}, .float32);
+    t_cap_a.patch_id = 0;
+    const t_live_b = try ext.Tensor.initContiguous(@ptrCast(&h_b), 0, &buf_b, &.{1024}, .float32);
+    const t_writer_b = try ext.Tensor.initContiguous(@ptrCast(&h_writer_b), 0, &buf_b, &.{1024}, .float32);
+    const t_writer_a = try ext.Tensor.initContiguous(@ptrCast(&h_writer_a), 0, &buf_a, &.{1024}, .float32);
+
+    // Case 1 (P-W1a missed hazard): segment captured with input at A, spliced with live input at B,
+    // and a second handle writes B in the same graph. Scheduler MUST refuse Metal dual-handle alias.
+    {
+        var replay = ext.ReplayGraph.init(testing.allocator);
+        defer replay.deinit();
+        {
+            var b0 = replay.beginCmd();
+            try b0.bindTensor(0, t_writer_b);
+            try b0.bindTensor(1, try ext.Tensor.initContiguous(cap_raw, 0, null, &.{16}, .float32));
+            try b0.finish(dummy_pso, .{ 1, 1, 1 }, .{ 1, 1, 1 }, true, false);
+        }
+        {
+            var b1 = replay.beginCmd();
+            try b1.bindTensorReadOnly(0, t_cap_a);
+            const p_idx = replay.bindings.items.len - 1;
+            try qs_b.bridge_impl.splicePatchBinding(&replay.bindings.items[p_idx], t_live_b);
+            try b1.bindTensor(1, try ext.Tensor.initContiguous(cap_raw, 256, null, &.{16}, .float32));
+            try b1.finish(dummy_pso, .{ 1, 1, 1 }, .{ 1, 1, 1 }, true, false);
+        }
+        if (qs_b.bridge_impl.scheduleDirectReplayForTest(&replay, &allocs, cap_raw, true)) |sched_val| {
+            var s_mut = sched_val;
+            s_mut.deinit(testing.allocator);
+            return error.TestExpectedError;
+        } else |err| {
+            try testing.expectEqual(ext.Error.UnsupportedOperation, err);
+        }
+    }
+
+    // Case 2 (P-W1b spurious refusal): segment captured with input at A, spliced with live input at B,
+    // and another handle writes A (now reused for an unrelated tensor). Scheduler MUST pass (1 wave).
+    {
+        var replay = ext.ReplayGraph.init(testing.allocator);
+        defer replay.deinit();
+        {
+            var b0 = replay.beginCmd();
+            try b0.bindTensor(0, t_writer_a);
+            try b0.bindTensor(1, try ext.Tensor.initContiguous(cap_raw, 0, null, &.{16}, .float32));
+            try b0.finish(dummy_pso, .{ 1, 1, 1 }, .{ 1, 1, 1 }, true, false);
+        }
+        {
+            var b1 = replay.beginCmd();
+            try b1.bindTensorReadOnly(0, t_cap_a);
+            const p_idx = replay.bindings.items.len - 1;
+            try qs_b.bridge_impl.splicePatchBinding(&replay.bindings.items[p_idx], t_live_b);
+            try b1.bindTensor(1, try ext.Tensor.initContiguous(cap_raw, 256, null, &.{16}, .float32));
+            try b1.finish(dummy_pso, .{ 1, 1, 1 }, .{ 1, 1, 1 }, true, false);
+        }
+        var sched = try qs_b.bridge_impl.scheduleDirectReplayForTest(&replay, &allocs, cap_raw, true);
+        defer sched.deinit(testing.allocator);
+        try testing.expectEqual(@as(u32, 1), sched.n_waves);
+    }
+}
+
+test "qwen4_hint8: P-R3 ring-slot chooser flips to alternate slot when live input is an offset view into preferred slot" {
+    if (comptime !kit.has_quicksilver) return;
+    const testing = std.testing;
+    const ext = kit.qs.ext;
+
+    var slot0_mem: [4096]u8 align(16) = @splat(0);
+    var slot1_mem: [4096]u8 align(16) = @splat(0);
+    var cap_sentinel: u64 = 0xCAFE;
+    const cap_raw: *anyopaque = @ptrCast(&cap_sentinel);
+    var h_s0: u64 = 10;
+    var h_s1: u64 = 11;
+
+    const allocs = [_]qs_b.bridge_impl.TestArenaAlloc{
+        .{ .old_off = 0, .size = 256 },
+    };
+    const vt = kit.qs.backend.stubVTable(.metal);
+    const dummy_pso: kit.qs.device.Pipeline = .{
+        .vt = &vt,
+        .raw = cap_raw,
+        .max_tg_threads = 256,
+        .simd_width = 32,
+        .static_tg_memory_bytes = null,
+        .math_mode = .fast,
+        .kernel_id = 0,
+    };
+
+    const t_slot0 = try ext.Tensor.initContiguous(@ptrCast(&h_s0), 0, &slot0_mem, &.{256}, .float32);
+    const t_slot1 = try ext.Tensor.initContiguous(@ptrCast(&h_s1), 0, &slot1_mem, &.{256}, .float32);
+    // Live input 0 is an interior offset view into slot 0 (`byte_offset = 64 != 0` -> old base-ptr check missed this!).
+    const t_view_of_slot0 = try ext.Tensor.initContiguous(@ptrCast(&h_s0), 64, slot0_mem[64..].ptr, &.{64}, .float32);
+
+    var replay = ext.ReplayGraph.init(testing.allocator);
+    defer replay.deinit();
+    {
+        var b0 = replay.beginCmd();
+        var p0 = t_slot1;
+        p0.patch_id = 0;
+        try b0.bindTensorReadOnly(0, p0);
+        try b0.bindTensor(1, try ext.Tensor.initContiguous(cap_raw, 0, null, &.{64}, .float32));
+        try b0.finish(dummy_pso, .{ 1, 1, 1 }, .{ 1, 1, 1 }, true, false);
+    }
+    var sched = try qs_b.bridge_impl.scheduleCompiledReplayForTest(&replay, &allocs, cap_raw, &.{t_slot1}, true);
+    sched.deinit(testing.allocator);
+
+    // Promote cap_raw output to post-schedule patch slot 1 via core `toPatch`.
+    const cap_base: ext.replay.SlotBinding.Base = .{ .raw = cap_raw, .host_ptr = null, .off = 0 };
+    for (replay.bindings.items) |*b| {
+        if (b.kind == .buffer and b.bind_buf == cap_raw) {
+            b.toPatch(1, cap_base);
+        }
+    }
+
+    const chosen = try qs_b.bridge_impl.chooseRingSlotForTest(
+        &replay,
+        0, // preferred slot 0 collides with `t_view_of_slot0`
+        &.{t_view_of_slot0},
+        &.{.{ t_slot0, t_slot1 }},
+        .metal,
+    );
+    try testing.expectEqual(@as(usize, 1), chosen);
+}
+
+test "qwen4_hint8: CbC step 3 recordKernelWriteMask refuses mutation after first apply" {
+    if (comptime !kit.has_quicksilver) return;
+    const testing = std.testing;
+    const ext = kit.qs.ext;
+
+    var fake_ctx: u64 = 0x5555;
+    const handle: kit.mlx.mlx_fast_metal_kernel = .{ .ctx = @ptrCast(&fake_ctx) };
+    qs_b.bridge_impl.registerDummyKernelForTest(handle);
+    try qs_b.bridge_impl.recordKernelWriteMask(handle, 1 << 1);
+    qs_b.bridge_impl.markKernelAppliedForTest(handle);
+    // Idempotent re-declaration with same mask passes; changing mask after first apply MUST fail.
+    try qs_b.bridge_impl.recordKernelWriteMask(handle, 1 << 1);
+    try testing.expectError(ext.Error.UnsupportedOperation, qs_b.bridge_impl.recordKernelWriteMask(handle, 0));
 }
