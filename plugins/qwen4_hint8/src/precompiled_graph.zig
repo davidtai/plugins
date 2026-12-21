@@ -2129,11 +2129,13 @@ test "qwen4_hint8: DirectSession replay scheduler orders in-place external buffe
         .{ .old_off = 768, .size = 256 },
     };
 
+    const vt = kit.qs.backend.stubVTable(.metal);
     const dummy_pso: kit.qs.device.Pipeline = .{
-        .vt = undefined,
+        .vt = &vt,
         .raw = cap_raw,
         .max_tg_threads = 256,
         .simd_width = 32,
+        .static_tg_memory_bytes = null,
         .math_mode = .fast,
         .kernel_id = 0,
     };
@@ -2209,11 +2211,13 @@ test "qwen4_hint8: compileGraph replay scheduler unifies aliased patch_tensor an
         .{ .old_off = 256, .size = 256 },
     };
 
+    const vt = kit.qs.backend.stubVTable(.metal);
     const dummy_pso: kit.qs.device.Pipeline = .{
-        .vt = undefined,
+        .vt = &vt,
         .raw = cap_raw,
         .max_tg_threads = 256,
         .simd_width = 32,
+        .static_tg_memory_bytes = null,
         .math_mode = .fast,
         .kernel_id = 0,
     };
@@ -2245,4 +2249,203 @@ test "qwen4_hint8: compileGraph replay scheduler unifies aliased patch_tensor an
     try testing.expectEqualSlices(u32, &.{ 0, 1 }, sched.cmd_waves);
     try testing.expect(!replay.cmds.items[0].barrier_before);
     try testing.expect(replay.cmds.items[1].barrier_before);
+}
+
+test "qwen4_hint8: B1 (#1022) overlapping unequal WrapCache spans order whole->slice and slice->whole RAW" {
+    if (comptime !kit.has_quicksilver) return;
+    const testing = std.testing;
+    const ext = kit.qs.ext;
+    const alloc = std.heap.c_allocator;
+
+    const FakeWrap = struct {
+        var next_id: usize = 0x50000;
+        fn wrapHostNoCopy(_: *anyopaque, _: *anyopaque, _: usize) kit.qs.Error!*anyopaque {
+            const id = next_id;
+            next_id += 0x10;
+            return @ptrFromInt(id);
+        }
+        fn bufRelease(_: *anyopaque) void {}
+        fn makeVt() kit.qs.backend.VTable {
+            var vt = kit.qs.backend.stubVTable(.metal);
+            vt.bufferWrapHostNoCopy = wrapHostNoCopy;
+            vt.bufferRelease = bufRelease;
+            return vt;
+        }
+    };
+    const vt = FakeWrap.makeVt();
+    var wraps = kit.qs.WrapCache.initWithVTable(testing.allocator, &vt);
+    defer wraps.deinit();
+
+    var dev_sentinel: u64 = 1;
+    var cap_sentinel: u64 = 2;
+    const cap_raw: *anyopaque = @ptrCast(&cap_sentinel);
+    var prof_1022: kit.qs.quickdevice.DeviceProfile = .{};
+    defer prof_1022.deinit(testing.allocator);
+    try prof_1022.setField(testing.allocator, .page_size, 16384, .host);
+    try prof_1022.setField(testing.allocator, .max_buffer_bytes, 64 * 1024 * 1024, .host);
+    try prof_1022.setField(testing.allocator, .recommended_working_set_bytes, 128 * 1024 * 1024, .host);
+    const facts_1022 = try kit.qs.device_facts.initForTest(&prof_1022);
+    defer kit.qs.device_facts.deinitForTest(facts_1022);
+    const dev: kit.qs.Device = .{
+        .vt = &vt,
+        .raw = @ptrCast(&dev_sentinel),
+        .info = .{ .backend = .metal },
+        .env = try kit.qs.config.snapshot(),
+        .facts = facts_1022,
+    };
+
+    const PG: usize = 16384;
+    const TOTAL: usize = 4 * PG;
+    const SLICE_OFF: usize = PG;
+    const SLICE_LEN: usize = PG;
+    const host_a = try testing.allocator.alignedAlloc(u8, .fromByteUnits(16384), TOTAL);
+    defer testing.allocator.free(host_a);
+    const host_b = try testing.allocator.alignedAlloc(u8, .fromByteUnits(16384), TOTAL);
+    defer testing.allocator.free(host_b);
+
+    const allocs = [_]qs_b.bridge_impl.TestArenaAlloc{
+        .{ .old_off = 0, .size = 256 },
+        .{ .old_off = 256, .size = 256 },
+    };
+    const dummy_pso: kit.qs.device.Pipeline = .{
+        .vt = &vt,
+        .raw = cap_raw,
+        .max_tg_threads = 256,
+        .simd_width = 32,
+        .static_tg_memory_bytes = null,
+        .math_mode = .fast,
+        .kernel_id = 0,
+    };
+
+    // 1. Whole wrapped first, then inner slice: Cmd 0 writes whole, Cmd 1 reads slice -> MUST order (2 waves).
+    {
+        const v_whole = try wraps.wrapExternal(dev, host_a.ptr, TOTAL);
+        const v_slice = try wraps.wrapExternal(dev, host_a.ptr + SLICE_OFF, SLICE_LEN);
+        var replay = ext.ReplayGraph.init(alloc);
+        defer replay.deinit();
+        {
+            var b0 = replay.beginCmd();
+            try b0.bindBuffer(0, v_whole.mtl_buf, v_whole.byte_offset);
+            replay.bindings.items[replay.bindings.items.len - 1].is_write = true;
+            try b0.bindBuffer(1, cap_raw, 0);
+            replay.bindings.items[replay.bindings.items.len - 1].is_write = true;
+            try b0.finish(dummy_pso, .{ 1, 1, 1 }, .{ 1, 1, 1 }, true, false);
+        }
+        {
+            var b1 = replay.beginCmd();
+            try b1.bindBuffer(0, v_slice.mtl_buf, v_slice.byte_offset);
+            replay.bindings.items[replay.bindings.items.len - 1].is_write = false;
+            try b1.bindBuffer(1, cap_raw, 256);
+            replay.bindings.items[replay.bindings.items.len - 1].is_write = true;
+            try b1.finish(dummy_pso, .{ 1, 1, 1 }, .{ 1, 1, 1 }, true, false);
+        }
+        var sched = try qs_b.bridge_impl.scheduleDirectReplayForTest(&replay, &allocs, cap_raw, true);
+        defer sched.deinit(alloc);
+        try testing.expectEqual(@as(u32, 2), sched.n_waves);
+        try testing.expectEqualSlices(u32, &.{ 0, 1 }, sched.cmd_waves);
+        try testing.expect(replay.cmds.items[1].barrier_before);
+    }
+
+    // 2. Reverse order: inner slice wrapped first, then whole wrapped -> subsequent slice wrap converges
+    //    onto whole handle; Cmd 0 writes slice, Cmd 1 reads whole -> MUST order (2 waves).
+    {
+        _ = try wraps.wrapExternal(dev, host_b.ptr + SLICE_OFF, SLICE_LEN);
+        const v_whole = try wraps.wrapExternal(dev, host_b.ptr, TOTAL);
+        const v_slice = try wraps.wrapExternal(dev, host_b.ptr + SLICE_OFF, SLICE_LEN);
+        var replay = ext.ReplayGraph.init(alloc);
+        defer replay.deinit();
+        {
+            var b0 = replay.beginCmd();
+            try b0.bindBuffer(0, v_slice.mtl_buf, v_slice.byte_offset);
+            replay.bindings.items[replay.bindings.items.len - 1].is_write = true;
+            try b0.bindBuffer(1, cap_raw, 0);
+            replay.bindings.items[replay.bindings.items.len - 1].is_write = true;
+            try b0.finish(dummy_pso, .{ 1, 1, 1 }, .{ 1, 1, 1 }, true, false);
+        }
+        {
+            var b1 = replay.beginCmd();
+            try b1.bindBuffer(0, v_whole.mtl_buf, v_whole.byte_offset);
+            replay.bindings.items[replay.bindings.items.len - 1].is_write = false;
+            try b1.bindBuffer(1, cap_raw, 256);
+            replay.bindings.items[replay.bindings.items.len - 1].is_write = true;
+            try b1.finish(dummy_pso, .{ 1, 1, 1 }, .{ 1, 1, 1 }, true, false);
+        }
+        var sched = try qs_b.bridge_impl.scheduleDirectReplayForTest(&replay, &allocs, cap_raw, true);
+        defer sched.deinit(alloc);
+        try testing.expectEqual(@as(u32, 2), sched.n_waves);
+        try testing.expectEqualSlices(u32, &.{ 0, 1 }, sched.cmd_waves);
+        try testing.expect(replay.cmds.items[1].barrier_before);
+    }
+}
+
+test "qwen4_hint8: B2 live patch alias check refuses unmodeled external or cross-patch mutable aliases" {
+    if (comptime !kit.has_quicksilver) return;
+    const testing = std.testing;
+    const ext = kit.qs.ext;
+
+    var buf_a: [4096]u8 align(16) = @splat(0);
+    var buf_b: [4096]u8 align(16) = @splat(0);
+    var buf_ext: [4096]u8 align(16) = @splat(0);
+    var h_a: u64 = 1;
+    var h_b: u64 = 2;
+    var h_ext: u64 = 3;
+    var h_ext_dup: u64 = 4;
+
+    var compiled_patch_bufs = [_]?*anyopaque{ @ptrCast(&h_a), @ptrCast(&h_b) };
+    var patch_is_written = [_]bool{ false, true };
+    var ext_alias_bufs = [_]qs_b.bridge_impl.ExtAliasInfo{
+        .{
+            .mtl_buf = @ptrCast(&h_ext),
+            .host_start = @intFromPtr(&buf_ext[0]),
+            .host_end = @intFromPtr(&buf_ext[0]) + buf_ext.len,
+            .is_written = true,
+        },
+    };
+
+    var g: qs_b.bridge_impl.QsGraph = .{
+        .domain = .trunk,
+        .const_arena = undefined,
+        .replay = ext.ReplayGraph.init(testing.allocator),
+        .in_count = 2,
+        .out_specs = &.{},
+        .compiled_patch_bufs = &compiled_patch_bufs,
+        .patch_is_written = &patch_is_written,
+        .ext_alias_bufs = &ext_alias_bufs,
+        .use_concurrent = true,
+        .arena_hw = 0,
+    };
+    defer g.replay.deinit();
+
+    const t_a = try ext.Tensor.initContiguous(@ptrCast(&h_a), 0, null, &.{16}, .float32);
+    var t_a_host = t_a;
+    t_a_host.host_ptr = @ptrCast(&buf_a);
+    const t_b = try ext.Tensor.initContiguous(@ptrCast(&h_b), 0, null, &.{16}, .float32);
+    var t_b_host = t_b;
+    t_b_host.host_ptr = @ptrCast(&buf_b);
+
+    // 1. Disjoint live inputs matching compile-time snapshot -> allowed.
+    try testing.expect(!g.hasUnmodeledLivePatchAlias(&.{ t_a_host, t_b_host }));
+
+    // 2. Live patch 0 suddenly shares `h_ext` (a written external buffer NOT aliased at compile time) -> refused.
+    var t_alias_same_handle = t_a_host;
+    t_alias_same_handle.mtl_buf = @ptrCast(&h_ext);
+    try testing.expect(g.hasUnmodeledLivePatchAlias(&.{ t_alias_same_handle, t_b_host }));
+
+    // 3. Live patch 0 has a distinct Metal handle but overlaps `buf_ext` by host address range -> refused.
+    var t_alias_host_overlap = t_a_host;
+    t_alias_host_overlap.mtl_buf = @ptrCast(&h_ext_dup);
+    t_alias_host_overlap.host_ptr = @ptrCast(&buf_ext[512]);
+    try testing.expect(g.hasUnmodeledLivePatchAlias(&.{ t_alias_host_overlap, t_b_host }));
+
+    // 4. Two live patches newly alias each other when patch 1 is written -> refused.
+    try testing.expect(g.hasUnmodeledLivePatchAlias(&.{ t_b_host, t_b_host }));
+
+    // 5. If the alias WAS present at compile time (sample patch 0 == h_ext), matching live replay is allowed.
+    compiled_patch_bufs[0] = @ptrCast(&h_ext);
+    try testing.expect(!g.hasUnmodeledLivePatchAlias(&.{ t_alias_same_handle, t_b_host }));
+    compiled_patch_bufs[0] = @ptrCast(&h_a);
+
+    // 6. Read-only external buffer + read-only patch 0 aliasing -> allowed (no mutable hazard).
+    ext_alias_bufs[0].is_written = false;
+    try testing.expect(!g.hasUnmodeledLivePatchAlias(&.{ t_alias_same_handle, t_b_host }));
 }
