@@ -26,28 +26,11 @@ const Source = kit.abi.quant.Source;
 const Str = kit.abi.quant.Str;
 const AbiArray = kit.abi.quant.Array;
 
-/// Adapters bridging `ShardedSafetensors` / `AlignedWeightArena` / `WrapCache` residency
-/// callbacks to `qs.Context` (routing through `ctx.queue`'s vtable).
-fn makeResidentCb(ctx_raw: ?*anyopaque, buf_raw: *anyopaque) void {
-    if (ctx_raw) |p| {
-        const ctx: *qs.Context = @ptrCast(@alignCast(p));
-        ctx.makeBufferResident(buf_raw);
-    }
-}
-
-fn evictResidentCb(ctx_raw: ?*anyopaque, buf_raw: *anyopaque) void {
-    if (ctx_raw) |p| {
-        const ctx: *qs.Context = @ptrCast(@alignCast(p));
-        ctx.evictBufferResident(buf_raw);
-    }
-}
-
 fn copyAlignedMeta(
     arena: *qs.AlignedWeightArena,
     ctx: *qs.Context,
     src_bytes: []const u8,
     meta: qs.weights.TensorMeta,
-    resident_fn: ?*const fn (?*anyopaque, *anyopaque) void,
 ) !qs.Tensor {
     const dt = meta.dtype orelse return error.UnsupportedDType;
     return arena.copyAligned(
@@ -55,8 +38,6 @@ fn copyAlignedMeta(
         src_bytes,
         meta.shape[0..meta.ndim],
         dt,
-        @ptrCast(ctx),
-        resident_fn,
     );
 }
 
@@ -134,11 +115,6 @@ pub const NativeWeightSource = struct {
         var shards = shards_in;
         errdefer shards.deinit();
 
-        const resident_fn: ?*const fn (?*anyopaque, *anyopaque) void = if (ctx.queue.supportsResidency())
-            &makeResidentCb
-        else
-            null;
-
         // If `makeAllShardsResident` fails partway through shard k, shards 0..k-1 are already
         // wrapped & resident; this LIFO errdefer evicts them strictly before `shards.deinit()` unmaps.
         var registered_any = false;
@@ -146,8 +122,7 @@ pub const NativeWeightSource = struct {
             evictShardsFromContext(ctx, &shards);
         };
         registered_any = true;
-        const chunks = try shards.makeAllShardsResident(ctx.dev, &ctx.wraps, @ptrCast(ctx), resident_fn);
-        ctx.commitResidency();
+        const chunks = try shards.makeAllShardsResident(ctx.dev, &ctx.wraps);
 
         const self = try allocator.create(NativeWeightSource);
         self.* = .{
@@ -202,11 +177,7 @@ pub const NativeWeightSource = struct {
         // 2. Evict shard buffers and aligned-weight slabs from Metal's `MTLResidencySet` + `ctx.wraps`
         //    and commit ONCE, strictly BEFORE releasing slab buffers or unmapping the backing pages.
         if (self.ctx) |ctx| {
-            const evict_fn: ?*const fn (?*anyopaque, *anyopaque) void = if (ctx.queue.supportsResidency())
-                &evictResidentCb
-            else
-                null;
-            const evicted_slabs = self.aligned_arena.evictFromResidency(@ptrCast(ctx), evict_fn);
+            const evicted_slabs = self.aligned_arena.evictFromResidency();
             evictShardsFromContext(ctx, &self.shards);
             if (evicted_slabs) ctx.commitResidency();
             self.aligned_arena.deinit();
@@ -269,17 +240,12 @@ pub const NativeWeightSource = struct {
             raw_tensor.host_ptr != null and
             qs.AlignedWeightArena.needsAlignment(raw_tensor.byte_offset, nbytes, self.align_max_bytes))
         {
-            const resident_fn: ?*const fn (?*anyopaque, *anyopaque) void = if (ctx.queue.supportsResidency())
-                &makeResidentCb
-            else
-                null;
             const src_bytes: []const u8 = @as([*]const u8, @ptrCast(raw_tensor.host_ptr.?))[0..nbytes];
             if (copyAlignedMeta(
                 &self.aligned_arena,
                 ctx,
                 src_bytes,
                 meta,
-                resident_fn,
             )) |aligned_t| {
                 tensor = aligned_t;
                 if (self.aligned_arena.takeResidencyDirty()) {
@@ -633,7 +599,7 @@ const CountingBackend = struct {
         errdefer vt.deviceRelease(dev_raw);
         const queue_raw = try vt.streamCreate(dev_raw);
         errdefer vt.streamRelease(queue_raw);
-        const hc = try qs.HoldContext.createForQueue(queue_raw, vt.residencyAdd, vt.residencyRemove, vt.residencyCommit);
+        const hc = try qs.HoldContext.createForQueue(queue_raw, vt.residencyAdd, vt.residencyRemove, vt.residencyCommit, &facts.ledger);
         return .{
             .facts = facts,
             .ctx = .{
@@ -787,7 +753,7 @@ test "qwen4_hint8: native_weights FP8 null-dtype fails closed with UnsupportedDT
     defer probe_arena.deinit();
     try std.testing.expectError(
         error.UnsupportedDType,
-        copyAlignedMeta(&probe_arena, ctx, &[_]u8{ 0x38, 0x3c, 0x40, 0x44 }, fp8_meta, null),
+        copyAlignedMeta(&probe_arena, ctx, &[_]u8{ 0x38, 0x3c, 0x40, 0x44 }, fp8_meta),
     );
 
     // Source.get on the FP8 tensor must fail closed (null handle), while F32 still succeeds cleanly.

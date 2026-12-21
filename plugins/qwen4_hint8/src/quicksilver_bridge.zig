@@ -235,8 +235,7 @@ fn getReusableDirectConstArena(ctx: *qs.Context) ext.Error!*ext.Arena {
         return existing;
     }
     g_direct_const_arena = try ctx.createArena(8 * 1024 * 1024);
-    ctx.makeBufferResident(g_direct_const_arena.?.buf.raw);
-    ctx.commitResidency();
+    if (g_direct_const_arena.?.buf.tryMakeResident()) ctx.commitResidency();
     return &g_direct_const_arena.?;
 }
 
@@ -258,8 +257,7 @@ fn lockDomainArena(ctx: *qs.Context, domain: ArenaDomain) ext.Error!struct { mu:
         const default_mb: usize = if (domain == .df2) 256 else 1024;
         const mb = parseUsizeEnv("MLX_SERVE_QWEN4_QS_ARENA_MB", default_mb);
         slot.* = try ctx.createArena(@max(mb, 16) * 1024 * 1024);
-        ctx.makeBufferResident(slot.*.?.buf.raw);
-        ctx.commitResidency();
+        if (slot.*.?.buf.tryMakeResident()) ctx.commitResidency();
     }
     return .{ .mu = mu, .arena = &slot.*.? };
 }
@@ -307,20 +305,18 @@ fn pinPersistentArrayInner(arr: raw_mlx.mlx_array, commit_now: bool) ?qs.buffer.
             return existing;
         }
         // Fallback if evicted externally: re-wrap below and keep refcount >= 1.
-        const view = ctx.wraps.wrapExternal(ctx.dev, ptr, nb) catch return null;
-        ctx.makeBufferResident(view.mtl_buf);
-        if (commit_now) ctx.commitResidency();
+        const res = ctx.wraps.wrapExternalResident(ctx.dev, ptr, nb, false) catch return null;
+        if (commit_now and res.wired) ctx.commitResidency();
         cnt.* +|= 1;
-        return view;
+        return res.view;
     }
-    const view = ctx.wraps.wrapExternal(ctx.dev, ptr, nb) catch return null;
-    ctx.makeBufferResident(view.mtl_buf);
-    if (commit_now) ctx.commitResidency();
+    const res = ctx.wraps.wrapExternalResident(ctx.dev, ptr, nb, false) catch return null;
+    if (commit_now and res.wired) ctx.commitResidency();
     g_pin_counts.put(std.heap.c_allocator, key, 1) catch {
         invalidateExternalRange(ptr, nb);
         return null;
     };
-    return view;
+    return res.view;
 }
 
 /// Explicitly pin a long-lived persistent GPU pool array (`TrunkGroupKvPool`, `Dflash2GroupKvPool`,
@@ -390,24 +386,22 @@ pub fn pinArraySpan(arr: raw_mlx.mlx_array, slot_rec: *PinnedRange) bool {
     defer _ = std.c.pthread_mutex_unlock(&g_pin_mu);
     if (g_pin_counts.getPtr(key)) |cnt| {
         if (ctx.wraps.lookupExternal(ptr, span_b) == null) {
-            const view = ctx.wraps.wrapExternal(ctx.dev, ptr, span_b) catch return false;
-            ctx.makeBufferResident(view.mtl_buf);
+            const res = ctx.wraps.wrapExternalResident(ctx.dev, ptr, span_b, false) catch return false;
             cnt.* +|= 1;
             slot_rec.* = .{ .page_base = bounds.base, .page_len = bounds.len };
-            return true;
+            return res.wired;
         }
         cnt.* +|= 1;
         slot_rec.* = .{ .page_base = bounds.base, .page_len = bounds.len };
         return false;
     }
-    const view = ctx.wraps.wrapExternal(ctx.dev, ptr, span_b) catch return false;
-    ctx.makeBufferResident(view.mtl_buf);
+    const res = ctx.wraps.wrapExternalResident(ctx.dev, ptr, span_b, false) catch return false;
     g_pin_counts.put(std.heap.c_allocator, key, 1) catch {
         invalidateExternalRange(ptr, span_b);
         return false;
     };
     slot_rec.* = .{ .page_base = bounds.base, .page_len = bounds.len };
-    return true;
+    return res.wired;
 }
 
 pub fn unpinArraySpan(slot_rec: *PinnedRange) void {
@@ -1054,13 +1048,9 @@ fn wrapExternalMlxArray(
             t.byte_offset = view.byte_offset;
         }
     } else {
-        const prev_cnt = ctx.wraps.count();
-        const view = try ctx.wraps.wrapExternal(ctx.dev, ptr, span_bytes);
-        if (ctx.wraps.count() != prev_cnt) {
-            ctx.makeBufferResident(view.mtl_buf);
-        }
-        t.mtl_buf = view.mtl_buf;
-        t.byte_offset = view.byte_offset;
+        const res = try ctx.wraps.wrapExternalResident(ctx.dev, ptr, span_bytes, false);
+        t.mtl_buf = res.view.mtl_buf;
+        t.byte_offset = res.view.byte_offset;
     }
     return t;
 }
@@ -1254,9 +1244,11 @@ pub const QsGraph = struct {
         if (self.out_pool.len > 0) a.free(self.out_pool);
         if (self.out_pool_map.len > 0) a.free(self.out_pool_map);
         if (getContext()) |ctx| {
-            ctx.evictBufferResident(self.const_arena.buf.raw);
-            for (self.owned_const_bufs.items) |b| ctx.evictBufferResident(b.raw);
-            ctx.commitResidency();
+            var evicted = self.const_arena.buf.evictResidency();
+            for (self.owned_const_bufs.items) |*b| {
+                if (b.evictResidency()) evicted = true;
+            }
+            if (evicted) ctx.commitResidency();
         } else |_| {}
         if (self.in_specs.len > 0) a.free(self.in_specs);
         if (self.out_specs.len > 0) a.free(self.out_specs);
@@ -2052,8 +2044,7 @@ pub const DirectSession = struct {
             const src_ptr = self.const_arena.buf.ptr orelse return error.InvalidShape;
             const dst_ptr = cb.ptr orelse return error.InvalidShape;
             @memcpy(dst_ptr[0..n_const], src_ptr[const0..const1]);
-            self.ctx.makeBufferResident(cb.raw);
-            need_commit = true;
+            if (cb.tryMakeResident()) need_commit = true;
             seg_const_buf = cb;
         }
 
@@ -2062,10 +2053,9 @@ pub const DirectSession = struct {
         if (n_oc > 0) {
             seg_owned_const = try alloc.alloc(ext.Buffer, n_oc);
             for (0..n_oc) |i| {
-                const b = self.owned_const_bufs.items[oc0 + i];
+                var b = self.owned_const_bufs.items[oc0 + i];
+                if (b.tryMakeResident()) need_commit = true;
                 seg_owned_const[i] = b;
-                self.ctx.makeBufferResident(b.raw);
-                need_commit = true;
             }
             self.owned_const_bufs.items.len = oc0;
         }
@@ -2844,17 +2834,15 @@ pub fn compileGraph(
     );
     const tc5 = if (logEnabled()) monoNs() else 0;
 
-    // Pin all static buffers referenced by this ReplayGraph (arena, const_arena, model weights)
-    // into the Metal queue's permanent MTLResidencySet once so replay incurs zero IOGPU re-pinning!
-    ctx.makeBufferResident(locked.arena.buf.raw);
-    ctx.makeBufferResident(g.const_arena.buf.raw);
-    for (g.owned_const_bufs.items) |ob| ctx.makeBufferResident(ob.raw);
-    for (g.replay.bindings.items) |b| {
-        if (b.kind == .buffer) {
-            if (b.bind_buf) |mb| ctx.makeBufferResident(mb);
-        }
+    // Pin static arena/const buffers referenced by this ReplayGraph through the budgeted
+    // HoldContext path; wrapped weights and persistent pools are already wired via WrapCache.
+    var need_res_commit = false;
+    if (locked.arena.buf.tryMakeResident()) need_res_commit = true;
+    if (g.const_arena.buf.tryMakeResident()) need_res_commit = true;
+    for (g.owned_const_bufs.items) |*ob| {
+        if (ob.tryMakeResident()) need_res_commit = true;
     }
-    ctx.commitResidency();
+    if (need_res_commit) ctx.commitResidency();
     const tc6 = if (logEnabled()) monoNs() else 0;
 
     if (logEnabled()) {
