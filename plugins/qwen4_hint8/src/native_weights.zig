@@ -512,8 +512,6 @@ const CountingBackend = struct {
         return buf;
     }
 
-    fn bufferPurge(_: *anyopaque) void {}
-
     fn bufferRelease(buf: *anyopaque) void {
         record(.buffer_release, buf);
         const fb: *FakeBuf = @ptrCast(@alignCast(buf));
@@ -538,7 +536,6 @@ const CountingBackend = struct {
         vt.bufferAlloc = &bufferAlloc;
         vt.bufferWrapHostNoCopy = &wrapHostNoCopy;
         vt.bufferRetain = &bufferRetain;
-        vt.bufferPurge = &bufferPurge;
         vt.bufferRelease = &bufferRelease;
         if (with_residency) {
             vt.residencyAdd = &residencyAdd;
