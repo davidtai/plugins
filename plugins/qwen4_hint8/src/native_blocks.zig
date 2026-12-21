@@ -65,6 +65,7 @@ pub fn Blocks(
 ) type {
     return struct {
         const Self = @This();
+        const zero_mlx_only: bool = @hasDecl(mlx, "zero_mlx_only") and mlx.zero_mlx_only;
 
         // Unused top-level namespaces re-exported verbatim from `raw_blocks`.
         pub const norms = raw_blocks.norms;
@@ -152,7 +153,7 @@ pub fn Blocks(
                 }
 
                 pub fn fits(q: mlx.mlx_array, k: mlx.mlx_array, v: mlx.mlx_array) bool {
-                    if (!isZeroMlx()) return raw_ra.fits(q, k, v);
+                    if (!zero_mlx_only and !isZeroMlx()) return raw_ra.fits(q, k, v);
                     for ([_]mlx.mlx_array{ q, k, v }) |a| {
                         if (mlx.mlx_array_dtype(a) != .bfloat16) return false;
                     }
@@ -174,7 +175,7 @@ pub fn Blocks(
                     tree: ?Tree,
                     s: mlx.mlx_stream,
                 ) !bool {
-                    if (!isZeroMlx()) return raw_ra.sdpa(out, q, k, v, scale, tree, s);
+                    if (!zero_mlx_only and !isZeroMlx()) return raw_ra.sdpa(out, q, k, v, scale, tree, s);
                     if (!mlx.streamIsGpu(s) or !fits(q, k, v)) return false;
 
                     const qs = mlx.getShape(q);
@@ -302,7 +303,7 @@ pub fn Blocks(
                 var strided_sig_gate_key: SigGateCfgKey = std.mem.zeroes(SigGateCfgKey);
 
                 pub fn stridedSigmoidGateMul(s: mlx.mlx_stream, x: mlx.mlx_array, g: mlx.mlx_array) !?mlx.mlx_array {
-                    if (!isZeroMlx()) return raw_gates.stridedSigmoidGateMul(s, x, g);
+                    if (!zero_mlx_only and !isZeroMlx()) return raw_gates.stridedSigmoidGateMul(s, x, g);
                     if (!mlx.streamIsGpu(s)) return null;
                     const dt = mlx.mlx_array_dtype(x);
                     if ((dt != .bfloat16 and dt != .float16) or mlx.mlx_array_dtype(g) != dt) return null;
@@ -354,7 +355,7 @@ pub fn Blocks(
                 }
 
                 pub fn fusedSigmoidGateMul(s: mlx.mlx_stream, x: mlx.mlx_array, g: mlx.mlx_array, heads: c_int) !?mlx.mlx_array {
-                    if (!isZeroMlx()) return raw_gates.fusedSigmoidGateMul(s, x, g, heads);
+                    if (!zero_mlx_only and !isZeroMlx()) return raw_gates.fusedSigmoidGateMul(s, x, g, heads);
                     if (!Self.mlp.fused_activations.swigluFusedEnabled() or !mlx.streamIsGpu(s)) return null;
                     const dt = mlx.mlx_array_dtype(x);
                     if ((dt != .bfloat16 and dt != .float16) or mlx.mlx_array_dtype(g) != dt) return null;
@@ -438,7 +439,7 @@ pub fn Blocks(
                     scale: f32,
                     window: c_int,
                 ) !?mlx.mlx_array {
-                    if (!isZeroMlx()) return raw_a256.fusedSdpa256Prefill(s, q, k, v, scale, window);
+                    if (!zero_mlx_only and !isZeroMlx()) return raw_a256.fusedSdpa256Prefill(s, q, k, v, scale, window);
                     // Zero-MLX prefill uses TurboNAX K27 or `qs_flash_sdpa_prefill_bf16` via SDPA.
                     return null;
                 }
@@ -450,12 +451,12 @@ pub fn Blocks(
                 pub const sdpaForceFusedFor = raw_sdpa.sdpaForceFusedFor;
 
                 pub fn naxSdpaPreferred() bool {
-                    if (!isZeroMlx()) return raw_sdpa.naxSdpaPreferred();
+                    if (!zero_mlx_only and !isZeroMlx()) return raw_sdpa.naxSdpaPreferred();
                     return mlx_device_mod.computeNaxAvailable();
                 }
 
                 pub fn sdpaForceFused(q: mlx.mlx_array, k: mlx.mlx_array) bool {
-                    if (!isZeroMlx()) return raw_sdpa.sdpaForceFused(q, k);
+                    if (!zero_mlx_only and !isZeroMlx()) return raw_sdpa.sdpaForceFused(q, k);
                     if (!naxSdpaPreferred()) return false;
                     if (mlx.mlx_array_ndim(q) != 4 or mlx.mlx_array_ndim(k) != 4) return false;
                     const qs = mlx.getShape(q);
@@ -480,7 +481,7 @@ pub fn Blocks(
                     v: mlx.mlx_array,
                     scale: f32,
                 ) !?mlx.mlx_array {
-                    if (!isZeroMlx()) return raw_sdpa.splitCausalSdpa(s, q, k, v, scale);
+                    if (!zero_mlx_only and !isZeroMlx()) return raw_sdpa.splitCausalSdpa(s, q, k, v, scale);
                     if (mlx.mlx_array_ndim(q) != 4 or mlx.mlx_array_ndim(k) != 4 or mlx.mlx_array_ndim(v) != 4) return null;
                     const qs = mlx.getShape(q);
                     const ks = mlx.getShape(k);
@@ -545,7 +546,7 @@ pub fn Blocks(
                     v: mlx.mlx_array,
                     scale: f32,
                 ) !?mlx.mlx_array {
-                    if (!isZeroMlx()) return raw_nax.attention256Int8(s, q, k, v, scale);
+                    if (!zero_mlx_only and !isZeroMlx()) return raw_nax.attention256Int8(s, q, k, v, scale);
                     return null;
                 }
 
@@ -556,7 +557,7 @@ pub fn Blocks(
                     v: mlx.mlx_array,
                     scale: f32,
                 ) !?mlx.mlx_array {
-                    if (!isZeroMlx()) return raw_nax.attention256Int8Impl(s, q, k, v, scale);
+                    if (!zero_mlx_only and !isZeroMlx()) return raw_nax.attention256Int8Impl(s, q, k, v, scale);
                     return null;
                 }
             };
@@ -619,7 +620,7 @@ pub fn Blocks(
                     mscale: f32,
                     scale: f32,
                 ) !mlx.mlx_array {
-                    if (!isZeroMlx()) return raw_qk.ropeAngleRows(s, rd, base, freqs, offset, rows, allocator, mscale, scale);
+                    if (!zero_mlx_only and !isZeroMlx()) return raw_qk.ropeAngleRows(s, rd, base, freqs, offset, rows, allocator, mscale, scale);
 
                     const n: usize = @intCast(rd);
                     const nrows: usize = @intCast(rows);
@@ -663,7 +664,7 @@ pub fn Blocks(
                     hk: c_int,
                     rd: c_int,
                 ) !?[2]mlx.mlx_array {
-                    if (!isZeroMlx()) return raw_qk.fusedQkNormRope(s, q_flat, k_flat, q_norm_w, k_norm_w, angles, ms, eps_arr, hq, hk, rd);
+                    if (!zero_mlx_only and !isZeroMlx()) return raw_qk.fusedQkNormRope(s, q_flat, k_flat, q_norm_w, k_norm_w, angles, ms, eps_arr, hq, hk, rd);
                     if (!qkNormRopeFusedEnabled() or !mlx.streamIsGpu(s)) return null;
                     const dt = mlx.mlx_array_dtype(q_flat);
                     if (dt != .bfloat16 or mlx.mlx_array_dtype(k_flat) != .bfloat16) return null;
@@ -740,7 +741,7 @@ pub fn Blocks(
                     seq: c_int,
                     rd: c_int,
                 ) !?[3]mlx.mlx_array {
-                    if (!isZeroMlx()) return raw_qk.fusedQkNormRope256(s, q_in, k_in, v_in, q_norm_w, k_norm_w, v_norm_w, angles, eps_arr, hq, hk, seq, rd);
+                    if (!zero_mlx_only and !isZeroMlx()) return raw_qk.fusedQkNormRope256(s, q_in, k_in, v_in, q_norm_w, k_norm_w, v_norm_w, angles, eps_arr, hq, hk, seq, rd);
                     if (!qkNormRopeFusedEnabled() or !mlx.streamIsGpu(s)) return null;
                     if (seq < 1 or seq > 32) return null;
                     const dt = mlx.mlx_array_dtype(q_in);
@@ -911,7 +912,7 @@ pub fn Blocks(
                 var fold_cfg_key: ?FoldKey = null;
 
                 pub fn foldDeclined(t_len: c_int) bool {
-                    if (!isZeroMlx()) return raw_dec.foldDeclined(t_len);
+                    if (!zero_mlx_only and !isZeroMlx()) return raw_dec.foldDeclined(t_len);
                     if (t_len < 0 or t_len > FOLD_MAX_SEQ) return false;
                     _ = std.c.pthread_mutex_lock(&k1f_mu);
                     defer _ = std.c.pthread_mutex_unlock(&k1f_mu);
@@ -975,7 +976,7 @@ pub fn Blocks(
                 }
 
                 pub fn recur(g: Geometry, in: Inputs, s: mlx.mlx_stream) !?Recur {
-                    if (!isZeroMlx()) return raw_dec.recur(g, in, s);
+                    if (!zero_mlx_only and !isZeroMlx()) return raw_dec.recur(g, in, s);
                     if (!mlx.streamIsGpu(s)) return null;
                     if (g.hk <= 0 or g.hv <= 0 or g.dk != 128 or g.dv != 128 or @rem(g.hv, g.hk) != 0 or @rem(g.hv * g.dv, 1024) != 0) return null;
                     const dt = mlx.mlx_array_dtype(in.qkv);
@@ -1041,7 +1042,7 @@ pub fn Blocks(
                 }
 
                 pub fn recurSeq(g: Geometry, t_len: c_int, in: Inputs, s: mlx.mlx_stream) !?RecurSeq {
-                    if (!isZeroMlx()) return raw_dec.recurSeq(g, t_len, in, s);
+                    if (!zero_mlx_only and !isZeroMlx()) return raw_dec.recurSeq(g, t_len, in, s);
                     if (!mlx.streamIsGpu(s)) return null;
                     const key = seqDtypes(g, t_len, in) orelse return null;
                     _ = std.c.pthread_mutex_lock(&k1s_mu);
@@ -1129,7 +1130,7 @@ pub fn Blocks(
                     table: mlx.mlx_array,
                     s: mlx.mlx_stream,
                 ) !?RecurTree {
-                    if (!isZeroMlx()) return raw_dec.recurTree(g, t_len, in, joined, table, s);
+                    if (!zero_mlx_only and !isZeroMlx()) return raw_dec.recurTree(g, t_len, in, joined, table, s);
                     if (!mlx.streamIsGpu(s)) return null;
                     const key = seqDtypes(g, t_len, in) orelse return null;
                     if (!sizeIs(table, 6 * t_len)) return null;
@@ -1220,7 +1221,7 @@ pub fn Blocks(
                     conv_rows: [3]i32,
                     s: mlx.mlx_stream,
                 ) !?Commit {
-                    if (!isZeroMlx()) return raw_dec.replay(g, state_in, pw, path, conv_input, conv_rows, s);
+                    if (!zero_mlx_only and !isZeroMlx()) return raw_dec.replay(g, state_in, pw, path, conv_input, conv_rows, s);
                     if (!mlx.streamIsGpu(s) or pw.k.ctx == null or path.len == 0) return null;
                     if (g.hk <= 0 or g.hv <= 0 or g.dk != 128 or g.dv != 128 or @rem(g.hv, g.hk) != 0) return null;
                     const c = 2 * g.hk * g.dk + g.hv * g.dv;
@@ -1316,7 +1317,7 @@ pub fn Blocks(
                     swish: bool,
                     s: mlx.mlx_stream,
                 ) !?RecurSeqFold {
-                    if (!isZeroMlx()) return raw_dec.recurSeqFold(g, t_len, in, swish, s);
+                    if (!zero_mlx_only and !isZeroMlx()) return raw_dec.recurSeqFold(g, t_len, in, swish, s);
                     if (!mlx.streamIsGpu(s)) return null;
                     if (t_len < 1 or t_len > FOLD_MAX_SEQ) return null;
                     if (g.hk <= 0 or g.hv <= 0 or g.dk != 128 or g.dv != 128 or @rem(g.hv, g.hk) != 0) return null;
@@ -1453,7 +1454,7 @@ pub fn Blocks(
                 }
 
                 pub fn gdnPreworkFused(s: mlx.mlx_stream, in: GdnPreworkArgs) !?GdnPrework {
-                    if (!isZeroMlx()) return raw_df.gdnPreworkFused(s, in);
+                    if (!zero_mlx_only and !isZeroMlx()) return raw_df.gdnPreworkFused(s, in);
                     if (!gdnPreworkEnabled() or !mlx.streamIsGpu(s)) return null;
                     if (!gdnPrefillFusedFor(in.seq, in.batch) and (in.seq < 1 or in.seq > 9 or in.batch < 1 or in.batch * in.seq > GDN_FUSED_MAX_ROWS)) return null;
                     if (in.seq < 3 and !gdnDecodeFusedEnabled()) return null;
@@ -1606,7 +1607,7 @@ pub fn Blocks(
                     batch: c_int,
                     seq: c_int,
                 ) !?mlx.mlx_array {
-                    if (!isZeroMlx()) return raw_df.gdnNormGateFused(s, y, z, z_off, z_stride, norm_w, eps, swish, hv, dv, batch, seq);
+                    if (!zero_mlx_only and !isZeroMlx()) return raw_df.gdnNormGateFused(s, y, z, z_off, z_stride, norm_w, eps, swish, hv, dv, batch, seq);
                     return normGate(s, y, z, z_off, z_stride, norm_w, eps, swish, hv, dv, batch, seq, false, false);
                 }
 
@@ -1624,7 +1625,7 @@ pub fn Blocks(
                     batch: c_int,
                     seq: c_int,
                 ) !?mlx.mlx_array {
-                    if (!isZeroMlx()) return raw_df.gdnNormGateChain(s, y, z, z_off, z_stride, norm_w, eps, swish, hv, dv, batch, seq);
+                    if (!zero_mlx_only and !isZeroMlx()) return raw_df.gdnNormGateChain(s, y, z, z_off, z_stride, norm_w, eps, swish, hv, dv, batch, seq);
                     return normGate(s, y, z, z_off, z_stride, norm_w, eps, swish, hv, dv, batch, seq, false, true);
                 }
 
@@ -1641,7 +1642,7 @@ pub fn Blocks(
                     dv: c_int,
                     seq: c_int,
                 ) !?mlx.mlx_array {
-                    if (!isZeroMlx()) return raw_df.gdnNormGatePrompt(s, y, z, z_off, z_stride, norm_w, eps, swish, hv, dv, seq);
+                    if (!zero_mlx_only and !isZeroMlx()) return raw_df.gdnNormGatePrompt(s, y, z, z_off, z_stride, norm_w, eps, swish, hv, dv, seq);
                     return normGate(s, y, z, z_off, z_stride, norm_w, eps, swish, hv, dv, 1, seq, true, false);
                 }
 
@@ -1744,7 +1745,11 @@ pub fn Blocks(
                 pub const gdnBlockedEligible = raw_gk.gdnBlockedEligible;
                 pub const gdnBlockedEnabled = raw_gk.gdnBlockedEnabled;
                 pub const gdnPipelinedFor = raw_gk.gdnPipelinedFor;
-                pub const gdnPipelinedEnabled = raw_gk.gdnPipelinedEnabled;
+
+                pub fn gdnPipelinedEnabled(model_type: []const u8) bool {
+                    if (!zero_mlx_only and !isZeroMlx()) return raw_gk.gdnPipelinedEnabled(model_type);
+                    return raw_gk.gdnPipelinedFor(model_type, mlx_device_mod.naxAvailable());
+                }
 
                 pub const GdnOpsResult = struct {
                     y: mlx.mlx_array,
@@ -1791,12 +1796,12 @@ pub fn Blocks(
                 }
 
                 pub fn getGdnKernel(vector_gate: bool) !mlx.mlx_fast_metal_kernel {
-                    if (!isZeroMlx()) return raw_gk.getGdnKernel(vector_gate);
+                    if (!zero_mlx_only and !isZeroMlx()) return raw_gk.getGdnKernel(vector_gate);
                     return if (vector_gate) getGdnKernelFor(true, false) else getGdnKernelFor(false, false);
                 }
 
                 pub fn getGdnKernelSeq(vector_gate: bool) !mlx.mlx_fast_metal_kernel {
-                    if (!isZeroMlx()) return raw_gk.getGdnKernelSeq(vector_gate);
+                    if (!zero_mlx_only and !isZeroMlx()) return raw_gk.getGdnKernelSeq(vector_gate);
                     return if (vector_gate) getGdnKernelFor(true, true) else getGdnKernelFor(false, true);
                 }
 
@@ -1838,14 +1843,14 @@ pub fn Blocks(
                 }
 
                 pub fn gdnRouteKernel(route: GdnRoute, tb: u32, vector_gate: bool) !mlx.mlx_fast_metal_kernel {
-                    if (!isZeroMlx()) return raw_gk.gdnRouteKernel(route, tb, vector_gate);
+                    if (!zero_mlx_only and !isZeroMlx()) return raw_gk.gdnRouteKernel(route, tb, vector_gate);
                     if (route == .stock) return getGdnKernel(vector_gate);
                     if (route == .blocked) return getGdnKernelBlocked(tb);
                     return getGdnKernelPipelined();
                 }
 
                 pub fn gdnSetGrid(config: mlx.mlx_fast_metal_kernel_config, route: GdnRoute, dv: c_int, hv: c_int, batch: c_int) !void {
-                    if (!isZeroMlx()) return raw_gk.gdnSetGrid(config, route, dv, hv, batch);
+                    if (!zero_mlx_only and !isZeroMlx()) return raw_gk.gdnSetGrid(config, route, dv, hv, batch);
                     if (route == .stock) {
                         try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(config, 32, dv, batch * hv));
                         try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(config, 32, 4, 1));
@@ -1878,7 +1883,7 @@ pub fn Blocks(
                     capture: bool,
                     out_dtype: mlx.mlx_dtype,
                 ) !GdnOpsResult {
-                    if (!isZeroMlx()) {
+                    if (!zero_mlx_only and !isZeroMlx()) {
                         const r = try raw_gk.gdnRecurOps(s, q, k, v, g, beta, state_in, vectorized, capture, out_dtype);
                         return .{ .y = r.y, .state = r.state, .state_seq = r.state_seq };
                     }
@@ -2077,12 +2082,12 @@ pub fn Blocks(
                 var swiglu_joined_key: GateMulCfgKey = std.mem.zeroes(GateMulCfgKey);
 
                 pub fn sigmoidTableFor(s: mlx.mlx_stream, dt: mlx.mlx_dtype) !mlx.mlx_array {
-                    if (!isZeroMlx()) return raw_fa.sigmoidTableFor(s, dt);
+                    if (!zero_mlx_only and !isZeroMlx()) return raw_fa.sigmoidTableFor(s, dt);
                     return swigluSigTable(s, dt, std.heap.c_allocator);
                 }
 
                 pub fn swigluSigTable(s: mlx.mlx_stream, dt: mlx.mlx_dtype, allocator: std.mem.Allocator) !mlx.mlx_array {
-                    if (!isZeroMlx()) return raw_fa.swigluSigTable(s, dt, allocator);
+                    if (!zero_mlx_only and !isZeroMlx()) return raw_fa.swigluSigTable(s, dt, allocator);
                     const slot: usize = switch (dt) {
                         .bfloat16 => 0,
                         .float16 => 1,
@@ -2113,7 +2118,7 @@ pub fn Blocks(
                 }
 
                 pub fn fusedSwiGLU(s: mlx.mlx_stream, gate: mlx.mlx_array, up: mlx.mlx_array) !?mlx.mlx_array {
-                    if (!isZeroMlx()) return raw_fa.fusedSwiGLU(s, gate, up);
+                    if (!zero_mlx_only and !isZeroMlx()) return raw_fa.fusedSwiGLU(s, gate, up);
                     if (!swigluFusedEnabled() or !mlx.streamIsGpu(s)) return null;
                     const dt = mlx.mlx_array_dtype(gate);
                     if ((dt != .bfloat16 and dt != .float16) or mlx.mlx_array_dtype(up) != dt) return null;
@@ -2175,7 +2180,7 @@ pub fn Blocks(
                 }
 
                 pub fn swigluJoined(s: mlx.mlx_stream, both: mlx.mlx_array) !?mlx.mlx_array {
-                    if (!isZeroMlx()) return raw_fa.swigluJoined(s, both);
+                    if (!zero_mlx_only and !isZeroMlx()) return raw_fa.swigluJoined(s, both);
                     if (!swigluFusedEnabled() or !mlx.streamIsGpu(s)) return null;
                     const dt = mlx.mlx_array_dtype(both);
                     if (dt != .bfloat16 and dt != .float16) return null;
@@ -2328,7 +2333,7 @@ pub fn Blocks(
                     topk_group: c_int,
                     gate: ?RouterGate,
                 ) !?MoeRouting {
-                    if (!isZeroMlx()) return raw_rk.moeRouterTopK(s, logits, bias, k, mode_in, route_norm, route_scale, out_dtype, n_group, topk_group, gate);
+                    if (!zero_mlx_only and !isZeroMlx()) return raw_rk.moeRouterTopK(s, logits, bias, k, mode_in, route_norm, route_scale, out_dtype, n_group, topk_group, gate);
                     if (!moeRouterFusedEnabled() or !mlx.streamIsGpu(s)) return null;
                     const mode: RouterMode = if (gate != null and mode_in == .softmax) .softmax_gate else mode_in;
                     const sigmoid_mode = mode == .sigmoid_bias or mode == .sigmoid_bias_grouped or mode == .logit_bias;
@@ -2484,7 +2489,7 @@ pub fn Blocks(
                 var scan_kernel: ?mlx.mlx_fast_metal_kernel = null;
 
                 pub fn scanTiles(idx: mlx.mlx_array, m: c_int, e: c_int, bm: c_int, s: mlx.mlx_stream) !Tiles {
-                    if (!isZeroMlx()) {
+                    if (!zero_mlx_only and !isZeroMlx()) {
                         const rt = try raw_gq.scanTiles(idx, m, e, bm, s);
                         return .{ .tiles = rt.tiles, .count = rt.count, .max_tiles = rt.max_tiles };
                     }
@@ -2606,7 +2611,7 @@ pub fn Blocks(
                     inject: mlx.mlx_array,
                     dtype: mlx.mlx_dtype,
                 ) bool {
-                    if (!isZeroMlx()) return raw_hcp.eligible(batch, seq, hc_cnt, hidden, inject, dtype);
+                    if (!zero_mlx_only and !isZeroMlx()) return raw_hcp.eligible(batch, seq, hc_cnt, hidden, inject, dtype);
                     return inject.ctx != null and
                         dtype == .bfloat16 and
                         mlx.mlx_array_dtype(inject) == .bfloat16 and
@@ -2625,7 +2630,7 @@ pub fn Blocks(
                     seq: c_int,
                     pending: ?Pending,
                 ) !?Norm {
-                    if (!isZeroMlx()) {
+                    if (!zero_mlx_only and !isZeroMlx()) {
                         const r = (try raw_hcp.norm(s, x, w, iw, eps, batch, seq, pending)) orelse return null;
                         return .{ .normalized = r.normalized, .raw_inject = r.raw_inject, .stream = r.stream };
                     }
@@ -2707,7 +2712,7 @@ pub fn Blocks(
                     batch: c_int,
                     seq: c_int,
                 ) !?mlx.mlx_array {
-                    if (!isZeroMlx()) return raw_hcp.mix(s, up, normalized, batch, seq);
+                    if (!zero_mlx_only and !isZeroMlx()) return raw_hcp.mix(s, up, normalized, batch, seq);
                     if (!mlx.streamIsGpu(s) or !geometry(batch, seq) or mlx.mlx_array_dtype(up) != .bfloat16 or mlx.mlx_array_dtype(normalized) != .bfloat16) {
                         return null;
                     }

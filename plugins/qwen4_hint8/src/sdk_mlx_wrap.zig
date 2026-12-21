@@ -15,8 +15,23 @@ const mlx_c = @import("mlx_c");
 const qs_options = @import("qs_options");
 
 pub const has_quicksilver: bool = qs_options.has_quicksilver;
+pub const zero_mlx_only: bool = has_quicksilver and qs_options.zero_mlx_only;
 pub const qs = if (has_quicksilver) @import("quicksilver") else struct {};
-pub const metal_launch = @import("metal_launch.zig");
+pub const metal_launch = if (zero_mlx_only) struct {
+    pub const has_host_launch: bool = false;
+    pub fn enterPgCapture() void {}
+    pub fn exitPgCapture() void {}
+    pub fn dropHostLatchedError() void {}
+    pub fn enabled() bool {
+        return false;
+    }
+    pub fn isBound() bool {
+        return false;
+    }
+    pub fn bindHost(_: ?*const anyopaque) bool {
+        return false;
+    }
+} else @import("metal_launch.zig");
 const raw_qs_b = @import("quicksilver_bridge");
 
 var g_zero_mlx_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off, 2=on
@@ -125,6 +140,7 @@ pub const quicksilver_bridge = struct {
                 }
                 return error.PrecompiledGraphUnavailable;
             }
+            if (comptime zero_mlx_only) unreachable;
             const ds = try raw_qs_b.DirectSession.begin(domain, stream, est_bytes);
             errdefer ds.abort(&.{});
             const box = try std.heap.c_allocator.create(DirectSession);
@@ -144,7 +160,7 @@ pub const quicksilver_bridge = struct {
             layout_bytes_out: []u8,
         ) ![]raw.mlx.mlx_array {
             return switch (self.impl) {
-                .raw => |ds| ds.spliceOrRecord(model_hash, seg_hash, allow_cache, CtxType, ctx_ptr, build_fn, inputs, layout_bytes_out),
+                .raw => |ds| if (comptime zero_mlx_only) unreachable else ds.spliceOrRecord(model_hash, seg_hash, allow_cache, CtxType, ctx_ptr, build_fn, inputs, layout_bytes_out),
                 .native => |*nh| nh.spliceOrRecord(model_hash, seg_hash, allow_cache, CtxType, ctx_ptr, build_fn, inputs, layout_bytes_out),
             };
         }
@@ -152,7 +168,7 @@ pub const quicksilver_bridge = struct {
         pub fn executeAndMaterialize(self: *DirectSession, out_ptrs: []const *raw.mlx.mlx_array) !void {
             defer std.heap.c_allocator.destroy(self);
             switch (self.impl) {
-                .raw => |ds| try ds.executeAndMaterialize(out_ptrs),
+                .raw => |ds| if (comptime zero_mlx_only) unreachable else try ds.executeAndMaterialize(out_ptrs),
                 .native => |*nh| try nh.finish(out_ptrs),
             }
         }
@@ -160,7 +176,7 @@ pub const quicksilver_bridge = struct {
         pub fn abort(self: *DirectSession, out_ptrs: []const *raw.mlx.mlx_array) void {
             defer std.heap.c_allocator.destroy(self);
             switch (self.impl) {
-                .raw => |ds| ds.abort(out_ptrs),
+                .raw => |ds| if (comptime zero_mlx_only) unreachable else ds.abort(out_ptrs),
                 .native => |*nh| nh.abort(out_ptrs),
             }
         }
@@ -285,8 +301,10 @@ fn parseEnvBool(raw_val: ?[*:0]const u8) bool {
 }
 
 /// Returns true when 100% Native Metal (Zero-MLX) execution is enabled via
-/// `MLX_SERVE_QWEN4_ZERO_MLX=1` or `QWEN4_ZERO_MLX=1` (always `false` when built without `-Dquicksilver`).
-pub fn zeroMlxEnabled() bool {
+/// `zero_mlx_only` (comptime for `libqwen4_hint8_qs.dylib`) or `MLX_SERVE_QWEN4_ZERO_MLX=1` /
+/// `QWEN4_ZERO_MLX=1` (when built with `-Dquicksilver`).
+pub inline fn zeroMlxEnabled() bool {
+    if (comptime zero_mlx_only) return true;
     if (comptime !has_quicksilver) return false;
     const cached = g_zero_mlx_flag.load(.monotonic);
     if (cached != 0) return cached == 2;
@@ -358,9 +376,13 @@ pub const vision = raw.vision;
 pub const testing = raw.testing;
 pub const nax_host = raw.nax_host;
 
+fn zeroMlxEnabledFn() bool {
+    return zeroMlxEnabled();
+}
+
 /// Overridden `kit.blocks` namespace: delegates 100% natively through `mlx` when `zeroMlxEnabled()`,
 /// and verbatim to `raw.blocks` otherwise.
-pub const blocks = @import("native_blocks.zig").Blocks(mlx, raw.blocks, zeroMlxEnabled, mlx_device);
+pub const blocks = @import("native_blocks.zig").Blocks(mlx, raw.blocks, zeroMlxEnabledFn, mlx_device);
 
 /// Overridden `kit.mlx_device` namespace: queries Quicksilver's native Metal `DeviceInfo` when
 /// `zeroMlxEnabled()` with zero `libmlx` device calls.
@@ -554,21 +576,21 @@ pub const weights = struct {
 
             pub fn get(self: *const Weights, name: []const u8) ?mlx.mlx_array {
                 return switch (self.*) {
-                    .raw_w => |*w| w.get(name),
+                    .raw_w => |*w| if (comptime zero_mlx_only) unreachable else w.get(name),
                     .native_w => |*w| w.get(name),
                 };
             }
 
             pub fn count(self: *const Weights) usize {
                 return switch (self.*) {
-                    .raw_w => |*w| w.count(),
+                    .raw_w => |*w| if (comptime zero_mlx_only) unreachable else w.count(),
                     .native_w => |*w| w.count(),
                 };
             }
 
             pub fn deinit(self: *Weights) void {
                 switch (self.*) {
-                    .raw_w => |*w| w.deinit(),
+                    .raw_w => |*w| if (comptime zero_mlx_only) unreachable else w.deinit(),
                     .native_w => |*w| w.deinit(),
                 }
             }
@@ -590,6 +612,7 @@ pub const weights = struct {
 /// Imports a `raw.mlx.mlx_array` arriving from `mlx-serve` across the plugin ABI into a fresh
 /// Quicksilver `qs.mlx.mlx_array` (returned as `mlx.mlx_array`). Borrows `raw_arr`.
 pub fn importEdgeArray(raw_arr: raw.mlx.mlx_array) !mlx.mlx_array {
+    if (comptime zero_mlx_only) return raw_arr;
     if (raw_arr.ctx == null) return .{ .ctx = null };
     if (comptime has_quicksilver) {
         var avail: bool = false;
@@ -667,6 +690,7 @@ var g_suppress_cache_next: usize = 0;
 /// (`draft_overlap.maskKey()` hits 100% instead of allocating a fresh buffer and dropping every draft)
 /// while also eliminating the per-round 248 KB host->GPU copy.
 pub fn importEdgeSuppressMask(raw_arr: raw.mlx.mlx_array) !mlx.mlx_array {
+    if (comptime zero_mlx_only) return raw_arr;
     if (raw_arr.ctx == null) return .{ .ctx = null };
     if (comptime has_quicksilver) {
         var avail: bool = false;
@@ -760,7 +784,7 @@ pub fn importEdgeSuppressMask(raw_arr: raw.mlx.mlx_array) !mlx.mlx_array {
 /// Drains all pinned host/Quicksilver suppress-mask cache slots (called from `serve.unload()`).
 /// Safe even if other instances hold cloned shares because each caller retains its own refcount.
 pub fn clearSuppressMaskCache() void {
-    if (comptime !has_quicksilver) return;
+    if (comptime !has_quicksilver or zero_mlx_only) return;
     var drained: [8]SuppressMaskCacheSlot = @splat(.{});
     {
         _ = std.c.pthread_mutex_lock(&g_suppress_cache_mu);
@@ -779,6 +803,7 @@ pub fn clearSuppressMaskCache() void {
 /// `raw.mlx.mlx_array` for `mlx-serve` to consume (e.g. logits / hidden / captured / draft_probs).
 /// Borrows `qs_arr`; caller frees `qs_arr`.
 pub fn exportEdgeArray(qs_arr: mlx.mlx_array) !raw.mlx.mlx_array {
+    if (comptime zero_mlx_only) return qs_arr;
     if (qs_arr.ctx == null) return .{ .ctx = null };
     if (comptime has_quicksilver) {
         var src_qs: qs.mlx.mlx_array = .{ .ctx = qs_arr.ctx };
@@ -823,6 +848,7 @@ pub fn exportEdgeArray(qs_arr: mlx.mlx_array) !raw.mlx.mlx_array {
 
 /// Frees a `raw.mlx.mlx_array` created by `exportEdgeArray` (e.g. on partial-export cleanup).
 pub fn freeEdgeArray(raw_arr: raw.mlx.mlx_array) void {
+    if (comptime zero_mlx_only) return;
     if (raw_arr.ctx != null) _ = raw.mlx.mlx_array_free(raw_arr);
 }
 
@@ -832,6 +858,7 @@ pub fn freeEdgeArray(raw_arr: raw.mlx.mlx_array) void {
 /// - When `zeroMlxEnabled()` is false: routes custom Metal kernels through `metal_launch` and
 ///   optional `quicksilver_bridge` capture sessions, falling back to `raw.mlx`.
 pub const mlx = struct {
+    pub const zero_mlx_only: bool = has_quicksilver and qs_options.zero_mlx_only;
     const base = raw.mlx;
     const qs_b = raw_qs_b;
 

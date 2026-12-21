@@ -76,6 +76,7 @@ pub fn build(b: *std.Build) void {
     } else false;
     const qs_options = b.addOptions();
     qs_options.addOption(bool, "has_quicksilver", has_quicksilver);
+    qs_options.addOption(bool, "zero_mlx_only", false);
     const qs_opts_mod = qs_options.createModule();
     const qs_mods = buildQuicksilverModules(b, has_quicksilver, precompile_metal, verify_readonly_inputs, mlx_serve_raw, mlx_c, target, optimize) orelse return;
     const qs_mod = qs_mods.qs_mod;
@@ -177,6 +178,105 @@ pub fn build(b: *std.Build) void {
     mlx_free.dependOn(&b.addRunArtifact(mlx_free_tests).step);
 
     addGpuTests(b, target, optimize, mlx_serve, mlx_c, turbonax_mod, qs_mod, qs_opts_mod, mlx_lib, gpu_filter_opt);
+    addQsEngineTarget(b, target, optimize, has_quicksilver, mlx_serve_raw, mlx_c, qs_mod, tnx_opt);
+}
+
+/// Standalone zero-MLX Quicksilver `qs_engine_v1` / `mlx_serve_engine_v1` dylib (`libqwen4_hint8_qs.dylib`)
+/// plus plain zero-MLX `dlopen` ABI & fail-closed contract test (`qs-engine-test`).
+fn addQsEngineTarget(
+    b: *std.Build,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+    has_quicksilver: bool,
+    mlx_serve_raw: *std.Build.Module,
+    mlx_c: *std.Build.Module,
+    qs_mod: *std.Build.Module,
+    tnx_opt: ?[]const u8,
+) void {
+    const qs_step = b.step("qs-engine", "Build zero-MLX Quicksilver qs_engine_v1 dylib (requires -Dquicksilver=true)");
+    const qs_test_step = b.step("qs-engine-test", "Run plain zero-MLX dlopen + ABI test on libqwen4_hint8_qs.dylib");
+
+    if (!has_quicksilver) {
+        const fail = b.addFail("qs-engine requires -Dquicksilver=true");
+        qs_step.dependOn(&fail.step);
+        qs_test_step.dependOn(&fail.step);
+        return;
+    }
+
+    const qs_only_opts = b.addOptions();
+    qs_only_opts.addOption(bool, "has_quicksilver", true);
+    qs_only_opts.addOption(bool, "zero_mlx_only", true);
+    const qs_only_opts_mod = qs_only_opts.createModule();
+
+    const bridge_noop = b.createModule(.{
+        .root_source_file = b.path("src/quicksilver_bridge_noop.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "mlx_serve_raw", .module = mlx_serve_raw }},
+    });
+
+    const mlx_serve_qs = b.createModule(.{
+        .root_source_file = b.path("src/sdk_mlx_wrap.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "mlx_serve_raw", .module = mlx_serve_raw },
+            .{ .name = "mlx_c", .module = mlx_c },
+            .{ .name = "quicksilver_bridge", .module = bridge_noop },
+            .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "qs_options", .module = qs_only_opts_mod },
+        },
+    });
+
+    const turbonax_qs = resolveTurbonax(b, tnx_opt, mlx_serve_qs, target, optimize) orelse return;
+
+    const qs_engine_mod = b.createModule(.{
+        .root_source_file = b.path("qs_engine.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "mlx_serve", .module = mlx_serve_qs },
+            .{ .name = "mlx_c", .module = mlx_c },
+            .{ .name = "turbonax", .module = turbonax_qs },
+            .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "qs_options", .module = qs_only_opts_mod },
+        },
+    });
+
+    if (target.result.os.tag == .macos) {
+        for ([_][]const u8{ "CoreFoundation", "IOKit" }) |f| qs_engine_mod.linkFramework(f, .{});
+    }
+
+    // Built WITHOUT `linker_allow_shlib_undefined = true` so the linker proves at build time
+    // that ZERO `_mlx_*` / `libmlx` / `libmlxc` symbols leak into `libqwen4_hint8_qs.dylib`.
+    const qs_lib = b.addLibrary(.{
+        .name = "qwen4_hint8_qs",
+        .linkage = .dynamic,
+        .root_module = qs_engine_mod,
+    });
+    const install_qs = b.addInstallArtifact(qs_lib, .{});
+    qs_step.dependOn(&install_qs.step);
+
+    // Plain zero-MLX Zig test binary that dlopens `libqwen4_hint8_qs.dylib` and verifies ABI + probe + fail-closed open.
+    const dlopen_opts = b.addOptions();
+    dlopen_opts.addOptionPath("dylib_path", qs_lib.getEmittedBin());
+    const dlopen_test = b.addTest(.{
+        .name = "qs-engine-dlopen-test",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/qs_engine_dlopen_test.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{
+                .{ .name = "qs_dlopen_test_opts", .module = dlopen_opts.createModule() },
+            },
+        }),
+    });
+    const run_dlopen = b.addRunArtifact(dlopen_test);
+    run_dlopen.step.dependOn(&install_qs.step);
+    qs_test_step.dependOn(&run_dlopen.step);
 }
 
 const QuicksilverModules = struct {
