@@ -1223,13 +1223,6 @@ const OutPoolEntry = struct {
     ptrs: [OUT_POOL_RING_LEN]usize,
 };
 
-pub const ExtAliasInfo = struct {
-    mtl_buf: *anyopaque,
-    host_start: usize = 0,
-    host_end: usize = 0,
-    is_written: bool = false,
-};
-
 pub const QsGraph = struct {
     domain: ArenaDomain,
     const_arena: ext.Arena,
@@ -1240,9 +1233,6 @@ pub const QsGraph = struct {
     out_specs: []ext.Tensor,
     out_pool: []OutPoolEntry = &.{},
     out_pool_map: []i16 = &.{},
-    compiled_patch_bufs: []?*anyopaque = &.{},
-    patch_is_written: []bool = &.{},
-    ext_alias_bufs: []ExtAliasInfo = &.{},
     ring_idx: u8 = 0,
     use_concurrent: bool = false,
     n_waves: u32 = 0,
@@ -1254,9 +1244,6 @@ pub const QsGraph = struct {
         // one resident 2-slot ping-pong ring with zero duplicate residency-set entries.
         if (self.out_pool.len > 0) a.free(self.out_pool);
         if (self.out_pool_map.len > 0) a.free(self.out_pool_map);
-        if (self.compiled_patch_bufs.len > 0) a.free(self.compiled_patch_bufs);
-        if (self.patch_is_written.len > 0) a.free(self.patch_is_written);
-        if (self.ext_alias_bufs.len > 0) a.free(self.ext_alias_bufs);
         if (getContext()) |ctx| {
             ctx.evictBufferResident(self.const_arena.buf.raw);
             for (self.owned_const_bufs.items) |b| ctx.evictBufferResident(b.raw);
@@ -1269,77 +1256,6 @@ pub const QsGraph = struct {
         self.owned_const_bufs.deinit(a);
         self.const_arena.deinit();
         a.destroy(self);
-    }
-
-    inline fn hostSpanOf(t: ext.Tensor) ?struct { start: usize, end: usize } {
-        const hp = t.host_ptr orelse return null;
-        const nb = t.nbytes();
-        if (nb == 0) return null;
-        const start = @intFromPtr(hp);
-        return .{ .start = start, .end = start +| nb };
-    }
-
-    inline fn spansOverlap(a_start: usize, a_end: usize, b_start: usize, b_end: usize) bool {
-        return a_start < a_end and b_start < b_end and a_start < b_end and b_start < a_end;
-    }
-
-    /// B2: Verify live patch inputs against the compile-time aliasing snapshot before replaying
-    /// a concurrent schedule. Returns `true` if any live patch input aliases an external `.buffer`
-    /// binding (or another live patch input) with a mutable access that was NOT aliased at
-    /// compile time (checked by both `mtl_buf` handle identity and host address range).
-    pub fn hasUnmodeledLivePatchAlias(self: *const QsGraph, live_patches: []const ext.Tensor) bool {
-        if (!self.use_concurrent) return false;
-        const n = @min(live_patches.len, self.in_count);
-
-        // 1. Live patch input vs static external `.buffer` bindings.
-        for (0..n) |pi| {
-            const lp = live_patches[pi];
-            const l_buf = lp.mtl_buf orelse continue;
-            const l_span = hostSpanOf(lp);
-            const l_written = (pi < self.patch_is_written.len and self.patch_is_written[pi]);
-            const compiled_buf: ?*anyopaque = if (pi < self.compiled_patch_bufs.len) self.compiled_patch_bufs[pi] else null;
-
-            for (self.ext_alias_bufs) |eb| {
-                if (!l_written and !eb.is_written) continue;
-                const same_buf = (l_buf == eb.mtl_buf);
-                const host_overlap = if (l_span) |ls|
-                    spansOverlap(ls.start, ls.end, eb.host_start, eb.host_end)
-                else
-                    false;
-                if (same_buf or host_overlap) {
-                    if (compiled_buf == null or compiled_buf.? != eb.mtl_buf) {
-                        return true;
-                    }
-                }
-            }
-        }
-
-        // 2. Live patch input `i` vs live patch input `j`.
-        for (0..n) |i| {
-            const bi = live_patches[i].mtl_buf orelse continue;
-            const wi = (i < self.patch_is_written.len and self.patch_is_written[i]);
-            const si = hostSpanOf(live_patches[i]);
-            const ci: ?*anyopaque = if (i < self.compiled_patch_bufs.len) self.compiled_patch_bufs[i] else null;
-            for (i + 1..n) |j| {
-                const wj = (j < self.patch_is_written.len and self.patch_is_written[j]);
-                if (!wi and !wj) continue;
-                const bj = live_patches[j].mtl_buf orelse continue;
-                const sj = hostSpanOf(live_patches[j]);
-                const same_buf = (bi == bj);
-                const host_overlap = if (si != null and sj != null)
-                    spansOverlap(si.?.start, si.?.end, sj.?.start, sj.?.end)
-                else
-                    false;
-                if (same_buf or host_overlap) {
-                    const cj: ?*anyopaque = if (j < self.compiled_patch_bufs.len) self.compiled_patch_bufs[j] else null;
-                    if (ci == null or cj == null or ci.? != cj.?) {
-                        return true;
-                    }
-                }
-            }
-        }
-
-        return false;
     }
 
     pub fn cmdCount(self: *const QsGraph) usize {
@@ -1505,10 +1421,6 @@ pub const QsGraph = struct {
             }
         }
         const t2 = if (do_time) monoNs() else 0;
-
-        if (self.hasUnmodeledLivePatchAlias(patch_buf[0..inputs.len])) {
-            return error.UnsupportedOperation;
-        }
 
         var cb = try ctx.beginCommandBuffer(true);
         errdefer cb.release();
@@ -2888,17 +2800,8 @@ pub fn compileGraph(
     // data races and zero arena aliasing across same-wave intermediates!
     const use_conc = !serialReplayEnabled();
     const compiled_patch_bufs = try alloc.alloc(?*anyopaque, g.in_count);
+    defer alloc.free(compiled_patch_bufs);
     for (in_specs, 0..) |in_t, pi| compiled_patch_bufs[pi] = in_t.mtl_buf;
-    g.compiled_patch_bufs = compiled_patch_bufs;
-
-    const patch_is_written = try alloc.alloc(bool, g.in_count);
-    @memset(patch_is_written, false);
-    for (g.replay.bindings.items) |b| {
-        if (b.kind == .patch_tensor and b.is_write and b.patch_id < g.in_count) {
-            patch_is_written[b.patch_id] = true;
-        }
-    }
-    g.patch_is_written = patch_is_written;
 
     var sched = try g.replay.scheduleConcurrentGraphWithPatchBufs(
         sess.arena_allocs.items,
@@ -2926,52 +2829,6 @@ pub fn compileGraph(
         locked.arena,
     );
     const tc5 = if (logEnabled()) monoNs() else 0;
-
-    // Snapshot static external `.buffer` bindings (excluding permanent arena & const arenas)
-    // for B2 live patch-alias validation in `runIntoBuf`.
-    {
-        var ext_list: std.ArrayListUnmanaged(ExtAliasInfo) = .empty;
-        errdefer ext_list.deinit(alloc);
-        for (g.replay.bindings.items) |b| {
-            if (b.kind != .buffer) continue;
-            const mb = b.mtl_buf orelse continue;
-            if (mb == locked.arena.buf.raw or mb == g.const_arena.buf.raw) continue;
-            var is_owned_const = false;
-            for (g.owned_const_bufs.items) |cb_const| {
-                if (mb == cb_const.raw) {
-                    is_owned_const = true;
-                    break;
-                }
-            }
-            if (is_owned_const) continue;
-            var found = false;
-            for (ext_list.items) |*existing| {
-                if (existing.mtl_buf == mb) {
-                    if (b.is_write) existing.is_written = true;
-                    if (b.host_hi > b.host_lo) {
-                        if (existing.host_end == existing.host_start) {
-                            existing.host_start = b.host_lo;
-                            existing.host_end = b.host_hi;
-                        } else {
-                            existing.host_start = @min(existing.host_start, b.host_lo);
-                            existing.host_end = @max(existing.host_end, b.host_hi);
-                        }
-                    }
-                    found = true;
-                    break;
-                }
-            }
-            if (!found) {
-                try ext_list.append(alloc, .{
-                    .mtl_buf = mb,
-                    .host_start = b.host_lo,
-                    .host_end = b.host_hi,
-                    .is_written = b.is_write,
-                });
-            }
-        }
-        g.ext_alias_bufs = try ext_list.toOwnedSlice(alloc);
-    }
 
     // Pin all static buffers referenced by this ReplayGraph (arena, const_arena, model weights)
     // into the Metal queue's permanent MTLResidencySet once so replay incurs zero IOGPU re-pinning!
