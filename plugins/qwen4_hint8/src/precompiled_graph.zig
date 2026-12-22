@@ -2597,3 +2597,30 @@ test "qwen4_hint8: CbC step 3 recordKernelWriteMask refuses mutation after first
     try qs_b.bridge_impl.recordKernelWriteMask(handle, 1 << 1);
     try testing.expectError(ext.Error.UnsupportedOperation, qs_b.bridge_impl.recordKernelWriteMask(handle, 0));
 }
+
+test "qwen4_hint8: DirectSegInSig hash ignores struct padding bytes" {
+    if (comptime !kit.has_quicksilver) return;
+    const testing = std.testing;
+    const ext = kit.qs.ext;
+    const Sig = qs_b.bridge_impl.DirectSegInSig;
+
+    var buf_a: [2]Sig = undefined;
+    var buf_b: [2]Sig = undefined;
+    @memset(std.mem.sliceAsBytes(&buf_a), 0xAA);
+    @memset(std.mem.sliceAsBytes(&buf_b), 0x55);
+
+    const t0 = try ext.Tensor.initContiguous(null, 0, null, &.{ 1, 2048 }, .bfloat16);
+    const t1 = try ext.Tensor.initContiguous(null, 0, null, &.{ 16, 128 }, .float32);
+    buf_a[0] = Sig.fromTensor(t0);
+    buf_a[1] = Sig.fromTensor(t1);
+    buf_b[0] = Sig.fromTensor(t0);
+    buf_b[1] = Sig.fromTensor(t1);
+
+    const h_a = qs_b.bridge_impl.hashDirectSegInSigs(0x1234_5678, &buf_a);
+    const h_b = qs_b.bridge_impl.hashDirectSegInSigs(0x1234_5678, &buf_b);
+    try testing.expectEqual(h_a, h_b);
+
+    buf_b[1].shape[0] = 32;
+    const h_diff = qs_b.bridge_impl.hashDirectSegInSigs(0x1234_5678, &buf_b);
+    try testing.expect(h_a != h_diff);
+}

@@ -13,6 +13,7 @@
 //!   absolute `--fork` fails non-Quicksilver builds too), and `--fork` matches by package fingerprint/hash in `build.zig.zon`
 //!   (a mismatched `.hash` fails with "matched no quicksilver packages").
 //! - `-Dprecompile-metal=<bool>`: optional override forwarded to Quicksilver only when set (otherwise uses Quicksilver's default).
+//! - `-Dverify-readonly-inputs=<bool>`: optional override forwarded to Quicksilver only when set (enables CbC read-only input checksum verification).
 //! - `-Dturbonax=<path>`: local TurboNAX checkout (zero network fetch; never touches `b.lazyDependency("turbonax", ...)`).
 //!   Without it, TurboNAX comes from `build.zig.zon`, pinned by URL and hash.
 //! - `-Dmlx-serve-kit=<path>`: staged kit folder overriding `../../.kit/kit`.
@@ -58,6 +59,11 @@ pub fn build(b: *std.Build) void {
         "precompile-metal",
         "Override Quicksilver's AOT Metal shader precompilation (forwarded only when set)",
     );
+    const verify_readonly_inputs = b.option(
+        bool,
+        "verify-readonly-inputs",
+        "Override Quicksilver's read-only custom-kernel input verification (forwarded only when set)",
+    );
     const tnx_opt = b.option([]const u8, "turbonax", "Local TurboNAX checkout path (offline build, zero network fetch)");
     const mlx_lib = b.option([]const u8, "mlx-lib", "Directory holding libmlx.dylib and libmlxc.dylib");
     const gpu_filter_opt = b.option([]const u8, "gpu-filter", "Override gpu-test filter substring (default: gpu-q4h8:)");
@@ -71,7 +77,7 @@ pub fn build(b: *std.Build) void {
     const qs_options = b.addOptions();
     qs_options.addOption(bool, "has_quicksilver", has_quicksilver);
     const qs_opts_mod = qs_options.createModule();
-    const qs_mods = buildQuicksilverModules(b, has_quicksilver, precompile_metal, mlx_serve_raw, mlx_c, target, optimize) orelse return;
+    const qs_mods = buildQuicksilverModules(b, has_quicksilver, precompile_metal, verify_readonly_inputs, mlx_serve_raw, mlx_c, target, optimize) orelse return;
     const qs_mod = qs_mods.qs_mod;
     const qs_bridge_mod = qs_mods.bridge_mod;
 
@@ -185,6 +191,7 @@ fn buildQuicksilverModules(
     b: *std.Build,
     has_quicksilver: bool,
     precompile_metal: ?bool,
+    verify_readonly_inputs: ?bool,
     mlx_serve_raw: *std.Build.Module,
     mlx_c: *std.Build.Module,
     target: std.Build.ResolvedTarget,
@@ -207,10 +214,24 @@ fn buildQuicksilverModules(
         return .{ .qs_mod = stub_mod, .bridge_mod = bridge };
     }
     const qs_dep = (if (precompile_metal) |pm|
+        if (verify_readonly_inputs) |vri|
+            b.lazyDependency("quicksilver", .{
+                .target = target,
+                .optimize = optimize,
+                .@"precompile-metal" = pm,
+                .@"verify-readonly-inputs" = vri,
+            })
+        else
+            b.lazyDependency("quicksilver", .{
+                .target = target,
+                .optimize = optimize,
+                .@"precompile-metal" = pm,
+            })
+    else if (verify_readonly_inputs) |vri|
         b.lazyDependency("quicksilver", .{
             .target = target,
             .optimize = optimize,
-            .@"precompile-metal" = pm,
+            .@"verify-readonly-inputs" = vri,
         })
     else
         b.lazyDependency("quicksilver", .{
