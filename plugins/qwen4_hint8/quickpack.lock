@@ -5,7 +5,7 @@ sections:
     backend: metal
     os: macos
     arch: arm64
-    resolution: "a468fb5b9f346b02d4ecc4d8dedb553f54fecb13278cf998965e095764a7806a"
+    resolution: "bd121de689b92c8b346f4ef00e57f48a678e9d5dd7667b4d0f6217ad98aff045"
     packages:
       mlx_serve_spec:
         kind: libs
@@ -15,9 +15,9 @@ sections:
         commit: 7fbc9abe35457b0450fd84c66c46d2a3fc8049d1
         adapter: raw_asset
         install_path: .quickpack/libs/mlx_serve_spec
-        sha256: sha256-tree-v2:c0d69a7f9546c6b536df7ecc38a002a8900a8b02539acd4a30c9295060262df3
+        sha256: sha256-tree-v2:d6b07d40aafd3fbfff5e6dfe67f162857d18b5c87269d2aa984be06f8b8af931
         source_sha256: sha256-tree-v2:994bd7f2faa9d8f26b4f152250df91ff594506704055366586935d5b0719218c
-        prepared_sha256: sha256-tree-v2:c0d69a7f9546c6b536df7ecc38a002a8900a8b02539acd4a30c9295060262df3
+        prepared_sha256: sha256-tree-v2:d6b07d40aafd3fbfff5e6dfe67f162857d18b5c87269d2aa984be06f8b8af931
         edges:
           - from: root:qwen4_hint8
             want: rev:7fbc9abe35457b0450fd84c66c46d2a3fc8049d1
@@ -30,9 +30,9 @@ sections:
         commit: a2c68fc72b2f8603b02135f365b32db232f670ce
         adapter: raw_asset
         install_path: .quickpack/libs/quicksilver_engine_abi
-        sha256: sha256-tree-v2:352743e6e3bf61b7e9c1fb50481a7d4ca11673eb2373208d2db2a61a099310e4
+        sha256: sha256-tree-v2:f1a115a7e71567cea838908234d55b4c0333b2ab3a66c11c4d8348e370d121f7
         source_sha256: sha256-tree-v2:5ce637890660ce508a5c7596fe78f756ca68853f6720e8e44b2fbc6b6ac0df7c
-        prepared_sha256: sha256-tree-v2:352743e6e3bf61b7e9c1fb50481a7d4ca11673eb2373208d2db2a61a099310e4
+        prepared_sha256: sha256-tree-v2:f1a115a7e71567cea838908234d55b4c0333b2ab3a66c11c4d8348e370d121f7
         edges:
           - from: root:qwen4_hint8
             want: rev:a2c68fc72b2f8603b02135f365b32db232f670ce
