@@ -891,7 +891,7 @@ const Session = struct {
         const t = try self.arena.allocTensor(dims, dt);
         const sz = ext.types.alignUp(@max(t.nbytes(), 16), qs.arena.ARENA_ALIGN);
         self.arena_allocs.append(std.heap.c_allocator, .{
-            .old_off = t.byte_offset,
+            .old_off = t.byteOffset(),
             .size = sz,
         }) catch return ext.Error.OutOfMemory;
         return t;
@@ -1036,21 +1036,21 @@ fn wrapExternalMlxArray(
         // `PersistGdnLayer.ssm_state`) or static model weights — NEVER cache transient MLX buffers
         // that `BufferCache` can evict/recycle, guaranteeing 100% zero stale-page hazard!
         if (ctx.wraps.lookupExternal(ptr, span_bytes)) |hit| {
-            t.mtl_buf = hit.mtl_buf;
-            t.byte_offset = hit.byte_offset;
+            const page_base: [*]u8 = @ptrFromInt(@intFromPtr(ptr) - hit.byte_offset);
+            t = try t.rebindBuffer(hit.mtl_buf, page_base, hit.byte_offset, hit.owner);
         } else {
             const view = try ext.Buffer.wrapExternalNoCopy(ctx.dev, ptr, span_bytes);
             eph.append(std.heap.c_allocator, view.mtl_buf) catch {
                 ext.Buffer.releaseRaw(ctx.dev.vt, view.mtl_buf);
                 return ext.Error.OutOfMemory;
             };
-            t.mtl_buf = view.mtl_buf;
-            t.byte_offset = view.byte_offset;
+            const page_base: [*]u8 = @ptrFromInt(@intFromPtr(ptr) - view.byte_offset);
+            t = try t.rebindBuffer(view.mtl_buf, page_base, view.byte_offset, view.owner);
         }
     } else {
         const res = try ctx.wraps.wrapAndWire(ctx.dev, ptr, span_bytes, null);
-        t.mtl_buf = res.view.mtl_buf;
-        t.byte_offset = res.view.byte_offset;
+        const page_base: [*]u8 = @ptrFromInt(@intFromPtr(ptr) - res.view.byte_offset);
+        t = try t.rebindBuffer(res.view.mtl_buf, page_base, res.view.byte_offset, res.view.owner);
     }
     return t;
 }
@@ -1084,7 +1084,7 @@ fn copyConstToSession(sess: *Session, dims: []const i32, dt: ext.DType, src_ptr:
     };
     if (nb > 0) {
         const src_b: [*]const u8 = @ptrCast(src_ptr.?);
-        @memcpy(t.host_ptr.?[0..nb], src_b[0..nb]);
+        @memcpy(t.hostPtr().?[0..nb], src_b[0..nb]);
     }
     return t;
 }
@@ -1164,13 +1164,13 @@ fn resolveTensor(sess: *Session, arr: raw_mlx.mlx_array) ext.Error!ext.Tensor {
 }
 
 fn ensureContiguousTensor(sess: *Session, t: ext.Tensor) ext.Error!ext.Tensor {
-    if (t.isRowContiguous() and t.inline_ptr == null) return t;
+    if (t.isRowContiguous() and t.inlinePtr() == null) return t;
     const dst = try sess.allocArenaTensor(t.shapeSlice(), t.dtype);
-    if (t.inline_ptr) |ip| {
+    if (t.inlinePtr()) |ip| {
         const nb = dst.nbytes();
         if (nb > 0) {
             const src_b: [*]const u8 = @ptrCast(ip);
-            @memcpy(dst.host_ptr.?[0..nb], src_b[0..nb]);
+            @memcpy(dst.hostPtr().?[0..nb], src_b[0..nb]);
         }
         return dst;
     }
@@ -1184,7 +1184,7 @@ fn materializeToMlx(t: ext.Tensor) ext.Error!raw_mlx.mlx_array {
     const dt = fromQsDType(t.dtype);
     var shape_c: [ext.types.MAX_DIMS]c_int = @splat(0);
     for (0..t.ndim) |i| shape_c[i] = @intCast(t.shape[i]);
-    const data_ptr: ?*const anyopaque = if (t.host_ptr) |hp| @ptrCast(hp) else t.inline_ptr;
+    const data_ptr: ?*const anyopaque = if (t.hostPtr()) |hp| @ptrCast(hp) else t.inlinePtr();
     if (t.nbytes() > 0 and data_ptr == null) return ext.Error.BufferAllocFailed;
     const out = raw_mlx.mlx_array_new_data(data_ptr, &shape_c, @intCast(t.ndim), dt);
     if (out.ctx == null) return ext.Error.OutOfMemory;
@@ -1448,15 +1448,10 @@ pub const QsGraph = struct {
                 got = i + 1;
                 continue;
             }
-            const actual_t = if (spec.patch_id) |pid| blk_p: {
-                const src_p = patch_buf[pid];
-                var pt = spec;
-                pt.mtl_buf = src_p.mtl_buf;
-                pt.byte_offset = src_p.byte_offset + spec.patch_rel_offset;
-                pt.host_ptr = if (src_p.host_ptr) |hp| hp + spec.patch_rel_offset else null;
-                pt.inline_ptr = if (src_p.inline_ptr) |ip| @ptrFromInt(@intFromPtr(ip) + spec.patch_rel_offset) else null;
-                break :blk_p pt;
-            } else spec;
+            const actual_t = if (spec.patchId()) |pid|
+                try spec.resolvePatchView(patch_buf[pid])
+            else
+                spec;
             out_bytes_sum += actual_t.nbytes();
             out_buf[i] = try materializeToMlx(actual_t);
             got = i + 1;
@@ -1791,9 +1786,6 @@ pub const DirectSession = struct {
                         errdefer alloc.free(outs);
                         for (seg.out_specs, 0..) |os, oi| {
                             var t: ext.Tensor = .{
-                                .mtl_buf = null,
-                                .host_ptr = null,
-                                .byte_offset = 0,
                                 .dtype = os.dtype,
                                 .ndim = os.ndim,
                                 .shape = os.shape,
@@ -1801,20 +1793,27 @@ pub const DirectSession = struct {
                             };
                             switch (os.kind) {
                                 .seg_arena => {
-                                    t.mtl_buf = cap_raw;
-                                    t.byte_offset = new_offs[os.idx] + os.delta;
-                                    t.host_ptr = if (cap_ptr) |p| p + t.byte_offset else null;
+                                    t = try t.rebindBuffer(cap_raw, cap_ptr, new_offs[os.idx] + os.delta, null);
                                 },
                                 .input_patch => {
-                                    const it = in_t_buf[os.idx];
-                                    t.mtl_buf = it.mtl_buf;
-                                    t.byte_offset = it.byte_offset + os.delta;
-                                    t.host_ptr = if (it.host_ptr) |p| p + os.delta else null;
+                                    var adv = try in_t_buf[os.idx].advanceBytes(os.delta);
+                                    adv.dtype = os.dtype;
+                                    adv.ndim = os.ndim;
+                                    adv.shape = os.shape;
+                                    adv.strides = os.strides;
+                                    t = adv.clearPatch();
                                 },
                                 .external => {
-                                    t.mtl_buf = os.ext_mtl_buf;
-                                    t.byte_offset = os.delta;
-                                    t.host_ptr = os.ext_host_ptr;
+                                    t = try ext.Tensor.fromExternalView(
+                                        os.ext_mtl_buf,
+                                        os.delta,
+                                        os.ext_host_ptr,
+                                        null,
+                                        os.shape,
+                                        os.strides,
+                                        os.ndim,
+                                        os.dtype,
+                                    );
                                 },
                             }
                             outs[oi] = try self.sess.allocSlot(t);
@@ -1862,9 +1861,7 @@ pub const DirectSession = struct {
         var has_zero_bcast = false;
         for (in_t_buf[0..inputs.len], 0..) |t, ii| {
             if (QsGraph.hasZeroStrideBroadcast(t)) has_zero_bcast = true;
-            var t_tag = t;
-            t_tag.patch_id = @intCast(ii);
-            t_tag.patch_rel_offset = 0;
+            const t_tag = try t.withPatch(@intCast(ii));
             tagged_in_buf[ii] = try self.sess.allocSlot(t_tag);
         }
         if (has_zero_bcast) {
@@ -1939,13 +1936,13 @@ pub const DirectSession = struct {
                     break;
                 };
                 const t = slot_ent.tensor;
-                if (t.patch_id == null and t.mtl_buf == cap_raw) {
-                    if (findArenaAlloc(seg_allocs, t.byte_offset) == null) {
+                if (t.patchId() == null and t.mtlBuf() == cap_raw) {
+                    if (findArenaAlloc(seg_allocs, t.byteOffset()) == null) {
                         can_store = false;
                         reject_why = "out_cap_outside";
                         break;
                     }
-                } else if (t.patch_id == null and t.mtl_buf == const_raw) {
+                } else if (t.patchId() == null and t.mtlBuf() == const_raw) {
                     can_store = false;
                     reject_why = "out_const";
                     break;
@@ -1987,14 +1984,8 @@ pub const DirectSession = struct {
         }
         for (outs) |oa| {
             if (self.sess.getSlot(oa)) |slot_ent| {
-                if (slot_ent.tensor.patch_id) |pid| {
-                    const it = in_t_buf[pid];
-                    const delta = slot_ent.tensor.patch_rel_offset;
-                    slot_ent.tensor.patch_id = null;
-                    slot_ent.tensor.patch_rel_offset = 0;
-                    slot_ent.tensor.mtl_buf = it.mtl_buf;
-                    slot_ent.tensor.byte_offset = it.byte_offset + delta;
-                    slot_ent.tensor.host_ptr = if (it.host_ptr) |p| p + delta else null;
+                if (slot_ent.tensor.patchId()) |pid| {
+                    slot_ent.tensor = try slot_ent.tensor.resolvePatchView(in_t_buf[pid]);
                 }
             }
         }
@@ -2121,22 +2112,22 @@ pub const DirectSession = struct {
         for (outs, 0..) |oa, oi| {
             const slot_ent = self.sess.getSlot(oa) orelse return error.InvalidShape;
             const t = slot_ent.tensor;
-            if (t.patch_id) |pid| {
+            if (t.patchId()) |pid| {
                 out_specs[oi] = .{
                     .kind = .input_patch,
                     .idx = pid,
-                    .delta = t.patch_rel_offset,
+                    .delta = t.patchRelOffset(),
                     .dtype = t.dtype,
                     .ndim = t.ndim,
                     .shape = t.shape,
                     .strides = t.strides,
                 };
-            } else if (t.mtl_buf == cap_raw) {
-                const ai = findArenaAlloc(seg_allocs, t.byte_offset) orelse return error.InvalidShape;
+            } else if (t.mtlBuf() == cap_raw) {
+                const ai = findArenaAlloc(seg_allocs, t.byteOffset()) orelse return error.InvalidShape;
                 out_specs[oi] = .{
                     .kind = .seg_arena,
                     .idx = @intCast(ai),
-                    .delta = t.byte_offset - seg_allocs[ai].old_off,
+                    .delta = t.byteOffset() - seg_allocs[ai].old_off,
                     .dtype = t.dtype,
                     .ndim = t.ndim,
                     .shape = t.shape,
@@ -2146,9 +2137,9 @@ pub const DirectSession = struct {
                 out_specs[oi] = .{
                     .kind = .external,
                     .idx = 0,
-                    .delta = t.byte_offset,
-                    .ext_mtl_buf = t.mtl_buf,
-                    .ext_host_ptr = t.host_ptr,
+                    .delta = t.byteOffset(),
+                    .ext_mtl_buf = t.mtlBuf(),
+                    .ext_host_ptr = t.hostPtr(),
                     .dtype = t.dtype,
                     .ndim = t.ndim,
                     .shape = t.shape,
@@ -2257,8 +2248,8 @@ pub const DirectSession = struct {
                 st_k[d] = t_raw.strides[d];
             }
             const uk: UniqKey = .{
-                .mtl_buf = t_raw.mtl_buf,
-                .byte_offset = t_raw.byte_offset,
+                .mtl_buf = t_raw.mtlBuf(),
+                .byte_offset = t_raw.byteOffset(),
                 .dtype = t_raw.dtype,
                 .ndim = t_raw.ndim,
                 .shape = sh_k,
@@ -2320,8 +2311,8 @@ pub const DirectSession = struct {
             defer alloc.free(out_ref_cnt);
             @memset(out_ref_cnt, 0);
             for (out_specs) |os| {
-                if (os.mtl_buf == cap_raw and os.patch_id == null) {
-                    if (findArenaAlloc(allocs, os.byte_offset)) |ai| out_ref_cnt[ai] +|= 1;
+                if (os.mtlBuf() == cap_raw and os.patchId() == null) {
+                    if (findArenaAlloc(allocs, os.byteOffset())) |ai| out_ref_cnt[ai] +|= 1;
                 }
             }
 
@@ -2346,13 +2337,13 @@ pub const DirectSession = struct {
 
             for (out_specs, 0..) |*os, oi| {
                 if (n_cand >= MAX_PATCH_TENSORS) break;
-                if (os.mtl_buf != cap_raw or os.patch_id != null) continue;
-                if (!os.isRowContiguous() or os.host_ptr == null) continue;
+                if (os.mtlBuf() != cap_raw or os.patchId() != null) continue;
+                if (!os.isRowContiguous() or os.hostPtr() == null) continue;
                 const nb = os.nbytes();
                 if (nb < 16 * 1024) continue;
-                const ai = findArenaAlloc(allocs, os.byte_offset) orelse continue;
+                const ai = findArenaAlloc(allocs, os.byteOffset()) orelse continue;
                 if (out_ref_cnt[ai] != 1) continue;
-                if (os.byte_offset != allocs[ai].old_off) continue;
+                if (os.byteOffset() != allocs[ai].old_off) continue;
                 const expected_sz = ext.types.alignUp(@max(nb, 16), qs.arena.ARENA_ALIGN);
                 if (expected_sz != allocs[ai].size) continue;
 
@@ -2385,7 +2376,7 @@ pub const DirectSession = struct {
                     };
                     var ok_e = true;
                     for (0..OUT_POOL_RING_LEN) |si| {
-                        const arr = raw_mlx.mlx_array_new_data(os.host_ptr, &shape_c, @intCast(os.ndim), dt_mlx);
+                        const arr = raw_mlx.mlx_array_new_data(os.hostPtr(), &shape_c, @intCast(os.ndim), dt_mlx);
                         if (arr.ctx == null) {
                             ok_e = false;
                             break;
@@ -2399,13 +2390,11 @@ pub const DirectSession = struct {
                             ok_e = false;
                             break;
                         };
-                        var t = os.*;
-                        t.mtl_buf = view.mtl_buf;
-                        t.byte_offset = view.byte_offset;
-                        t.host_ptr = @ptrCast(@constCast(data_ptr));
-                        t.inline_ptr = null;
-                        t.patch_id = null;
-                        t.patch_rel_offset = 0;
+                        const page_base: [*]u8 = @ptrFromInt(@intFromPtr(data_ptr) - view.byte_offset);
+                        const t = os.rebindBuffer(view.mtl_buf, page_base, view.byte_offset, view.owner) catch {
+                            ok_e = false;
+                            break;
+                        };
                         if (raw_mlx.mlx_array_size(arr) != os.elemCount()) {
                             ok_e = false;
                             break;
@@ -2457,7 +2446,7 @@ pub const DirectSession = struct {
                     for (cand_outs[0..n_cand], 0..) |co, pid| {
                         out_pool_arrs[co.oi] = co.shared_slot.arrs[slot];
                         alloc_patch[co.ai] = @intCast(pid + 1);
-                        out_specs[co.oi].mtl_buf = null;
+                        out_specs[co.oi] = out_specs[co.oi].clearBacking();
                     }
                     n_pooled = n_cand;
                     for (self.replay.bindings.items) |*b| {
@@ -2701,9 +2690,7 @@ pub fn compileGraph(
             t = try wrapExternalMlxArray(ctx, contig_a, &ephemeral);
         }
         in_specs[i] = t;
-        t.patch_id = @intCast(i);
-        t.patch_rel_offset = 0;
-        tagged_ins[i] = try sess.allocSlot(t);
+        tagged_ins[i] = try sess.allocSlot(try t.withPatch(@intCast(i)));
     }
 
     const pso_before = ctx.pipelines.count();
@@ -2756,7 +2743,7 @@ pub fn compileGraph(
         if (g.cmdCount() == 66) {
             for (sess.trace.items) |rec| {
                 const t = rec.out_t;
-                const hp = t.host_ptr orelse continue;
+                const hp = t.hostPtr() orelse continue;
                 const n = t.elemCount();
                 var nans: usize = 0;
                 var infs: usize = 0;
@@ -2916,8 +2903,8 @@ fn promotePooledOutputs(
     defer a_mem.free(out_ref_cnt);
     @memset(out_ref_cnt, 0);
     for (out_specs) |os| {
-        if (os.mtl_buf == cap_raw and os.patch_id == null) {
-            if (findArenaAlloc(allocs, os.byte_offset)) |ai| {
+        if (os.mtlBuf() == cap_raw and os.patchId() == null) {
+            if (findArenaAlloc(allocs, os.byteOffset())) |ai| {
                 out_ref_cnt[ai] +|= 1;
             }
         }
@@ -2940,13 +2927,13 @@ fn promotePooledOutputs(
 
     for (out_specs, 0..) |*os, oi| {
         if (g.in_count + pool_list.items.len >= MAX_PATCH_TENSORS) break;
-        if (os.mtl_buf != cap_raw or os.patch_id != null) continue;
-        if (!os.isRowContiguous() or os.host_ptr == null) continue;
+        if (os.mtlBuf() != cap_raw or os.patchId() != null) continue;
+        if (!os.isRowContiguous() or os.hostPtr() == null) continue;
         const nb = os.nbytes();
         if (nb < OUT_POOL_MIN_BYTES) continue;
-        const ai = findArenaAlloc(allocs, os.byte_offset) orelse continue;
+        const ai = findArenaAlloc(allocs, os.byteOffset()) orelse continue;
         if (out_ref_cnt[ai] != 1) continue;
-        if (os.byte_offset != allocs[ai].old_off) continue;
+        if (os.byteOffset() != allocs[ai].old_off) continue;
         const expected_sz = ext.types.alignUp(@max(nb, 16), qs.arena.ARENA_ALIGN);
         if (expected_sz != allocs[ai].size) continue;
 
@@ -2982,7 +2969,7 @@ fn promotePooledOutputs(
             };
             var ok_entry = true;
             for (0..OUT_POOL_RING_LEN) |si| {
-                const arr = raw_mlx.mlx_array_new_data(os.host_ptr, &shape_c, @intCast(os.ndim), dt_mlx);
+                const arr = raw_mlx.mlx_array_new_data(os.hostPtr(), &shape_c, @intCast(os.ndim), dt_mlx);
                 if (arr.ctx == null) {
                     ok_entry = false;
                     break;
@@ -2996,13 +2983,11 @@ fn promotePooledOutputs(
                     ok_entry = false;
                     break;
                 };
-                var t = os.*;
-                t.mtl_buf = view.mtl_buf;
-                t.byte_offset = view.byte_offset;
-                t.host_ptr = @ptrCast(@constCast(data_ptr));
-                t.inline_ptr = null;
-                t.patch_id = null;
-                t.patch_rel_offset = 0;
+                const page_base: [*]u8 = @ptrFromInt(@intFromPtr(data_ptr) - view.byte_offset);
+                const t = os.rebindBuffer(view.mtl_buf, page_base, view.byte_offset, view.owner) catch {
+                    ok_entry = false;
+                    break;
+                };
                 if (raw_mlx.mlx_array_size(arr) != os.elemCount()) {
                     ok_entry = false;
                     break;
@@ -3040,10 +3025,7 @@ fn promotePooledOutputs(
         pool_list.append(a_mem, entry) catch return ext.Error.OutOfMemory;
         alloc_patch[ai] = pid + 1;
         out_map[oi] = @intCast(pool_idx);
-        os.mtl_buf = null;
-        os.host_ptr = null;
-        os.patch_id = pid;
-        os.patch_rel_offset = 0;
+        os.* = try os.clearBacking().withPatch(pid);
     }
 
     if (pool_list.items.len == 0) {
@@ -3370,13 +3352,10 @@ fn verifyGraphParity(
     }
     @memset(qs_outs, .{ .ctx = null });
     for (g.out_specs, 0..) |spec, i| {
-        const actual_t = if (spec.patch_id) |pid| blk_p: {
-            const src_p = g.in_specs[pid];
-            var pt = spec;
-            pt.host_ptr = if (src_p.host_ptr) |hp| hp + spec.patch_rel_offset else null;
-            pt.inline_ptr = if (src_p.inline_ptr) |ip| @ptrFromInt(@intFromPtr(ip) + spec.patch_rel_offset) else null;
-            break :blk_p pt;
-        } else spec;
+        const actual_t = if (spec.patchId()) |pid|
+            (spec.resolvePatchView(g.in_specs[pid]) catch return)
+        else
+            spec;
         qs_outs[i] = materializeToMlx(actual_t) catch return;
     }
 
@@ -3607,10 +3586,10 @@ pub fn hookFull(res: *raw_mlx.mlx_array, shape: [*]const c_int, shape_num: usize
     }
     const vt = resolveTensor(sess, vals) catch |err| return logFailErr("hookFull.resolveTensor", err);
     // Only bake static host-known scalar constants (never dynamic inputs or unexecuted scratch intermediates!).
-    if (vt.patch_id != null or vt.mtl_buf == sess.arena.buf.raw or vt.elemCount() != 1) {
+    if (vt.patchId() != null or vt.mtlBuf() == sess.arena.buf.raw or vt.elemCount() != 1) {
         return logFail("hookFull", "vals not static scalar constant");
     }
-    const hp = vt.host_ptr orelse return logFail("hookFull", "vals host_ptr is null");
+    const hp = vt.hostPtr() orelse return logFail("hookFull", "vals host_ptr is null");
     const dst = sess.allocArenaTensor(dims[0..shape_num], dt) catch |err| return logFailErr("hookFull.allocTensor", err);
 
     switch (dt) {
@@ -4096,10 +4075,7 @@ pub fn hookView(res: *raw_mlx.mlx_array, a: raw_mlx.mlx_array, dtype: raw_mlx.ml
     if (dst_bs == 0 or (last_bytes % dst_bs) != 0) return logFail("hookView", "last_bytes not divisible by dst_bs");
     var dims = src.shape;
     dims[src.ndim - 1] = std.math.cast(i32, last_bytes / dst_bs) orelse return logFail("hookView", "new last_dim overflow");
-    var out = ext.Tensor.initContiguous(src.mtl_buf, src.byte_offset, src.host_ptr, dims[0..src.ndim], dst_dt) catch |err| return logFailErr("hookView.initContiguous", err);
-    out.inline_ptr = src.inline_ptr;
-    out.patch_id = src.patch_id;
-    out.patch_rel_offset = src.patch_rel_offset;
+    const out = src.reinterpretDType(dims[0..src.ndim], dst_dt) catch |err| return logFailErr("hookView.reinterpretDType", err);
     return assignSlot(sess, res, out);
 }
 
@@ -4197,23 +4173,13 @@ pub fn hookSlice(
     }
     if (is_contig) {
         const delta_bytes = std.math.mul(usize, elem_off, src.dtype.byteSize()) catch |err| return logFailErr("hookSlice.deltaBytes", err);
-        var view = ext.Tensor.initContiguous(
-            src.mtl_buf,
-            src.byte_offset + delta_bytes,
-            if (src.host_ptr) |hp| hp + delta_bytes else null,
-            out_dims[0..src.ndim],
-            src.dtype,
-        ) catch |err| return logFailErr("hookSlice.initContiguous", err);
-        if (src.inline_ptr) |ip| {
-            view.inline_ptr = @ptrFromInt(@intFromPtr(ip) + delta_bytes);
-        }
-        view.patch_id = src.patch_id;
-        view.patch_rel_offset = src.patch_rel_offset + delta_bytes;
+        const shifted = src.advanceBytes(delta_bytes) catch |err| return logFailErr("hookSlice.advanceBytes", err);
+        const view = shifted.reinterpretDType(out_dims[0..src.ndim], src.dtype) catch |err| return logFailErr("hookSlice.reinterpretDType", err);
         return assignSlot(sess, res, view);
     }
 
     // Fast path 2: 3D row-contiguous batched draft-row slice `[B, q_start:q_stop, H]`.
-    if (src.isRowContiguous() and src.inline_ptr == null and
+    if (src.isRowContiguous() and src.inlinePtr() == null and
         src.ndim == 3 and src.dtype == .bfloat16 and
         st_i[0] == 0 and sp_i[0] == src.shape[0] and st_i[2] == 0 and sp_i[2] == src.shape[2])
     {
@@ -4234,7 +4200,7 @@ pub fn hookSlice(
     }
 
     // General path: materialize inline if needed, then strided copy kernel!
-    const base_src = if (src.inline_ptr != null) (ensureContiguousTensor(sess, src) catch |err| return logFailErr("hookSlice.ensureContigInline", err)) else src;
+    const base_src = if (src.inlinePtr() != null) (ensureContiguousTensor(sess, src) catch |err| return logFailErr("hookSlice.ensureContigInline", err)) else src;
     var base_elem_off: usize = 0;
     if (!is_empty) {
         for (0..base_src.ndim) |i| {
@@ -4244,10 +4210,7 @@ pub fn hookSlice(
         }
     }
     const delta_bytes = std.math.mul(usize, base_elem_off, base_src.dtype.byteSize()) catch |err| return logFailErr("hookSlice.baseDeltaBytes", err);
-    var strided_src = base_src;
-    strided_src.byte_offset += delta_bytes;
-    if (strided_src.host_ptr) |hp| strided_src.host_ptr = hp + delta_bytes;
-    if (strided_src.patch_id != null) strided_src.patch_rel_offset += delta_bytes;
+    var strided_src = base_src.advanceBytes(delta_bytes) catch |err| return logFailErr("hookSlice.baseAdvanceBytes", err);
     for (0..base_src.ndim) |i| strided_src.shape[i] = out_dims[i];
     const dst = sess.allocArenaTensor(out_dims[0..base_src.ndim], base_src.dtype) catch |err| return logFailErr("hookSlice.allocGeneral", err);
     ext.ops.copyStrided(sess.ctx.dev, &sess.ctx.pipelines, sess.enc, strided_src, dst) catch |err| return logFailErr("hookSlice.copyStrided", err);
@@ -4257,7 +4220,7 @@ pub fn hookSlice(
 pub fn hookContiguous(res: *raw_mlx.mlx_array, a: raw_mlx.mlx_array) ?c_int {
     const sess = tls_session orelse return null;
     const src = resolveTensor(sess, a) catch |err| return logFailErr("hookContiguous.resolveTensor", err);
-    if (src.isRowContiguous() and src.inline_ptr == null) return assignSlot(sess, res, src);
+    if (src.isRowContiguous() and src.inlinePtr() == null) return assignSlot(sess, res, src);
     const dst = ensureContiguousTensor(sess, src) catch |err| return logFailErr("hookContiguous.ensureContiguous", err);
     return assignSlot(sess, res, dst);
 }
@@ -4355,9 +4318,7 @@ pub fn hookMatmul(res: *raw_mlx.mlx_array, a: raw_mlx.mlx_array, b: raw_mlx.mlx_
     const dst = sess.allocArenaTensor(out_dims[0..at.ndim], at.dtype) catch |err| return logFailErr("hookMatmul.allocTensor", err);
     // Detect transposed 2D view `W^T` (`strides = [1, K]`, `K > 1`) -> use vectorized `bf16GemmNt`!
     if (bt.shape[0] > 1 and bt.strides[0] == 1 and bt.strides[1] == bt.shape[0]) {
-        var w_nk = ext.Tensor.initContiguous(bt.mtl_buf, bt.byte_offset, bt.host_ptr, &.{ bt.shape[1], bt.shape[0] }, bt.dtype) catch |err| return logFailErr("hookMatmul.initContigNt", err);
-        w_nk.patch_id = bt.patch_id;
-        w_nk.patch_rel_offset = bt.patch_rel_offset;
+        const w_nk = bt.reinterpretDType(&.{ bt.shape[1], bt.shape[0] }, bt.dtype) catch |err| return logFailErr("hookMatmul.reinterpretNt", err);
         ext.ops.bf16GemmNt(sess.ctx.dev, &sess.ctx.pipelines, sess.enc, at, w_nk, dst) catch |err| return logFailErr("hookMatmul.bf16GemmNt", err);
         sess.recordTrace("qs_bf16_gemm_nt", .{ 0, 0, 0 }, .{ 0, 0, 0 }, dst);
     } else {
@@ -4418,9 +4379,9 @@ pub fn hookQuantizedMatmul(
         N_u,
         K_u,
         bits_u,
-        xt.byte_offset,
-        wt.byte_offset,
-        st.byte_offset,
+        xt.byteOffset(),
+        wt.byteOffset(),
+        st.byteOffset(),
     );
     var scratch_opt: ?ext.Tensor = null;
     if (scratch_bytes > 0) {
@@ -4627,7 +4588,7 @@ pub fn hookFastSdpa(
             if (t.strides[3] != 1) return false;
             if (t.strides[0] < 0 or t.strides[1] < 0 or t.strides[2] < 0) return false;
             if (d == 256) {
-                if ((t.byte_offset & 7) != 0) return false;
+                if ((t.byteOffset() & 7) != 0) return false;
                 if ((t.strides[0] & 3) != 0 or (t.strides[1] & 3) != 0 or (t.strides[2] & 3) != 0) return false;
             }
             return true;

@@ -210,10 +210,10 @@ pub const NativeWeightSource = struct {
         var tensor = raw_tensor;
         const nbytes = raw_tensor.nbytes();
         if (ctx.dev.info.has_unified_memory and
-            raw_tensor.host_ptr != null and
-            qs.AlignedWeightArena.needsAlignment(raw_tensor.byte_offset, nbytes, self.align_max_bytes))
+            raw_tensor.hostPtr() != null and
+            qs.AlignedWeightArena.needsAlignment(raw_tensor.byteOffset(), nbytes, self.align_max_bytes))
         {
-            const src_bytes: []const u8 = @as([*]const u8, @ptrCast(raw_tensor.host_ptr.?))[0..nbytes];
+            const src_bytes: []const u8 = @as([*]const u8, @ptrCast(raw_tensor.hostPtr().?))[0..nbytes];
             if (copyAlignedMeta(
                 &self.aligned_arena,
                 src_bytes,
