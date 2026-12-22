@@ -457,8 +457,7 @@ const NativeSingleFileWeights = if (has_quicksilver) struct {
     map: std.StringHashMapUnmanaged(mlx.mlx_array) = .empty,
 
     pub fn load(allocator: std.mem.Allocator, abs_path: []const u8) !@This() {
-        const ctx = try qs.mlx.getContext();
-        var sf = try qs.SafetensorsFile.open(allocator, ctx.dev, abs_path);
+        var sf = try qs.SafetensorsFile.openHostReadOnly(allocator, abs_path);
         defer sf.deinit(null);
 
         var out: @This() = .{ .allocator = allocator, .map = .empty };

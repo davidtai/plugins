@@ -11,8 +11,8 @@
             .lazy = true,
         },
         .quicksilver = .{
-            .url = "https://github.com/quicksilver-ai/quicksilver/archive/b744f75cfaff21ec4b6ed01769fe2a4895a7db38.tar.gz",
-            .hash = "quicksilver-0.1.0-v3PSM7yGNwGQesj6aNjqKHgNXkTPleAsFPuAnHL3p-mE",
+            .url = "https://github.com/quicksilver-ai/quicksilver/archive/a8273afd46b52952f554110d6e67c71608fb7036.tar.gz",
+            .hash = "quicksilver-0.1.0-v3PSM50TPQEWsbk7myM8NaNqPZQzJX-ItlcW73LaYyVN",
             .lazy = true,
         },
     },
