@@ -1539,7 +1539,7 @@ const DirectSegKey = struct {
     seg_hash: u64,
 };
 
-const DirectSegInSig = struct {
+pub const DirectSegInSig = struct {
     dtype: ext.DType,
     ndim: u8,
     shape: [ext.types.MAX_DIMS]i32,
@@ -1555,6 +1555,12 @@ const DirectSegInSig = struct {
         return .{ .dtype = t.dtype, .ndim = t.ndim, .shape = sh, .strides = st };
     }
 };
+
+pub fn hashDirectSegInSigs(seed: u64, sigs: []const DirectSegInSig) u64 {
+    var h = std.hash.Wyhash.init(seed);
+    for (sigs) |sig| std.hash.autoHash(&h, sig);
+    return h.final();
+}
 
 const DirectSegOutKind = enum(u8) { seg_arena, input_patch, external };
 
@@ -1737,7 +1743,7 @@ pub const DirectSession = struct {
                 in_t_buf[ii] = t;
                 in_sig_buf[ii] = DirectSegInSig.fromTensor(t);
             }
-            full_seg_hash = std.hash.Wyhash.hash(seg_hash, std.mem.sliceAsBytes(in_sig_buf[0..inputs.len]));
+            full_seg_hash = hashDirectSegInSigs(seg_hash, in_sig_buf[0..inputs.len]);
         }
         const dkey: DirectSegKey = .{ .model_hash = model_hash, .seg_hash = full_seg_hash };
 

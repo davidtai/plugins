@@ -1005,6 +1005,12 @@ pub const ModelFingerprint = struct {
             a.s_ctx == b.s_ctx and
             a.layer0_norm_ctx == b.layer0_norm_ctx;
     }
+
+    pub fn hashWithSeed(self: ModelFingerprint, seed: u64) u64 {
+        var h = std.hash.Wyhash.init(seed);
+        std.hash.autoHash(&h, self);
+        return h.final();
+    }
 };
 
 pub const SegmentKey = struct {
@@ -1017,10 +1023,14 @@ pub const SegmentKey = struct {
     kind: u8 = 0, // 0 = solo B=1 verify, 1 = group batched verify, 2 = solo 1-graph dense, 3 = group 1-graph dense
     qsa_mode: u8 = 0, // 0 = no QSA, 1 = QSA fused idx_q, 2 = QSA sliced idx_qk
 
-    pub fn hash(self: SegmentKey) u64 {
-        var h = std.hash.Wyhash.init(0x517cc1b727220a95);
+    pub fn hashWithSeed(self: SegmentKey, seed: u64) u64 {
+        var h = std.hash.Wyhash.init(seed);
         std.hash.autoHash(&h, self);
         return h.final();
+    }
+
+    pub fn hash(self: SegmentKey) u64 {
+        return self.hashWithSeed(0x517cc1b727220a95);
     }
 
     pub fn eql(a: SegmentKey, b: SegmentKey) bool {
@@ -2039,4 +2049,59 @@ test "qwen4_hint8: precompiled_graph cache entry, batch_hits, and blocked-shape 
         try testing.expectEqual(@as(u32, 2), dc.batch_hits.count());
         try testing.expect(dc.shouldEngageBatch(hot_dk));
     }
+}
+
+test "qwen4_hint8: DirectSegInSig hash ignores struct padding bytes" {
+    if (comptime !kit.has_quicksilver) return;
+    const testing = std.testing;
+    const raw_qs_b = kit.quicksilver_bridge.raw_for_test;
+    const Sig = raw_qs_b.DirectSegInSig;
+    const MAX_DIMS = kit.qs.types.MAX_DIMS;
+
+    // Poison two stack buffers with distinct byte patterns before writing every declared field
+    // so any raw-struct-bytes hash (`std.mem.sliceAsBytes`) observes the padding difference in
+    // Debug as well as ReleaseFast builds.
+    var a: [2]Sig = undefined;
+    var b: [2]Sig = undefined;
+    @memset(std.mem.sliceAsBytes(&a), 0xAA);
+    @memset(std.mem.sliceAsBytes(&b), 0x55);
+
+    const sh0: [MAX_DIMS]i32 = .{ 1, 4, 2048, 0, 0, 0, 0, 0 };
+    const st0: [MAX_DIMS]i64 = .{ 8192, 2048, 1, 0, 0, 0, 0, 0 };
+    const sh1: [MAX_DIMS]i32 = .{ 1, 32, 128, 128, 0, 0, 0, 0 };
+    const st1: [MAX_DIMS]i64 = .{ 524288, 16384, 128, 1, 0, 0, 0, 0 };
+
+    inline for (&.{ &a, &b }) |buf| {
+        buf[0].dtype = .bfloat16;
+        buf[0].ndim = 3;
+        buf[0].shape = sh0;
+        buf[0].strides = st0;
+        buf[1].dtype = .float32;
+        buf[1].ndim = 4;
+        buf[1].shape = sh1;
+        buf[1].strides = st1;
+    }
+
+    try testing.expect(std.meta.eql(a[0], b[0]));
+    try testing.expect(std.meta.eql(a[1], b[1]));
+    const ha = raw_qs_b.hashDirectSegInSigs(0x1234_5678, &a);
+    const hb = raw_qs_b.hashDirectSegInSigs(0x1234_5678, &b);
+    try testing.expectEqual(ha, hb);
+
+    // Distinct declared fields must still produce distinct hashes.
+    b[1].shape[2] = 64;
+    try testing.expect(raw_qs_b.hashDirectSegInSigs(0x1234_5678, &b) != ha);
+
+    // ModelFingerprint and SegmentKey field-based hashing must also be deterministic and sensitive to fields.
+    var fp_a: ModelFingerprint = .{ .layers_ptr = 0x1000, .layers_len = 40 };
+    var fp_b: ModelFingerprint = .{ .layers_ptr = 0x1000, .layers_len = 40 };
+    try testing.expectEqual(fp_a.hashWithSeed(0), fp_b.hashWithSeed(0));
+    fp_b.layers_len = 41;
+    try testing.expect(fp_a.hashWithSeed(0) != fp_b.hashWithSeed(0));
+
+    var sk_a: SegmentKey = .{ .extra = 7, .flags_a = 3, .seg_idx = 2, .w_rows = 4, .qsa_mode = 1 };
+    var sk_b: SegmentKey = .{ .extra = 7, .flags_a = 3, .seg_idx = 2, .w_rows = 4, .qsa_mode = 1 };
+    try testing.expectEqual(sk_a.hashWithSeed(1), sk_b.hashWithSeed(1));
+    sk_b.qsa_mode = 2;
+    try testing.expect(sk_a.hashWithSeed(1) != sk_b.hashWithSeed(1));
 }
