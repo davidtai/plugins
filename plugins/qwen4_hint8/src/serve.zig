@@ -336,7 +336,7 @@ pub const Served = struct {
     /// Lift Quicksilver's eager CB dispatch threshold (`48 -> 512`) during `B >= 2` batched
     /// rounds so eager warmup & drain rounds are not chopped into ~15 tiny command buffers,
     /// and restore the startup/env default (`0`) for solo `B = 1` decode.
-    fn followZeroMlxCbDispatches(self: *Served, batched: bool) void {
+    pub fn followZeroMlxCbDispatches(self: *Served, batched: bool) void {
         if (!self.zero_mlx or self.qs_batch_cb_active == batched) return;
         self.qs_batch_cb_active = batched;
         if (comptime kit.has_quicksilver and @hasDecl(kit.qs.mlx, "setStreamCbDispatches")) {
@@ -366,7 +366,7 @@ pub const Served = struct {
         self.pool_cap_checked_batch = b_cnt;
     }
 
-    fn nativeCacheFor(self: *Served, id: u32) !*native_cache_mod.NativeSlotCache {
+    pub fn nativeCacheFor(self: *Served, id: u32) !*native_cache_mod.NativeSlotCache {
         if (self.native_caches.get(id)) |nc| return nc;
         const nc = try native_cache_mod.NativeSlotCache.init(gpa, self.loaded.layers.len);
         errdefer nc.deinit();
@@ -374,7 +374,7 @@ pub const Served = struct {
         return nc;
     }
 
-    fn slotFor(self: *Served, id: u32) !*model_mod.SlotState {
+    pub fn slotFor(self: *Served, id: u32) !*model_mod.SlotState {
         if (self.slots.get(id)) |st| return st;
         const st = try gpa.create(model_mod.SlotState);
         errdefer gpa.destroy(st);
@@ -385,7 +385,7 @@ pub const Served = struct {
         return st;
     }
 
-    fn mtpSlotFor(self: *Served, id: u32) !*mtp_mod.MtpSlotState {
+    pub fn mtpSlotFor(self: *Served, id: u32) !*mtp_mod.MtpSlotState {
         if (self.mtp_slots.get(id)) |ms| return ms;
         const ms = try gpa.create(mtp_mod.MtpSlotState);
         errdefer gpa.destroy(ms);
@@ -394,7 +394,7 @@ pub const Served = struct {
         return ms;
     }
 
-    fn releaseSlot(self: *Served, id: u32) void {
+    pub fn releaseSlot(self: *Served, id: u32) void {
         mtp_mod.clearBatchDf2OverlapForModel(@intFromPtr(&self.loaded));
         if (self.slots.fetchRemove(id)) |kv| {
             // O(1) tombstone in persistent batched GDN/PLE groups (ZERO GPU ops).
@@ -423,8 +423,10 @@ pub const Served = struct {
         }
     }
 
-    fn deinit(self: *Served) void {
-        if (self.zero_mlx) {
+    pub fn deinit(self: *Served) void {
+        if (comptime kit.zero_mlx_only) {
+            self.followZeroMlxCbDispatches(false);
+        } else if (self.zero_mlx) {
             self.followZeroMlxCbDispatches(false);
         } else {
             self.cb_limits.restore();
@@ -455,17 +457,19 @@ pub const Served = struct {
                 self.native_weights = null;
             }
         }
-        if (!self.zero_mlx) {
-            if (self.pool_cap_held) {
-                g_ssm_pool_caps.release(@intFromPtr(self));
-                self.pool_cap_held = false;
+        if (comptime !kit.zero_mlx_only) {
+            if (!self.zero_mlx) {
+                if (self.pool_cap_held) {
+                    g_ssm_pool_caps.release(@intFromPtr(self));
+                    self.pool_cap_held = false;
+                }
+                wide_reserve.releaseAndDisarmIfLast();
             }
-            wide_reserve.releaseAndDisarmIfLast();
         }
     }
 };
 
-fn servedOf(mp: *anyopaque) *Served {
+pub fn servedOf(mp: *anyopaque) *Served {
     return @ptrCast(@alignCast(mp));
 }
 
@@ -796,7 +800,7 @@ fn exportForwardOut(out: *abi.ForwardOut, capture_len: usize) !void {
     }
 }
 
-fn truncateNativeCacheToRoundPos(sv: *Served, slot_id: u32, round_pos: u64) void {
+pub fn truncateNativeCacheToRoundPos(sv: *Served, slot_id: u32, round_pos: u64) void {
     if (round_pos == 0) return;
     if (sv.native_caches.get(slot_id)) |nc| {
         nc.truncate(round_pos);
@@ -909,7 +913,7 @@ pub fn load(ctx: *const abi.LoadCtx, out: *abi.Verdict) callconv(.c) ?*anyopaque
         } else {
             unreachable;
         }
-    } else blk_legacy: {
+    } else if (comptime kit.zero_mlx_only) unreachable else blk_legacy: {
         // Bind `Host.kernel` + `HostGpu.launch` (`mlxlc`) BEFORE `load_mod.load` and any prewarm so
         // 100% of custom Metal kernels from both `qwen4_hint8` and `turbonax` register with `mlxlc`.
         _ = kit.metal_launch.bindHost(rawHostOfLoadCtx(ctx));
@@ -983,8 +987,10 @@ pub fn load(ctx: *const abi.LoadCtx, out: *abi.Verdict) callconv(.c) ?*anyopaque
             }
         }
     }
-    if (!zero_mlx) {
-        wide_reserve.acquireAndArmIfEnabled();
+    if (comptime !kit.zero_mlx_only) {
+        if (!zero_mlx) {
+            wide_reserve.acquireAndArmIfEnabled();
+        }
     }
     @import("attn.zig").prewarmIfEnabled(s);
     @import("gdn.zig").prewarmIfEnabled(s);
@@ -1002,7 +1008,9 @@ pub fn load(ctx: *const abi.LoadCtx, out: *abi.Verdict) callconv(.c) ?*anyopaque
         if (comptime kit.has_quicksilver) {
             if (native_weights_opt) |nw| nw.deinit();
         }
-        if (!zero_mlx) wide_reserve.releaseAndDisarmIfLast();
+        if (comptime !kit.zero_mlx_only) {
+            if (!zero_mlx) wide_reserve.releaseAndDisarmIfLast();
+        }
         out.* = abi.Verdict.refuse(.failed, "qwen4_hint8: out of memory");
         return null;
     };
@@ -1011,7 +1019,7 @@ pub fn load(ctx: *const abi.LoadCtx, out: *abi.Verdict) callconv(.c) ?*anyopaque
         .caps = ctx.parsed.caps,
         .zero_mlx = zero_mlx,
         .native_weights = native_weights_opt,
-        .cb_limits = if (zero_mlx) .{} else BatchCbLimits.initFromLoadCtx(ctx),
+        .cb_limits = if (comptime kit.zero_mlx_only) .{} else if (zero_mlx) .{} else BatchCbLimits.initFromLoadCtx(ctx),
     };
     @import("gdn.zig").ensureScratch(c, &sv.loaded.gdn_scratch, s) catch {};
     if (sv.loaded.gdn_scratch.q_scale.ctx != null) {
@@ -1367,6 +1375,19 @@ pub fn draftActive(mp: *anyopaque) callconv(.c) bool {
     return (sv.loaded.mtp != null and mtp_mod.configuredDraftDepth() > 0) or sv.loaded.dflash2 != null;
 }
 
+var round_trace_state: std.atomic.Value(u8) = .init(0);
+
+fn roundTraceEnabledCached() bool {
+    const cur = round_trace_state.load(.monotonic);
+    if (cur != 0) return cur == 2;
+    const on = if (std.c.getenv("QS_ROUND_TRACE")) |rt| blk: {
+        const s_rt = std.mem.span(rt);
+        break :blk s_rt.len > 0 and s_rt[0] == '1';
+    } else false;
+    round_trace_state.store(if (on) 2 else 1, .monotonic);
+    return on;
+}
+
 pub fn draftStep(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv(.c) abi.Verdict {
     const sv = servedOf(mp);
     mtp_mod.clearBatchDf2OverlapForModel(@intFromPtr(&sv.loaded));
@@ -1400,6 +1421,16 @@ pub fn draftStep(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) ca
         if (sv.zero_mlx) freeInternalForwardOut(out, f_eff.capture_layers.len);
         return abi.Verdict.named(.failed, @errorName(e));
     };
+    if (roundTraceEnabledCached()) {
+        const p0: u64 = if (f_eff.positions.len > 0) f_eff.positions.slice()[0] else 0;
+        const copy_len: usize = if (f_eff.size >= @offsetOf(abi.Forward, "draft_ids") + @sizeOf(abi.Span(u32)))
+            f_eff.draft_ids.len
+        else
+            0;
+        log.info("[round_trace] p0={d} copy={d} cap={d} rows={d} acc={d} next={d}\n", .{
+            p0, copy_len, f_eff.accept_cap, out.round.rows, out.round.accepted, out.round.next_token,
+        });
+    }
     if (sv.zero_mlx) {
         truncateNativeCacheToRoundPos(sv, slot_id, out.round.position);
         exportForwardOut(out, f_eff.capture_layers.len) catch |e| return abi.Verdict.named(.failed, @errorName(e));

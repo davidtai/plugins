@@ -2,6 +2,7 @@
 .kit/
 .zig-cache/
 zig-out/
+.quickpack/
 *.dylib
 .kit-src/
 # macOS
