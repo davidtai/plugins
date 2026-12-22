@@ -3257,7 +3257,7 @@ fn benchQ4G64Batched(
 
 test "gpu-q4h8: MathOrder.mlx 0-ULP oracle vs Stock libmlx" {
     if (comptime !qs_opts.has_quicksilver) return error.SkipZigTest;
-    const prev_order = qs.getMathOrder();
+    const prev_order = try qs.getMathOrder();
     qs.setMathOrder(.mlx);
     defer qs.setMathOrder(prev_order);
 

@@ -2548,7 +2548,7 @@ test "qwen4_hint8: R2 DirectSession splice updates host_lo/host_hi from live inp
             var b1 = replay.beginCmd();
             try b1.bindTensorReadOnly(0, t_cap_a);
             const p_idx = replay.bindings.items.len - 1;
-            try qs_b.bridge_impl.splicePatchBinding(&replay.bindings.items[p_idx], t_live_b);
+            try replay.bindings.items[p_idx].resolvePatch(t_live_b);
             try b1.bindTensor(1, try ext.Tensor.initContiguous(cap_raw, 256, null, &.{16}, .float32));
             try b1.finish(dummy_pso, .{ 1, 1, 1 }, .{ 1, 1, 1 }, true, false);
         }
@@ -2576,7 +2576,7 @@ test "qwen4_hint8: R2 DirectSession splice updates host_lo/host_hi from live inp
             var b1 = replay.beginCmd();
             try b1.bindTensorReadOnly(0, t_cap_a);
             const p_idx = replay.bindings.items.len - 1;
-            try qs_b.bridge_impl.splicePatchBinding(&replay.bindings.items[p_idx], t_live_b);
+            try replay.bindings.items[p_idx].resolvePatch(t_live_b);
             try b1.bindTensor(1, try ext.Tensor.initContiguous(cap_raw, 256, null, &.{16}, .float32));
             try b1.finish(dummy_pso, .{ 1, 1, 1 }, .{ 1, 1, 1 }, true, false);
         }
@@ -2638,14 +2638,17 @@ test "qwen4_hint8: P-R3 ring-slot chooser flips to alternate slot when live inpu
         }
     }
 
-    const chosen = try qs_b.bridge_impl.chooseRingSlotForTest(
+    const ring0 = [2]ext.Tensor{ t_slot0, t_slot1 };
+    var patch_buf = [2]ext.Tensor{ t_view_of_slot0, t_slot0 };
+    const chosen = try qs_b.bridge_impl.chooseRingSlot(
         &replay,
         0, // preferred slot 0 collides with `t_view_of_slot0`
-        &.{t_view_of_slot0},
-        &.{.{ t_slot0, t_slot1 }},
+        &patch_buf,
+        &.{.{ .patch_id = 1, .tensors = &ring0 }},
         .metal,
     );
     try testing.expectEqual(@as(usize, 1), chosen);
+    try testing.expectEqual(t_slot1.mtl_buf, patch_buf[1].mtl_buf);
 }
 
 test "qwen4_hint8: CbC step 3 recordKernelWriteMask refuses mutation after first apply" {

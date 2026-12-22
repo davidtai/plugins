@@ -1400,22 +1400,22 @@ pub const QsGraph = struct {
             ctx.commitResidency();
         }
 
-        // Select a ping-pong ring slot via core's single-owner `checkLiveQuiet` so overlapping
-        // views, distinct handles, and external bindings are validated uniformly without log spam.
+        // Select a ping-pong ring slot via the single-owner `chooseRingSlot` (core `checkLiveQuiet`)
+        // so overlapping views, distinct handles, and external bindings are validated uniformly.
         var slot: usize = self.ring_idx;
         if (self.out_pool.len > 0) {
-            var chosen: ?usize = null;
-            for (0..OUT_POOL_RING_LEN) |attempt| {
-                const cand = (slot + attempt) % OUT_POOL_RING_LEN;
-                for (self.out_pool) |ent| {
-                    patch_buf[ent.patch_id] = ent.tensors[cand];
-                }
-                if (self.replay.checkLiveQuiet(patch_buf[0..total_patch], .scheduled, ctx.dev.vt.kind)) |_| {
-                    chosen = cand;
-                    break;
-                } else |_| {}
+            var ring_buf: [MAX_PATCH_TENSORS]RingSlotBinding = undefined;
+            if (self.out_pool.len > ring_buf.len) return error.BufferSlotOverflow;
+            for (self.out_pool, 0..) |*ent, ri| {
+                ring_buf[ri] = .{ .patch_id = ent.patch_id, .tensors = &ent.tensors };
             }
-            slot = chosen orelse return error.UnsupportedOperation;
+            slot = try chooseRingSlot(
+                &self.replay,
+                slot,
+                patch_buf[0..total_patch],
+                ring_buf[0..self.out_pool.len],
+                ctx.dev.vt.kind,
+            );
             self.ring_idx = @intCast((slot + 1) % OUT_POOL_RING_LEN);
         }
         const t2 = if (do_time) monoNs() else 0;
@@ -1781,7 +1781,7 @@ pub const DirectSession = struct {
                                     .off = cap_off,
                                 });
                             } else if (b.kind == .patch_tensor) {
-                                try splicePatchBinding(&b, in_t_buf[b.patch_id]);
+                                try b.resolvePatch(in_t_buf[b.patch_id]);
                             } else if (b.kind == .inline_bytes) {
                                 b.bytes_pool_off += @intCast(bytes_base);
                             }
@@ -2447,20 +2447,20 @@ pub const DirectSession = struct {
             }
             if (new_residency) self.ctx.commitResidency();
 
-            // Pick ONE ring index per round validated once through core's `checkLiveQuiet`,
-            // retrying the alternate ring index once if core refuses.
+            // Pick ONE ring index per round via the single-owner `chooseRingSlot` (core
+            // `checkLiveQuiet`), retrying the alternate ring index once if core refuses.
             if (n_cand > 0) {
-                var chosen_slot: ?usize = null;
-                for (0..OUT_POOL_RING_LEN) |attempt| {
-                    const cand_slot = (pref_slot + attempt) % OUT_POOL_RING_LEN;
-                    for (cand_outs[0..n_cand], 0..) |co, pid| {
-                        patch_buf[pid] = co.shared_slot.tensors[cand_slot];
-                    }
-                    if (self.replay.checkLiveQuiet(patch_buf[0..n_cand], .scheduled, self.ctx.dev.vt.kind)) |_| {
-                        chosen_slot = cand_slot;
-                        break;
-                    } else |_| {}
+                var ring_buf: [MAX_PATCH_TENSORS]RingSlotBinding = undefined;
+                for (cand_outs[0..n_cand], 0..) |co, pid| {
+                    ring_buf[pid] = .{ .patch_id = pid, .tensors = &co.shared_slot.tensors };
                 }
+                const chosen_slot: ?usize = chooseRingSlot(
+                    self.replay,
+                    pref_slot,
+                    patch_buf[0..n_cand],
+                    ring_buf[0..n_cand],
+                    self.ctx.dev.vt.kind,
+                ) catch null;
                 if (chosen_slot) |slot| {
                     for (cand_outs[0..n_cand], 0..) |co, pid| {
                         out_pool_arrs[co.oi] = co.shared_slot.arrs[slot];
@@ -3084,9 +3084,34 @@ pub const TestArenaAlloc = ArenaAlloc;
 const ScheduleResult = ext.replay.ScheduleResult;
 const findArenaAlloc = ext.replay.findArenaAlloc;
 
-/// Exact splice transformation applied to `.patch_tensor` bindings on a DirectSession hit.
-pub fn splicePatchBinding(b: *ext.replay.SlotBinding, it: ext.Tensor) ext.Error!void {
-    return b.resolvePatch(it);
+/// Descriptor for one ring-buffered output slot evaluated by `chooseRingSlot`.
+pub const RingSlotBinding = struct {
+    patch_id: usize,
+    tensors: *const [OUT_POOL_RING_LEN]ext.Tensor,
+};
+
+/// Single-owner ring-slot chooser shared by `QsGraph.runIntoBuf`, `DirectSession`, and tests:
+/// probes up to `OUT_POOL_RING_LEN` candidates starting at `pref_slot`, populates
+/// `patch_buf[ro.patch_id] = ro.tensors[cand]`, and returns the first candidate accepted by
+/// core `ReplayGraph.checkLiveQuiet` (leaving `patch_buf` populated for immediate replay).
+pub fn chooseRingSlot(
+    replay: *const ext.ReplayGraph,
+    pref_slot: usize,
+    patch_buf: []ext.Tensor,
+    ring_outputs: []const RingSlotBinding,
+    vt_kind: qs.backend.BackendKind,
+) ext.Error!usize {
+    for (0..OUT_POOL_RING_LEN) |attempt| {
+        const cand = (pref_slot + attempt) % OUT_POOL_RING_LEN;
+        for (ring_outputs) |ro| {
+            if (ro.patch_id >= patch_buf.len) return ext.Error.BufferSlotOverflow;
+            patch_buf[ro.patch_id] = ro.tensors[cand];
+        }
+        if (replay.checkLiveQuiet(patch_buf, .scheduled, vt_kind)) |_| {
+            return cand;
+        } else |_| {}
+    }
+    return ext.Error.UnsupportedOperation;
 }
 
 /// Test seam exercising the exact scheduler used by `DirectSession.executeAndMaterialize`.
@@ -3108,32 +3133,6 @@ pub fn scheduleCompiledReplayForTest(
     enable_concurrent: bool,
 ) ext.Error!ScheduleResult {
     return replay.scheduleConcurrentGraphWithPatches(allocs, cap_raw, patches, enable_concurrent);
-}
-
-/// Test seam exercising the exact ring-slot selection logic used by `QsGraph.runIntoBuf` and
-/// `DirectSession`: probes candidates via core's quiet `checkLiveQuiet` and returns the first
-/// accepted ring index.
-pub fn chooseRingSlotForTest(
-    replay: *const ext.ReplayGraph,
-    pref_slot: usize,
-    base_patches: []const ext.Tensor,
-    ring_outputs: []const [OUT_POOL_RING_LEN]ext.Tensor,
-    vt_kind: qs.backend.BackendKind,
-) ext.Error!usize {
-    var patch_buf: [MAX_PATCH_TENSORS]ext.Tensor = undefined;
-    const total = base_patches.len + ring_outputs.len;
-    if (total > MAX_PATCH_TENSORS) return ext.Error.BufferSlotOverflow;
-    @memcpy(patch_buf[0..base_patches.len], base_patches);
-    for (0..OUT_POOL_RING_LEN) |attempt| {
-        const cand = (pref_slot + attempt) % OUT_POOL_RING_LEN;
-        for (ring_outputs, 0..) |ro, k| {
-            patch_buf[base_patches.len + k] = ro[cand];
-        }
-        if (replay.checkLiveQuiet(patch_buf[0..total], .scheduled, vt_kind)) |_| {
-            return cand;
-        } else |_| {}
-    }
-    return ext.Error.UnsupportedOperation;
 }
 
 /// Test seam: registers a minimal MLX-free kernel entry to verify write-mask freezing on `recordKernelWriteMask`.

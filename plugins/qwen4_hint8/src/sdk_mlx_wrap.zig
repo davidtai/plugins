@@ -1040,16 +1040,23 @@ pub const mlx = struct {
 
     pub fn setFastMetalKernelWriteMask(k: base.mlx_fast_metal_kernel, write_in_mask: u32) void {
         const ctx = k.ctx orelse return;
-        recordWriteSetDeclared(ctx);
         if (comptime has_quicksilver) {
             if (zeroMlxEnabled()) {
                 if (@hasDecl(qs.mlx, "setFastMetalKernelWriteMask")) {
-                    qs.mlx.setFastMetalKernelWriteMask(toQsKern(k).ctx, write_in_mask) catch {};
+                    qs.mlx.setFastMetalKernelWriteMask(toQsKern(k).ctx, write_in_mask) catch |err| {
+                        raw.log.err("[qwen4_hint8] setFastMetalKernelWriteMask(zero_mlx, mask=0x{x}) refused: {s}\n", .{ write_in_mask, @errorName(err) });
+                        return;
+                    };
                 }
+                recordWriteSetDeclared(ctx);
                 return;
             }
         }
-        qs_b.recordKernelWriteMask(k, write_in_mask) catch {};
+        qs_b.recordKernelWriteMask(k, write_in_mask) catch |err| {
+            raw.log.err("[qwen4_hint8] setFastMetalKernelWriteMask(bridge, mask=0x{x}) refused: {s}\n", .{ write_in_mask, @errorName(err) });
+            return;
+        };
+        recordWriteSetDeclared(ctx);
     }
 
     pub fn mlx_fast_metal_kernel_new(

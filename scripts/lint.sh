@@ -174,7 +174,10 @@ for f in sorted(DECLS_DEBT - set(tracked)):
     bad.append(f"{f}: in lint.sh's DECLS_DEBT but not in the repository: take it off the list")
 # Single-owner SlotBinding location fence: plugins must use core SlotBinding methods
 # (fromTensor, resolvePatch, relocate, toPatch), never write location fields directly outside tests.
-BINDING_LOC_WRITE = re.compile(r"\.(?:bind_buf|offset_or_len|host_lo|host_hi|span_back|span_len)\s*(?:[+\-*/%&|^|]?=)(?!=)")
+BINDING_LOC_WRITE = re.compile(
+    r"\.(?:bind_buf|offset_or_len|host_lo|host_hi|span_back|span_len)\s*(?:[+\-*/%&|^|]?=)(?!=)"
+    r"|\.kind\s*=\s*\.(?:buffer|patch_tensor)\b"
+)
 for f in tracked:
     if not (f.startswith("plugins/") and f.endswith(".zig")):
         continue
