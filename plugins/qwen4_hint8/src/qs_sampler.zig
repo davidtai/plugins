@@ -422,7 +422,7 @@ pub fn sample(
 ) !u32 {
     if (logits.len == 0) return error.EmptyLogits;
 
-    if (s.temperature <= 0.0) {
+    if (s.temperature < 0.01 or s.top_k == 1) {
         return argmaxDeterministic(logits);
     }
 

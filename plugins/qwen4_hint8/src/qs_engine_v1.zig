@@ -22,6 +22,14 @@ const mtp_mod = @import("mtp.zig");
 const native_cache_mod = @import("native_cache.zig");
 const qe = @import("qs_engine_abi.zig");
 const sampler = @import("qs_sampler.zig");
+const spec_session = @import("spec_session.zig");
+const SpecRounds = spec_session.rounds;
+
+comptime {
+    if (plugin_abi.max_round_tokens != spec_session.MAX_ROUND_TOKENS) {
+        @compileError("spec_session.MAX_ROUND_TOKENS must match plugin_abi.max_round_tokens");
+    }
+}
 
 const Allocator = std.mem.Allocator;
 const gpa: Allocator = std.heap.c_allocator;
@@ -202,331 +210,27 @@ fn roundTraceEnabled() bool {
     return s.len > 0 and s[0] == '1';
 }
 
-/// Exact mirror of `mlx-serve` `spec/verify.zig:77-81` (`capAcceptedForTokenBudget`) +
-/// `spec/dspark.zig:511` (`nativeRound`):
-/// In `mlx-serve`, `completion_tokens` does NOT yet include the round's anchor token `t1`, so
-/// `budget = @min(max_tokens -| completion_tokens -| 1, max_round_tokens - 1)`.
-/// In `qs_engine_v1`, `req.emitted` ALREADY includes the round's anchor token `last_token`
-/// (`req.emitted == completion_tokens + 1`), so `rem = max_tokens - req.emitted == budget`!
-pub fn resolveRoundBudget(rem: u32) u32 {
-    const max_abi: u32 = @intCast(plugin_abi.max_round_tokens - 1);
-    return @min(rem, max_abi);
+/// Test-only fixed `[rounds]` ladder override (`QS_TEST_FIXED_LADDER`).
+/// Returns `null` when unset (production always uses measured `timeStartupLadder`).
+/// Fails closed (`error.InvalidFixedLadder`) when set to a malformed value.
+fn parseFixedLadderEnv() !?SpecRounds.Ladder {
+    const raw = std.c.getenv("QS_TEST_FIXED_LADDER") orelse return null;
+    const s = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
+    if (s.len == 0) return null;
+    return try spec_session.parseFixedLadder(s);
 }
 
-pub fn resolveDraftAcceptCap(rem: u32, native_block: u32) u32 {
-    const budget = resolveRoundBudget(rem);
-    const max_abi: u32 = @intCast(plugin_abi.max_round_tokens - 1);
-    const block_cap: u32 = if (native_block > 0) native_block - 1 else max_abi;
-    return @min(block_cap, budget);
+fn logLadder(prefix: []const u8, l: SpecRounds.Ladder) void {
+    var cb: [160]u8 = undefined;
+    var db: [160]u8 = undefined;
+    var cw = std.Io.Writer.fixed(&cb);
+    for (l.copies, 0..) |x, i| cw.print("{s}{d:.1}", .{ if (i > 0) "/" else "", x }) catch break;
+    var dw = std.Io.Writer.fixed(&db);
+    for (l.drafts[0 .. l.block + 1], 0..) |x, i| dw.print("{s}{d:.1}", .{ if (i > 0) "/" else "", x }) catch break;
+    log.info("{s} plain step {d:.1} ms; copied {s}; drafted {s}\n", .{
+        prefix, l.plain, cw.buffered(), dw.buffered(),
+    });
 }
-
-// ── Exact `mlx-serve@1ae543e2` Copy-Round Lookup (`spec/mtp_lookup.zig`) ─────
-
-pub const MtpLookupIndex = struct {
-    pub const NGRAM: usize = 4;
-    pub const STRONG_SUFFIX: u32 = 16;
-    const SUFFIX_CAP: u32 = 64;
-    const CANDIDATES: u32 = 8;
-    const none: u32 = std.math.maxInt(u32);
-
-    pub const Match = struct {
-        draft: []const u32,
-        suffix: u32,
-    };
-
-    allocator: Allocator,
-    toks: std.ArrayListUnmanaged(u32) = .empty,
-    next: std.AutoHashMapUnmanaged(u128, u32) = .empty,
-    prev: std.ArrayListUnmanaged(u32) = .empty,
-
-    pub fn init(allocator: Allocator) MtpLookupIndex {
-        return .{ .allocator = allocator };
-    }
-
-    pub fn deinit(self: *MtpLookupIndex) void {
-        self.toks.deinit(self.allocator);
-        self.next.deinit(self.allocator);
-        self.prev.deinit(self.allocator);
-    }
-
-    pub fn extend(self: *MtpLookupIndex, ids: []const u32) !void {
-        try self.toks.ensureUnusedCapacity(self.allocator, ids.len);
-        for (ids) |id| {
-            self.toks.appendAssumeCapacity(id);
-            const n = self.toks.items.len;
-            if (n <= NGRAM) continue;
-            const g = self.toks.items[n - 1 - NGRAM .. n - 1];
-            const gop = try self.next.getOrPut(self.allocator, key(g[0], g[1], g[2], g[3]));
-            try self.prev.resize(self.allocator, n);
-            self.prev.items[n - 1] = if (gop.found_existing) gop.value_ptr.* else none;
-            gop.value_ptr.* = @intCast(n - 1);
-        }
-    }
-
-    pub fn matchBest(self: *const MtpLookupIndex, t1: u32, max_draft: u32) ?Match {
-        const toks = self.toks.items;
-        if (toks.len < NGRAM - 1 or max_draft == 0) return null;
-        const t = toks[toks.len - (NGRAM - 1) ..];
-        var p: usize = self.next.get(key(t[0], t[1], t[2], t1)) orelse return null;
-        var best: ?Match = null;
-        var seen: u32 = 0;
-        while (seen < CANDIDATES) : (seen += 1) {
-            const suffix = agreement(toks, p, t1);
-            if (best == null or suffix > best.?.suffix) {
-                best = .{ .draft = toks[p..@min(p + max_draft, toks.len)], .suffix = suffix };
-            }
-            if (suffix >= SUFFIX_CAP or p >= self.prev.items.len or self.prev.items[p] == none) break;
-            p = self.prev.items[p];
-        }
-        return best;
-    }
-
-    fn agreement(toks: []const u32, p: usize, t1: u32) u32 {
-        var suffix: u32 = 0;
-        var a: usize = p;
-        var b: usize = toks.len + 1;
-        while (suffix < SUFFIX_CAP and a > 0) : (suffix += 1) {
-            a -= 1;
-            b -= 1;
-            if (toks[a] != (if (b == toks.len) t1 else toks[b])) break;
-        }
-        return suffix;
-    }
-
-    fn key(a: u32, b: u32, c: u32, d: u32) u128 {
-        return (@as(u128, a) << 96) | (@as(u128, b) << 64) | (@as(u128, c) << 32) | d;
-    }
-};
-
-// ── Exact `mlx-serve@1ae543e2` Round Controller (`sdk/spec/rounds.zig`) ──────
-
-pub const SpecRounds = struct {
-    pub const MAX_ROWS: u32 = 16;
-    pub const MAX_DRAFTS: u32 = MAX_ROWS - 1;
-    pub const Costs = [MAX_ROWS + 1]f32;
-    pub const ROW_TIE: f32 = 0.02;
-
-    pub const Choice = struct {
-        rows: u32,
-        tokens: f32,
-        ms: f32,
-
-        pub fn rate(c: Choice) f32 {
-            return c.tokens / c.ms;
-        }
-    };
-
-    pub fn chooseRows(p: []const f32, costs: *const Costs) Choice {
-        const n: usize = @min(p.len, MAX_DRAFTS);
-        var tokens: [MAX_ROWS + 1]f32 = undefined;
-        tokens[1] = 1;
-        var alive: f32 = 1;
-        for (p[0..n], 0..) |pk, k| {
-            alive *= if (pk >= 0) @min(pk, 1) else 0;
-            tokens[k + 2] = tokens[k + 1] + alive;
-        }
-        var best: f32 = 0;
-        for (1..n + 2) |r| best = @max(best, tokens[r] / costs[r]);
-        for (1..n + 2) |r| {
-            if (tokens[r] / costs[r] >= best * (1 - ROW_TIE)) {
-                return .{ .rows = @intCast(r), .tokens = tokens[r], .ms = costs[r] };
-            }
-        }
-        return .{ .rows = 1, .tokens = 1, .ms = costs[1] };
-    }
-
-    pub const CopyStats = struct {
-        pub const STRONG: u32 = 16;
-        const PRIOR = [2]f32{ 0.7, 0.9 };
-        const PRIOR_WEIGHT: f32 = 3;
-        const KEEP: f32 = 0.95;
-
-        hit: [2]f32 = .{ PRIOR[0] * PRIOR_WEIGHT, PRIOR[1] * PRIOR_WEIGHT },
-        tries: [2]f32 = .{ PRIOR_WEIGHT, PRIOR_WEIGHT },
-
-        fn class(suffix: u32) usize {
-            return @intFromBool(suffix >= STRONG);
-        }
-
-        pub fn probability(self: *const CopyStats, suffix: u32) f32 {
-            const c = class(suffix);
-            return self.hit[c] / self.tries[c];
-        }
-
-        pub fn observe(self: *CopyStats, suffix: u32, drafts: u32, accepted: u32) void {
-            const c = class(suffix);
-            self.hit[c] = self.hit[c] * KEEP + @as(f32, @floatFromInt(accepted));
-            self.tries[c] = self.tries[c] * KEEP + @as(f32, @floatFromInt(@min(accepted + 1, drafts)));
-        }
-    };
-
-    pub fn copyChoice(copy: *const CopyStats, suffix: u32, len: usize, costs: *const Costs) Choice {
-        var p: [MAX_DRAFTS]f32 = undefined;
-        const n = @min(len, MAX_DRAFTS);
-        @memset(p[0..n], copy.probability(suffix));
-        return chooseRows(p[0..n], costs);
-    }
-
-    pub const Acceptance = struct {
-        pub const SAMPLED: f32 = 0.7;
-        pub const GREEDY: f32 = 0.9;
-        const PRIOR_WEIGHT: f32 = 6;
-        const PLACE_WEIGHT: f32 = 4;
-        const KEEP: f32 = 0.95;
-        const ROUND_KEEP: f32 = 0.9;
-        const IDLE_KEEP: f32 = 0.9;
-
-        prior: f32,
-        hit: [MAX_DRAFTS]f32 = @splat(0),
-        tries: [MAX_DRAFTS]f32 = @splat(0),
-        all_hit: f32 = 0,
-        all_tries: f32 = 0,
-
-        pub fn overall(self: *const Acceptance) f32 {
-            return (self.all_hit + PRIOR_WEIGHT * self.prior) / (self.all_tries + PRIOR_WEIGHT);
-        }
-
-        pub fn fill(self: *const Acceptance, p: []f32) void {
-            const base = self.overall();
-            for (p, self.hit[0..p.len], self.tries[0..p.len]) |*o, h, t| {
-                o.* = (h + PLACE_WEIGHT * base) / (t + PLACE_WEIGHT);
-            }
-        }
-
-        pub fn observe(self: *Acceptance, drafts: u32, accepted: u32) void {
-            const tested = @min(drafts, accepted + 1, MAX_DRAFTS);
-            const kept = @min(accepted, tested);
-            for (self.hit[0..tested], self.tries[0..tested], 0..) |*h, *t, k| {
-                h.* = h.* * KEEP + @as(f32, if (k < kept) 1 else 0);
-                t.* = t.* * KEEP + 1;
-            }
-            self.all_hit = self.all_hit * ROUND_KEEP + @as(f32, @floatFromInt(kept));
-            self.all_tries = self.all_tries * ROUND_KEEP + @as(f32, @floatFromInt(tested));
-        }
-
-        pub fn idle(self: *Acceptance) void {
-            for (&self.hit, &self.tries) |*h, *t| {
-                h.* *= IDLE_KEEP;
-                t.* *= IDLE_KEEP;
-            }
-            self.all_hit *= IDLE_KEEP;
-            self.all_tries *= IDLE_KEEP;
-        }
-    };
-
-    pub const Ladder = struct {
-        plain: f32,
-        copies: [MAX_ROWS]f32,
-        drafts: [MAX_ROWS]f32,
-        block: u32,
-
-        pub fn copyCosts(l: *const Ladder) Costs {
-            return l.costs(&l.copies, MAX_DRAFTS);
-        }
-
-        pub fn draftCosts(l: *const Ladder) Costs {
-            return l.costs(&l.drafts, l.block);
-        }
-
-        fn costs(l: *const Ladder, by_drafts: *const [MAX_ROWS]f32, most: u32) Costs {
-            var out: Costs = @splat(std.math.inf(f32));
-            out[1] = l.plain;
-            for (1..most + 1) |k| out[k + 1] = by_drafts[k];
-            return out;
-        }
-    };
-
-    pub const Timing = struct {
-        pub const REPS: u32 = 4;
-        pub const PLAIN_CELLS: u32 = 2;
-        pub const Kind = enum { plain, copy, draft };
-        pub const Round = struct { kind: Kind, drafts: u32 };
-
-        block: u32,
-        cell: u32 = 0,
-        rep: u32 = 0,
-        ticks: f32 = 0,
-        plain: f32 = std.math.inf(f32),
-        copies: [MAX_ROWS]f32 = @splat(std.math.inf(f32)),
-        drafts: [MAX_ROWS]f32 = @splat(std.math.inf(f32)),
-
-        pub fn cells(t: *const Timing) u32 {
-            return PLAIN_CELLS + MAX_ROWS + t.block;
-        }
-
-        fn at(t: *const Timing) Round {
-            if (t.cell < PLAIN_CELLS) return .{ .kind = .plain, .drafts = 0 };
-            if (t.cell < PLAIN_CELLS + MAX_ROWS) return .{ .kind = .copy, .drafts = t.cell - PLAIN_CELLS };
-            return .{ .kind = .draft, .drafts = t.cell + 1 - PLAIN_CELLS - MAX_ROWS };
-        }
-
-        pub fn next(t: *const Timing) ?Round {
-            return if (t.cell < t.cells()) t.at() else null;
-        }
-
-        pub fn took(t: *Timing, ms: f32) void {
-            const r = t.next() orelse return;
-            if (t.rep > 0) switch (r.kind) {
-                .plain => t.ticks += ms,
-                .copy => if (std.math.isFinite(ms) and ms > 0) {
-                    t.copies[r.drafts] = @min(t.copies[r.drafts], ms);
-                },
-                .draft => if (std.math.isFinite(ms) and ms > 0) {
-                    t.drafts[r.drafts] = @min(t.drafts[r.drafts], ms);
-                },
-            };
-            t.rep += 1;
-            if (t.rep > REPS) {
-                if (r.kind == .plain and std.math.isFinite(t.ticks) and t.ticks > 0) {
-                    t.plain = @min(t.plain, t.ticks / REPS);
-                }
-                t.ticks = 0;
-                t.rep = 0;
-                t.cell += 1;
-            }
-        }
-
-        pub fn ladder(t: *const Timing) ?Ladder {
-            if (t.next() != null) return null;
-            var l: Ladder = .{ .plain = t.plain, .copies = t.copies, .drafts = t.drafts, .block = t.block };
-            var drafter: f32 = if (t.block == 0) 0 else std.math.inf(f32);
-            for (1..t.block + 1) |k| drafter = @min(drafter, t.drafts[k] - t.copies[k]);
-            l.drafts[0] = t.copies[0] + @max(drafter, 0);
-            for ([_]f32{ l.plain, l.drafts[0] } ++ l.copies) |ms| if (!std.math.isFinite(ms)) return null;
-            for (l.drafts[1 .. t.block + 1]) |ms| if (!std.math.isFinite(ms)) return null;
-            return l;
-        }
-    };
-
-    pub const Controller = struct {
-        ladder: Ladder,
-        acc: Acceptance,
-        copy: CopyStats = .{},
-
-        pub const Round = struct { kind: Timing.Kind, drafts: u32 = 0 };
-
-        pub fn drafted(c: *const Controller, cap: u32) Choice {
-            var p: [MAX_DRAFTS]f32 = undefined;
-            const n = @min(cap, c.ladder.block, MAX_DRAFTS);
-            c.acc.fill(p[0..n]);
-            return chooseRows(p[0..n], &c.ladder.draftCosts());
-        }
-
-        pub fn copied(c: *const Controller, suffix: u32, len: u32) Choice {
-            return copyChoice(&c.copy, suffix, len, &c.ladder.copyCosts());
-        }
-
-        pub fn choose(c: *const Controller, cap: u32, suffix: u32, copy_len: u32) Round {
-            const d = c.drafted(cap);
-            const k = c.copied(suffix, copy_len);
-            if (k.rows > 1 and (d.rows == 1 or k.rate() >= d.rate())) {
-                return .{ .kind = .copy, .drafts = k.rows - 1 };
-            }
-            if (d.rows > 1) return .{ .kind = .draft, .drafts = d.rows - 1 };
-            return .{ .kind = .plain };
-        }
-    };
-};
 
 fn parseOptionalU32Field(obj: std.json.ObjectMap, key: []const u8) u32 {
     const v = obj.get(key) orelse return 0;
@@ -1163,6 +867,29 @@ const Qwen4Engine = struct {
         if (self.draft_active and self.context_window >= 2048) {
             self.timeStartupLadder(sv);
         }
+        // Test-only fixed-ladder override (`QS_TEST_FIXED_LADDER`): ignored in production when unset;
+        // fails closed on malformed values; applied AFTER startup timing so one server boot both logs
+        // real production calibration and executes parity on the exact fixed table.
+        if (parseFixedLadderEnv()) |maybe_l| {
+            if (maybe_l) |fixed_l| {
+                self.ladder = fixed_l;
+                logLadder("[qwen4_hint8/rounds] QS_TEST_FIXED_LADDER override:", fixed_l);
+            }
+        } else |_| {
+            if (self.suppress_mask_arr.ctx != null) {
+                _ = mlx.mlx_array_free(self.suppress_mask_arr);
+                self.suppress_mask_arr = .{ .ctx = null };
+            }
+            serve.unload(mp.?);
+            self.sv = null;
+            hs.mu.lockUncancelable(io);
+            hs.verdict = qe.Verdict.refuse(.failed, "qwen4_hint8: invalid QS_TEST_FIXED_LADDER");
+            hs.done = true;
+            hs.cond.broadcast(io);
+            hs.mu.unlock(io);
+            self.inbox.markWorkerExited();
+            return;
+        }
         self.refreshMemorySnapshot();
 
         const startup_msg = std.fmt.bufPrint(
@@ -1267,11 +994,14 @@ const Qwen4Engine = struct {
         return @intCast(val);
     }
 
-    /// Exact mirror of `mlx-serve` `warm_requests.zig:32` (`ROUNDS = .{ .len = 1280 }`) +
-    /// `sdk/spec/rounds.zig:Timing` (`PLAIN_CELLS=2`, `copy(0..15)`, `draft(1..block)`, `REPS=4`).
+    /// Exact mirror of `mlx-serve` `warm_requests.zig:32` (`ROUNDS = .{ .len = 1280, .sampled = true, .temp = 1.0 }`)
+    /// + `sdk/spec/rounds.zig:Timing` (`PLAIN_CELLS=2`, `copy(0..15)`, `draft(1..block)`, `REPS=4`).
+    /// Runs sampled `draftVerify` (`.mode = .verify`, `.logits = .all_rows`, `draft_temperature = 1.0`
+    /// + seed for `.draft` cells only and `0.0` for `.copy`) -> forced GPU eval on `out.logits` /
+    /// `out.draft_probs` inside the timed window -> `draftFinish(0)` -> `truncateNativeCacheToRoundPos`,
+    /// avoiding greedy `draftStep`'s `DFlash2 Q=2` tree + overlap (`drafted[1]=17.2 ms` outlier).
     fn timeStartupLadder(self: *Qwen4Engine, sv: *serve.Served) void {
-        const native_block: u32 = self.parsed.spec.native_block;
-        const block: u32 = @min(native_block -| 1, SpecRounds.MAX_DRAFTS);
+        const block: u32 = spec_session.nativeBlock(self.parsed.spec.native_block);
         if (block == 0) return;
 
         const slot_id: u32 = 0;
@@ -1341,6 +1071,7 @@ const Qwen4Engine = struct {
 
         var timing: SpecRounds.Timing = .{ .block = block };
         var garbage: [SpecRounds.MAX_DRAFTS]u32 = undefined;
+        var cal_rng = sampler.Philox4x32.init(0x524f_554e_4453_3031);
         while (timing.next()) |r| {
             if (pos + SpecRounds.MAX_ROWS + 4 >= self.context_window) break;
             const t0 = nowNs();
@@ -1372,8 +1103,8 @@ const Qwen4Engine = struct {
                     break :blk_c garbage[0..r.drafts];
                 } else &.{};
                 const f: plugin_abi.Forward = .{
-                    .mode = .decode,
-                    .logits = .last_row,
+                    .mode = .verify,
+                    .logits = .all_rows,
                     .rows = 1,
                     .tokens = plugin_abi.Span(u32).of(&tok_arr),
                     .slots = plugin_abi.Span(u32).of(&slot_arr),
@@ -1383,15 +1114,45 @@ const Qwen4Engine = struct {
                     .accept_cap = r.drafts,
                     .suppress_mask = .{ .ctx = self.suppress_mask_arr.ctx },
                     .draft_ids = plugin_abi.Span(u32).of(copy_slice),
+                    .draft_temperature = if (r.kind == .draft) 1.0 else 0.0,
+                    .draft_seed = if (r.kind == .draft) cal_rng.nextU64() else 0,
                     .settles_round = true,
                 };
                 var out: plugin_abi.ForwardOut = .{};
                 sv.followZeroMlxCbDispatches(false);
                 mtp_mod.clearBatchDf2OverlapForModel(@intFromPtr(&sv.loaded));
-                mtp_mod.draftStep(&sv.loaded, mw_opt, slot, ms, &f, &out) catch break;
-                serve.truncateNativeCacheToRoundPos(sv, slot_id, out.round.position);
-                pos = @intCast(out.round.position);
-                cur_tok = out.round.next_token;
+                mtp_mod.draftVerify(&sv.loaded, mw_opt, slot, ms, &f, &out) catch {
+                    if (out.logits.ctx != null) _ = mlx.mlx_array_free(.{ .ctx = out.logits.ctx });
+                    if (out.draft_probs.ctx != null) _ = mlx.mlx_array_free(.{ .ctx = out.draft_probs.ctx });
+                    ms.clearOpenVerify();
+                    break;
+                };
+                defer {
+                    if (out.logits.ctx != null) _ = mlx.mlx_array_free(.{ .ctx = out.logits.ctx });
+                    if (out.draft_probs.ctx != null) _ = mlx.mlx_array_free(.{ .ctx = out.draft_probs.ctx });
+                }
+                // Force full GPU completion of verify logits (and draft_probs when present) inside
+                // the timed window, matching `mlx-serve`'s `stochasticVerdict` eval before `draftFinish`.
+                if (out.logits.ctx != null) {
+                    if (mlx.mlx_array_eval(.{ .ctx = out.logits.ctx }) != 0) {
+                        ms.clearOpenVerify();
+                        break;
+                    }
+                }
+                if (out.draft_probs.ctx != null) {
+                    if (mlx.mlx_array_eval(.{ .ctx = out.draft_probs.ctx }) != 0) {
+                        ms.clearOpenVerify();
+                        break;
+                    }
+                }
+                var fin_out: plugin_abi.ForwardOut = .{};
+                mtp_mod.draftFinish(&sv.loaded, mw_opt, slot, ms, 0, &fin_out) catch {
+                    ms.clearOpenVerify();
+                    break;
+                };
+                serve.truncateNativeCacheToRoundPos(sv, slot_id, fin_out.round.position);
+                pos = @intCast(fin_out.round.position);
+                cur_tok = 3 + (pos % mod_v);
             }
             const dt_ms: f32 = @as(f32, @floatFromInt(nowNs() -| t0)) / 1_000_000.0;
             timing.took(dt_ms);
@@ -1399,15 +1160,7 @@ const Qwen4Engine = struct {
 
         if (timing.ladder()) |l| {
             self.ladder = l;
-            var cb: [160]u8 = undefined;
-            var db: [160]u8 = undefined;
-            var cw = std.Io.Writer.fixed(&cb);
-            for (l.copies, 0..) |x, i| cw.print("{s}{d:.1}", .{ if (i > 0) "/" else "", x }) catch break;
-            var dw = std.Io.Writer.fixed(&db);
-            for (l.drafts[0 .. l.block + 1], 0..) |x, i| dw.print("{s}{d:.1}", .{ if (i > 0) "/" else "", x }) catch break;
-            log.info("[qwen4_hint8/rounds] plain step {d:.1} ms; copied {s}; drafted {s}\n", .{
-                l.plain, cw.buffered(), dw.buffered(),
-            });
+            logLadder("[qwen4_hint8/rounds]", l);
         }
     }
 
@@ -1468,28 +1221,16 @@ const Qwen4Engine = struct {
     fn commitTokens(
         self: *Qwen4Engine,
         req: *Req,
+        session: *spec_session.RoundSession,
         history: *sampler.TokenHistory,
-        last_token: *u32,
         toks: []const u32,
         lps: []const qe.Logprob,
     ) !?qe.Reason {
         if (req.isCancelled()) return .cancelled;
 
-        var n = toks.len;
-        var hit_eos = false;
-        for (toks, 0..) |t, i| {
-            if (sampler.isEos(req.eos, t)) {
-                n = i;
-                hit_eos = true;
-                break;
-            }
-        }
-
-        const room: usize = req.max_tokens - req.emitted;
-        if (n > room) {
-            n = room;
-            hit_eos = false;
-        }
+        // Clamp to `room = max_tokens - session.streamed` BEFORE scanning for EOS (`P13`).
+        const plan = session.planSinkCommit(toks, req.eos);
+        const n = plan.emit_len;
 
         var hit_loop = false;
         if (n > 0) {
@@ -1516,12 +1257,12 @@ const Qwen4Engine = struct {
             };
             action = req.sink.event(req.sink.ctx, req.id, &ev);
             self.host.wake(self.host.ctx);
-            req.emitted += @intCast(n);
-            last_token.* = toks[n - 1];
+            session.noteStreamed(@intCast(n), toks[n - 1]);
+            req.emitted = session.streamed;
         }
 
-        if (hit_eos or hit_loop or action == .stop) return .stop;
-        if (req.emitted >= req.max_tokens) return .length;
+        if (plan.hit_eos or hit_loop or action == .stop) return .stop;
+        if (plan.reaches_max_tokens) return .length;
         return null;
     }
 
@@ -1562,8 +1303,13 @@ const Qwen4Engine = struct {
         else
             null;
 
-        const use_spec_req = self.draft_active and !req.no_drafts;
-        req.stats.spec_mode = if (use_spec_req) qe.Str.of("speculative") else qe.Str.of("none");
+        const shaped = sampler.hasShaping(req.sampling);
+        const use_spec_req = self.draft_active and !req.no_drafts and mtp_slot != null;
+        const arm: spec_session.DsparkArm = if (use_spec_req)
+            spec_session.dsparkArmFor(req.sampling.temperature, req.sampling.top_k, shaped, req.logprobs)
+        else
+            .off;
+        req.stats.spec_mode = if (arm != .off) qe.Str.of("speculative") else qe.Str.of("none");
 
         var history: sampler.TokenHistory = .{};
         defer history.deinit(self.allocator);
@@ -1638,8 +1384,7 @@ const Qwen4Engine = struct {
             return;
         }
 
-        const shaped = sampler.hasShaping(req.sampling);
-        const is_greedy_unshaped = (req.sampling.temperature <= 0.0) and !shaped;
+        const is_greedy_unshaped = (req.sampling.temperature < 0.01 or req.sampling.top_k == 1) and !shaped;
         const use_gpu_argmax_p1b = is_greedy_unshaped and req.logprobs == 0;
 
         // Phase 1B: final prompt token (`rows = 1`, `.mode = .decode`, `.logits = .last_row`, `.prefill = true`).
@@ -1722,9 +1467,22 @@ const Qwen4Engine = struct {
             return;
         }
 
+        var session = spec_session.RoundSession.init(self.allocator, .{
+            .arm = arm,
+            .raw_native_block = self.parsed.spec.native_block,
+            .every_round = false,
+            .ladder = self.ladder,
+            .max_tokens = req.max_tokens,
+            .context_window = self.context_window,
+            .prompt = req.prompt,
+        }) catch |e| {
+            self.inbox.complete(req, .failed, qe.Verdict.named(.failed, @errorName(e)), self.host);
+            return;
+        };
+        defer session.deinit();
+
         // Sample first token from final prompt token's logits (raw logits preserved for logprobs;
         // suppress_mask applied before sampling, matching `mlx-serve`).
-        var last_token: u32 = 0;
         {
             var lp_arr: [1]qe.Logprob = undefined;
             const tok: u32 = if (use_gpu_argmax_p1b) first_tok else blk_s: {
@@ -1746,8 +1504,8 @@ const Qwen4Engine = struct {
             };
             const lps: []const qe.Logprob = if (req.logprobs > 0) &lp_arr else &.{};
 
-            if (!use_spec_req) req.stats.rounds += 1;
-            const maybe_reason = self.commitTokens(req, &history, &last_token, &.{tok}, lps) catch |e| {
+            if (arm == .off and !sampler.isEos(req.eos, tok)) req.stats.rounds += 1;
+            const maybe_reason = self.commitTokens(req, &session, &history, &.{tok}, lps) catch |e| {
                 self.inbox.complete(req, .failed, qe.Verdict.named(.failed, @errorName(e)), self.host);
                 return;
             };
@@ -1757,75 +1515,25 @@ const Qwen4Engine = struct {
             }
         }
 
-        // ── Phase 2: Decode Loop (Speculative DFlash2/MTP with exact `mlx-serve` Copy/Round Policy or Plain Decode) ──
+        // ── Phase 2: Single-Owner `RoundSession` Decode Loop (Speculative or Plain) ──
         const mw_opt: ?*const mtp_mod.MtpWeights = if (sv.loaded.mtp) |*m| m else null;
-        const native_block: u32 = self.parsed.spec.native_block;
         const trace_rounds = roundTraceEnabled();
 
-        var lookup_idx = MtpLookupIndex.init(self.allocator);
-        defer lookup_idx.deinit();
-        var round_ctl: ?SpecRounds.Controller = null;
-        if (use_spec_req and mtp_slot != null and req.logprobs == 0) {
-            lookup_idx.extend(req.prompt) catch {};
-            if (self.ladder) |l| {
-                round_ctl = .{
-                    .ladder = l,
-                    .acc = .{ .prior = if (is_greedy_unshaped) SpecRounds.Acceptance.GREEDY else SpecRounds.Acceptance.SAMPLED },
-                };
-            }
-        }
-
-        while (req.emitted < req.max_tokens) {
+        while (session.hasRemainingDecode()) {
             if (req.isCancelled()) {
                 self.inbox.complete(req, .cancelled, .{}, self.host);
                 return;
             }
-            if (pos >= self.context_window) {
-                self.inbox.complete(req, .length, .{}, self.host);
-                return;
-            }
 
-            const rem: u32 = @min(req.max_tokens - req.emitted, self.context_window - pos);
-            if (rem == 0) {
-                self.inbox.complete(req, .length, .{}, self.host);
-                return;
-            }
-
-            if (use_spec_req and mtp_slot != null and req.logprobs == 0 and (is_greedy_unshaped or rem > 1)) {
+            const plan = session.planRound();
+            if (plan.kind != .plain) {
                 const ms = mtp_slot.?;
-                // Exact mirror of `mlx-serve` `spec/dspark.zig:511` + `spec/verify.zig:77-81` (`capAcceptedForTokenBudget`):
-                // `req.emitted` already includes `last_token`, so `rem == max_tokens - completion_tokens - 1 == budget`.
-                const budget: u32 = resolveRoundBudget(rem);
-                const block: u32 = resolveDraftAcceptCap(rem, native_block);
-
-                // Exact mirror of `mlx-serve` `spec/dspark.zig:210-229` (`nativePlan`) + `517-522` (`ask.cap`/`ask.copy`):
-                var plan_kind: SpecRounds.Timing.Kind = .draft;
-                var plan_drafts: u32 = block;
-                var plan_copy: []const u32 = &.{};
-                var plan_suffix: u32 = 0;
-                if (round_ctl) |*ctl| {
-                    var cand_copy: []const u32 = &.{};
-                    var cand_suffix: u32 = 0;
-                    if (lookup_idx.matchBest(last_token, @min(SpecRounds.MAX_DRAFTS, budget))) |m| {
-                        if (m.suffix >= MtpLookupIndex.STRONG_SUFFIX) {
-                            cand_copy = m.draft;
-                            cand_suffix = m.suffix;
-                        }
-                    }
-                    const chosen = ctl.choose(block, cand_suffix, @intCast(cand_copy.len));
-                    plan_kind = chosen.kind;
-                    plan_drafts = chosen.drafts;
-                    plan_suffix = cand_suffix;
-                    plan_copy = if (chosen.kind == .copy) cand_copy[0..chosen.drafts] else &.{};
-                }
-                const accept_cap: u32 = if (plan_kind == .draft and is_greedy_unshaped) block else plan_drafts;
-
-                var tok_arr = [_]u32{last_token};
+                var tok_arr = [_]u32{session.anchor};
                 var slot_arr = [_]u32{slot_id};
-                var pos_arr = [_]u32{pos};
+                var pos_arr = [_]u32{session.pos};
                 var cache_arr = [_]plugin_abi.Handle{nc.handle()};
 
-                if (is_greedy_unshaped) {
+                if (arm == .greedy) {
                     // Exact `mlx-serve` greedy speculative round (`plugin/driver.zig:nativeRound` -> `mtp_mod.draftStep`):
                     const f: plugin_abi.Forward = .{
                         .mode = .decode,
@@ -1836,10 +1544,11 @@ const Qwen4Engine = struct {
                         .positions = plugin_abi.Span(u32).of(&pos_arr),
                         .caches = plugin_abi.Span(plugin_abi.Handle).of(&cache_arr),
                         .cache_ops = &native_cache_mod.ops,
-                        .accept_cap = accept_cap,
+                        .accept_cap = plan.accept_cap,
                         .suppress_mask = .{ .ctx = self.suppress_mask_arr.ctx },
                         .stop_ids = plugin_abi.Span(u32).of(req.eos),
-                        .draft_ids = plugin_abi.Span(u32).of(plan_copy),
+                        .draft_ids = plugin_abi.Span(u32).of(plan.copy),
+                        .round_ms = plugin_abi.Span(f32).of(plan.round_ms),
                         .settles_round = true,
                     };
                     var out: plugin_abi.ForwardOut = .{};
@@ -1852,35 +1561,36 @@ const Qwen4Engine = struct {
                     };
                     if (trace_rounds) {
                         log.info("[round_trace] p0={d} copy={d} cap={d} rows={d} acc={d} next={d}\n", .{
-                            pos, plan_copy.len, accept_cap, out.round.rows, out.round.accepted, out.round.next_token,
+                            session.pos, plan.copy.len, plan.accept_cap, out.round.rows, out.round.accepted, out.round.next_token,
                         });
                     }
                     serve.truncateNativeCacheToRoundPos(sv, slot_id, out.round.position);
                     self.refreshMemorySnapshot();
 
-                    pos = @intCast(out.round.position);
+                    const n_toks: usize = @intCast(@min(out.round.n, plugin_abi.max_round_tokens));
                     const acc: usize = @intCast(out.round.accepted);
                     const verified_n: u32 = out.round.rows -| 1;
+                    session.settleSpecRound(
+                        plan,
+                        out.round.tokens[0..n_toks],
+                        out.round.accepted,
+                        out.round.rows,
+                        @intCast(out.round.position),
+                        out.round.accepted,
+                    ) catch |e| {
+                        self.inbox.complete(req, .failed, qe.Verdict.named(.failed, @errorName(e)), self.host);
+                        return;
+                    };
                     req.stats.rounds += 1;
                     req.stats.drafted += @intCast(verified_n);
                     req.stats.accepted += acc;
-
-                    // Mirror `mlx-serve` `spec/dspark.zig:232-242` (`noteNative`) + `commitDsparkRound` lookup update:
-                    if (round_ctl) |*ctl| {
-                        switch (plan_kind) {
-                            .copy => ctl.copy.observe(plan_suffix, verified_n, out.round.accepted),
-                            .draft => ctl.acc.observe(@max(verified_n, 1), out.round.accepted),
-                            .plain => ctl.acc.idle(),
-                        }
-                    }
-                    lookup_idx.extend(out.round.tokens[0 .. 1 + acc]) catch {};
 
                     // Newly generated tokens: `out.round.tokens[1 .. 1 + acc]` then `out.round.next_token`.
                     var emit_buf: [plugin_abi.max_round_tokens]u32 = undefined;
                     for (0..acc) |i| emit_buf[i] = out.round.tokens[1 + i];
                     emit_buf[acc] = out.round.next_token;
 
-                    const maybe_reason = self.commitTokens(req, &history, &last_token, emit_buf[0 .. acc + 1], &.{}) catch |e| {
+                    const maybe_reason = self.commitTokens(req, &session, &history, emit_buf[0 .. acc + 1], &.{}) catch |e| {
                         self.inbox.complete(req, .failed, qe.Verdict.named(.failed, @errorName(e)), self.host);
                         return;
                     };
@@ -1890,9 +1600,9 @@ const Qwen4Engine = struct {
                     }
                     continue;
                 } else {
-                    // Exact `mlx-serve` sampled / shaped speculative round (`draftVerify` -> reject-sample -> `draftFinish`).
+                    // Exact `mlx-serve` sampled speculative round (`draftVerify` -> reject-sample -> `draftFinish`).
                     const f: plugin_abi.Forward = .{
-                        .mode = .decode,
+                        .mode = .verify,
                         .logits = .all_rows,
                         .rows = 1,
                         .tokens = plugin_abi.Span(u32).of(&tok_arr),
@@ -1900,11 +1610,12 @@ const Qwen4Engine = struct {
                         .positions = plugin_abi.Span(u32).of(&pos_arr),
                         .caches = plugin_abi.Span(plugin_abi.Handle).of(&cache_arr),
                         .cache_ops = &native_cache_mod.ops,
-                        .accept_cap = accept_cap,
+                        .accept_cap = plan.accept_cap,
                         .suppress_mask = .{ .ctx = self.suppress_mask_arr.ctx },
                         .stop_ids = plugin_abi.Span(u32).of(req.eos),
-                        .draft_ids = plugin_abi.Span(u32).of(plan_copy),
-                        .draft_temperature = if (plan_kind == .draft and req.sampling.temperature > 0.0) req.sampling.temperature else 0.0,
+                        .draft_ids = plugin_abi.Span(u32).of(plan.copy),
+                        .round_ms = plugin_abi.Span(f32).of(plan.round_ms),
+                        .draft_temperature = if (plan.kind == .draft and req.sampling.temperature > 0.0) req.sampling.temperature else 0.0,
                         .draft_seed = rng.nextU64(),
                         .settles_round = true,
                     };
@@ -1923,8 +1634,14 @@ const Qwen4Engine = struct {
                         if (out.draft_probs.ctx != null) _ = mlx.mlx_array_free(.{ .ctx = out.draft_probs.ctx });
                     }
 
+                    if (out.round.n == 0 or out.round.n > plugin_abi.max_round_tokens) {
+                        ms.clearOpenVerify();
+                        self.inbox.complete(req, .failed, qe.Verdict.refuse(.failed, "invalid draftVerify token count"), self.host);
+                        return;
+                    }
                     const n_rows: usize = @intCast(out.round.n);
-                    const k_draft: usize = if (n_rows > 0) n_rows - 1 else 0;
+                    const k_draft: usize = n_rows - 1;
+                    const verified_n: u32 = out.round.rows -| 1;
                     const vocab: usize = @intCast(self.vocab_size);
                     const logits_flat = extractF32Matrix(.{ .ctx = out.logits.ctx }, sv.loaded.s, self.allocator, verify_logits_flat, n_rows * vocab) catch |e| {
                         ms.clearOpenVerify();
@@ -1985,21 +1702,23 @@ const Qwen4Engine = struct {
                     serve.truncateNativeCacheToRoundPos(sv, slot_id, fin_out.round.position);
                     self.refreshMemorySnapshot();
 
-                    pos = @intCast(fin_out.round.position);
+                    session.settleSpecRound(
+                        plan,
+                        out.round.tokens[0..n_rows],
+                        @intCast(commit_acc),
+                        out.round.rows,
+                        @intCast(fin_out.round.position),
+                        @intCast(outcome.accepted),
+                    ) catch |e| {
+                        self.inbox.complete(req, .failed, qe.Verdict.named(.failed, @errorName(e)), self.host);
+                        return;
+                    };
                     req.stats.rounds += 1;
-                    req.stats.drafted += k_draft;
+                    req.stats.drafted += @intCast(verified_n);
                     req.stats.accepted += commit_acc;
-                    if (round_ctl) |*ctl| {
-                        switch (plan_kind) {
-                            .copy => ctl.copy.observe(plan_suffix, @intCast(k_draft), @intCast(outcome.accepted)),
-                            .draft => ctl.acc.observe(@max(@as(u32, @intCast(k_draft)), 1), @intCast(outcome.accepted)),
-                            .plain => ctl.acc.idle(),
-                        }
-                    }
-                    lookup_idx.extend(out.round.tokens[0 .. 1 + commit_acc]) catch {};
 
                     const emit_n = @min(outcome.emitted, commit_acc + 1);
-                    const maybe_reason = self.commitTokens(req, &history, &last_token, emit_buf[0..emit_n], &.{}) catch |e| {
+                    const maybe_reason = self.commitTokens(req, &session, &history, emit_buf[0..emit_n], &.{}) catch |e| {
                         self.inbox.complete(req, .failed, qe.Verdict.named(.failed, @errorName(e)), self.host);
                         return;
                     };
@@ -2011,10 +1730,11 @@ const Qwen4Engine = struct {
                 }
             }
 
-            // Plain 1-token decode via `model_mod.forward`.
-            var tok_arr = [_]u32{last_token};
+            // Plain 1-token decode via `model_mod.forward` (also handles `.plain` from `RoundSession`).
+            const committed_anchor = session.anchor;
+            var tok_arr = [_]u32{committed_anchor};
             var slot_arr = [_]u32{slot_id};
-            var pos_arr = [_]u32{pos};
+            var pos_arr = [_]u32{session.pos};
             var cache_arr = [_]plugin_abi.Handle{nc.handle()};
 
             const f: plugin_abi.Forward = .{
@@ -2044,33 +1764,46 @@ const Qwen4Engine = struct {
                 if (out.hidden.ctx != null) _ = mlx.mlx_array_free(.{ .ctx = out.hidden.ctx });
             }
 
-            extractLogitsRow(.{ .ctx = out.logits.ctx }, sv.loaded.s, logits_work) catch |e| {
-                self.inbox.complete(req, .failed, qe.Verdict.named(.failed, @errorName(e)), self.host);
-                return;
+            const tok: u32 = if (use_gpu_argmax_p1b) blk_g: {
+                break :blk_g gpuArgmaxSuppressed(.{ .ctx = out.logits.ctx }, self.suppress_mask_arr, sv.loaded.s) catch |e| {
+                    self.inbox.complete(req, .failed, qe.Verdict.named(.failed, @errorName(e)), self.host);
+                    return;
+                };
+            } else blk_cpu: {
+                extractLogitsRow(.{ .ctx = out.logits.ctx }, sv.loaded.s, logits_work) catch |e| {
+                    self.inbox.complete(req, .failed, qe.Verdict.named(.failed, @errorName(e)), self.host);
+                    return;
+                };
+                const has_mask = self.suppress_mask_host != null;
+                if (req.logprobs > 0 and (shaped or has_mask)) {
+                    @memcpy(raw_logits_work, logits_work);
+                }
+                applyHostSuppressMask(logits_work, self.suppress_mask_host);
+                break :blk_cpu sampler.sampleShaped(self.allocator, logits_work, req.sampling, &history, &rng, scratch) catch |e| {
+                    self.inbox.complete(req, .failed, qe.Verdict.named(.failed, @errorName(e)), self.host);
+                    return;
+                };
             };
             self.refreshMemorySnapshot();
 
-            pos += 1;
-            req.stats.rounds += 1;
-
-            const has_mask = self.suppress_mask_host != null;
-            const lp_src: []const f32 = if (req.logprobs > 0 and (shaped or has_mask)) blk: {
-                @memcpy(raw_logits_work, logits_work);
-                break :blk raw_logits_work;
-            } else logits_work;
-            applyHostSuppressMask(logits_work, self.suppress_mask_host);
-
-            const tok = sampler.sampleShaped(self.allocator, logits_work, req.sampling, &history, &rng, scratch) catch |e| {
+            if (trace_rounds and arm != .off) {
+                log.info("[round_trace] p0={d} copy=0 cap=0 rows=1 acc=0 next={d}\n", .{ session.pos, tok });
+            }
+            session.settlePlainStep(committed_anchor, session.pos + 1) catch |e| {
                 self.inbox.complete(req, .failed, qe.Verdict.named(.failed, @errorName(e)), self.host);
                 return;
             };
+            req.stats.rounds += 1;
+
             var lp_arr: [1]qe.Logprob = undefined;
             const lps: []const qe.Logprob = if (req.logprobs > 0) blk: {
+                const has_mask = self.suppress_mask_host != null;
+                const lp_src: []const f32 = if (shaped or has_mask) raw_logits_work else logits_work;
                 lp_arr[0] = sampler.computeLogprob(lp_src, tok, top_buf);
                 break :blk &lp_arr;
             } else &.{};
 
-            const maybe_reason = self.commitTokens(req, &history, &last_token, &.{tok}, lps) catch |e| {
+            const maybe_reason = self.commitTokens(req, &session, &history, &.{tok}, lps) catch |e| {
                 self.inbox.complete(req, .failed, qe.Verdict.named(.failed, @errorName(e)), self.host);
                 return;
             };
@@ -2490,47 +2223,4 @@ test "suppress mask: reservedOutputIds, padding rows, and host logit masking mat
     try testing.expect(std.math.isNegativeInf(logits[12]));
     try testing.expect(std.math.isNegativeInf(logits[19]));
     try testing.expectEqual(@as(u32, 5), sampler.argmaxDeterministic(&logits));
-}
-
-test "resolveRoundBudget & resolveDraftAcceptCap match mlx-serve capAcceptedForTokenBudget" {
-    const testing = std.testing;
-    // When req.emitted == completion_tokens + 1 (anchor already emitted):
-    // rem = max_tokens - req.emitted == (max_tokens - completion_tokens) - 1 == mlx-serve budget!
-    try testing.expectEqual(@as(u32, 0), resolveRoundBudget(0));
-    try testing.expectEqual(@as(u32, 1), resolveRoundBudget(1)); // rem=1 (completion=max-2) -> budget=1 (2 verify rows)
-    try testing.expectEqual(@as(u32, 2), resolveRoundBudget(2)); // rem=2 (completion=max-3) -> budget=2 (3 verify rows)
-    try testing.expectEqual(@as(u32, 15), resolveRoundBudget(255));
-    try testing.expectEqual(@as(u32, 1), resolveDraftAcceptCap(1, 12));
-    try testing.expectEqual(@as(u32, 2), resolveDraftAcceptCap(2, 12));
-    try testing.expectEqual(@as(u32, 4), resolveDraftAcceptCap(4, 12));
-    try testing.expectEqual(@as(u32, 11), resolveDraftAcceptCap(255, 12));
-}
-
-test "MtpLookupIndex & SpecRounds match mlx-serve copy-round selection" {
-    const testing = std.testing;
-    var ix = MtpLookupIndex.init(testing.allocator);
-    defer ix.deinit();
-    // 16-token repeated span followed by continuation [500, 501, 502, 503, 504]
-    var span: [16]u32 = undefined;
-    for (&span, 0..) |*x, i| x.* = @intCast(100 + i);
-    try ix.extend(&span);
-    try ix.extend(&.{ 500, 501, 502, 503, 504, 999 });
-    try ix.extend(span[0..15]); // last 15 tokens match; anchor t1 = span[15] completes 16-token suffix!
-    const m = ix.matchBest(span[15], 15) orelse return error.NoMatch;
-    try testing.expectEqual(@as(u32, 16), m.suffix);
-    try testing.expectEqualSlices(u32, &.{ 500, 501, 502, 503, 504 }, m.draft[0..5]);
-
-    // Real m512-1 ladder from mlx-serve run4_A_p14: strong copy (suffix>=16, len=15) wins over drafted block
-    const ladder: SpecRounds.Ladder = .{
-        .plain = 9.1,
-        .copies = .{ 8.5, 9.6, 10.9, 11.3, 12.3, 13.1, 14.2, 14.7, 16.6, 17.6, 18.6, 19.3, 19.1, 19.0, 19.0, 19.1 },
-        .drafts = .{ 8.5, 10.8, 12.0, 12.9, 13.0, 13.0, 12.8, 12.9, 12.8, 12.8, 12.9, 12.9, 0, 0, 0, 0 },
-        .block = 11,
-    };
-    var ctl: SpecRounds.Controller = .{ .ladder = ladder, .acc = .{ .prior = SpecRounds.Acceptance.GREEDY } };
-    // Simulate typical p14 acceptance (~0.77 overall) so strong copy (0.90 prior) beats drafted block
-    for (0..10) |_| ctl.acc.observe(4, 2);
-    const chosen = ctl.choose(11, 16, 15);
-    try testing.expectEqual(SpecRounds.Timing.Kind.copy, chosen.kind);
-    try testing.expect(chosen.drafts >= 11);
 }

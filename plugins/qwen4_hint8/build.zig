@@ -181,8 +181,9 @@ pub fn build(b: *std.Build) void {
     addQsEngineTarget(b, target, optimize, has_quicksilver, mlx_serve_raw, mlx_c, qs_mod, tnx_opt);
 }
 
-/// Standalone zero-MLX Quicksilver `qs_engine_v1` / `mlx_serve_engine_v1` dylib (`libqwen4_hint8_qs.dylib`)
-/// plus plain zero-MLX `dlopen` ABI & fail-closed contract test (`qs-engine-test`).
+/// Standalone zero-MLX Quicksilver `qs_engine_v1` / `mlx_serve_engine_v1` dylib (`libqwen4_hint8_qs.dylib`),
+/// pure-Zig `RoundSession` scheduler unit tests (`qs-spec-test`), and plain zero-MLX `dlopen` ABI &
+/// fail-closed contract test (`qs-engine-test`).
 fn addQsEngineTarget(
     b: *std.Build,
     target: std.Build.ResolvedTarget,
@@ -194,7 +195,40 @@ fn addQsEngineTarget(
     tnx_opt: ?[]const u8,
 ) void {
     const qs_step = b.step("qs-engine", "Build zero-MLX Quicksilver qs_engine_v1 dylib (requires -Dquicksilver=true)");
-    const qs_test_step = b.step("qs-engine-test", "Run plain zero-MLX dlopen + ABI test on libqwen4_hint8_qs.dylib");
+    const qs_spec_test_step = b.step("qs-spec-test", "Run pure-Zig RoundSession scheduler unit tests (uses kit rounds.zig + qpk-installed mtp_lookup.zig)");
+    const qs_test_step = b.step("qs-engine-test", "Run RoundSession tests + plain zero-MLX dlopen ABI test on libqwen4_hint8_qs.dylib");
+
+    const mlx_serve_spec_opt = b.option(
+        []const u8,
+        "mlx-serve-spec",
+        "Path to qpk-installed mlx_serve_spec package (default: .quickpack/libs/mlx_serve_spec)",
+    );
+    const mtp_lookup_path: std.Build.LazyPath = if (mlx_serve_spec_opt) |sp|
+        .{ .cwd_relative = b.pathJoin(&.{ sp, "src/engines/mlx/spec/mtp_lookup.zig" }) }
+    else
+        b.path(".quickpack/libs/mlx_serve_spec/src/engines/mlx/spec/mtp_lookup.zig");
+
+    // Direct 0-MLX import of the kit's `sdk/spec/rounds.zig` (via `mlx_serve_raw.spec.rounds`)
+    // + `qpk`-installed `mtp_lookup.zig`.
+    const mtp_lookup_mod = b.createModule(.{
+        .root_source_file = mtp_lookup_path,
+        .target = target,
+        .optimize = optimize,
+    });
+    const spec_session_test = b.addTest(.{
+        .name = "qs-spec-session-test",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/spec_session.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "mlx_serve", .module = mlx_serve_raw },
+                .{ .name = "mtp_lookup", .module = mtp_lookup_mod },
+            },
+        }),
+    });
+    const run_spec_test = b.addRunArtifact(spec_session_test);
+    qs_spec_test_step.dependOn(&run_spec_test.step);
 
     if (!has_quicksilver) {
         const fail = b.addFail("qs-engine requires -Dquicksilver=true");
@@ -242,6 +276,7 @@ fn addQsEngineTarget(
             .{ .name = "turbonax", .module = turbonax_qs },
             .{ .name = "quicksilver", .module = qs_mod },
             .{ .name = "qs_options", .module = qs_only_opts_mod },
+            .{ .name = "mtp_lookup", .module = mtp_lookup_mod },
         },
     });
 
@@ -276,6 +311,7 @@ fn addQsEngineTarget(
     });
     const run_dlopen = b.addRunArtifact(dlopen_test);
     run_dlopen.step.dependOn(&install_qs.step);
+    qs_test_step.dependOn(&run_spec_test.step);
     qs_test_step.dependOn(&run_dlopen.step);
 }
 

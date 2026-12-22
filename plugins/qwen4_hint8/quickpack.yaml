@@ -1,0 +1,12 @@
+package:
+  name: qwen4_hint8
+  version: 0.2.0
+  license: Apache-2.0
+libs:
+  mlx_serve_spec:
+    source: github
+    repo: ddalcu/mlx-serve
+    files: [src/engines/mlx/spec/mtp_lookup.zig]
+    rev: "7fbc9abe35457b0450fd84c66c46d2a3fc8049d1"
+    endpoints: [metal]
+    adapter: adapters/mlx-serve-spec.yaml
