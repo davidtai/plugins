@@ -13,7 +13,7 @@
 //!   or `Dflash2Weights` in `dflash2.zig`) until AFTER `loaded.deinit()` / `dflash2.deinit()`
 //!   has freed every model tensor handle referencing those shard buffers.
 //! - `deinit()` frees all cached `mlx_array` handles, drops `aligned_arena`, closes `shards`
-//!   via `shards.close()` (evicting wraps and committing residency removal before `munmap`),
+//!   via `shards.deinit()` (evicting wraps and committing residency removal before `munmap`),
 //!   and destroys `self`.
 
 const std = @import("std");
@@ -103,7 +103,7 @@ pub const NativeWeightSource = struct {
         ctx: *qs.Context,
     ) !*NativeWeightSource {
         var shards = shards_in;
-        errdefer shards.close();
+        errdefer shards.deinit();
 
         const chunks = try shards.makeAllShardsResident();
 
@@ -145,7 +145,7 @@ pub const NativeWeightSource = struct {
         }
         self.pinned_alive = false;
 
-        // 1. Free all cached `mlx_array` handles and destroy the map BEFORE `shards.close()`
+        // 1. Free all cached `mlx_array` handles and destroy the map BEFORE `shards.deinit()`
         //    because map keys borrow shard-owned `TensorMeta.name` slices.
         var it = self.cached_handles.valueIterator();
         while (it.next()) |arr_ptr| {
@@ -157,10 +157,10 @@ pub const NativeWeightSource = struct {
         self.cached_handles.deinit(self.allocator);
         self.cached_handles = .empty;
 
-        // 2. Single-owner teardown (#395): `aligned_arena.deinit()` and `shards.close()` each
+        // 2. Single-owner teardown (#395/#1121): `aligned_arena.deinit()` and `shards.deinit()` each
         //    evict residency and commit strictly before `bufferRelease` / `munmap`.
         self.aligned_arena.deinit();
-        self.shards.close();
+        self.shards.deinit();
         self.ctx = null;
         self.resident_chunk_count = 0;
         _ = std.c.pthread_mutex_unlock(&self.mu);
