@@ -1747,7 +1747,7 @@ pub fn Blocks(
                 pub const gdnPipelinedFor = raw_gk.gdnPipelinedFor;
 
                 pub fn gdnPipelinedEnabled(model_type: []const u8) bool {
-                    if (!zero_mlx_only and !isZeroMlx()) return raw_gk.gdnPipelinedEnabled(model_type);
+                    if (!zero_mlx_only) return raw_gk.gdnPipelinedEnabled(model_type);
                     return raw_gk.gdnPipelinedFor(model_type, mlx_device_mod.naxAvailable());
                 }
 

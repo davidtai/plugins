@@ -1,0 +1,4 @@
+adapter:
+  kind: raw_asset
+  language: zig
+  include: packages/quickengine/src

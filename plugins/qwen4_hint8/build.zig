@@ -208,6 +208,22 @@ fn addQsEngineTarget(
     else
         b.path(".quickpack/libs/mlx_serve_spec/src/engines/mlx/spec/mtp_lookup.zig");
 
+    const qs_engine_abi_opt = b.option(
+        []const u8,
+        "qs-engine-abi",
+        "Path to qpk-installed quicksilver_engine_abi package (default: .quickpack/libs/quicksilver_engine_abi)",
+    );
+    const engine_abi_path: std.Build.LazyPath = if (qs_engine_abi_opt) |ap|
+        .{ .cwd_relative = b.pathJoin(&.{ ap, "packages/quickengine/src/engine_abi.zig" }) }
+    else
+        b.path(".quickpack/libs/quicksilver_engine_abi/packages/quickengine/src/engine_abi.zig");
+
+    const qs_engine_abi_mod = b.createModule(.{
+        .root_source_file = engine_abi_path,
+        .target = target,
+        .optimize = optimize,
+    });
+
     // Direct 0-MLX import of the kit's `sdk/spec/rounds.zig` (via `mlx_serve_raw.spec.rounds`)
     // + `qpk`-installed `mtp_lookup.zig`.
     const mtp_lookup_mod = b.createModule(.{
@@ -229,6 +245,39 @@ fn addQsEngineTarget(
     });
     const run_spec_test = b.addRunArtifact(spec_session_test);
     qs_spec_test_step.dependOn(&run_spec_test.step);
+
+    // Pure-Zig CPU unit tests for single-owner `qs_engine_abi`, `qs_sampler.zig`, and `qs_inbox.zig`.
+    const sampler_test = b.addTest(.{
+        .name = "qs-sampler-test",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/qs_sampler.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "qs_engine_abi", .module = qs_engine_abi_mod },
+            },
+        }),
+    });
+    const run_sampler_test = b.addRunArtifact(sampler_test);
+
+    const inbox_test = b.addTest(.{
+        .name = "qs-inbox-test",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/qs_inbox.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "qs_engine_abi", .module = qs_engine_abi_mod },
+            },
+        }),
+    });
+    const run_inbox_test = b.addRunArtifact(inbox_test);
+
+    const abi_test = b.addTest(.{
+        .name = "qs-engine-abi-test",
+        .root_module = qs_engine_abi_mod,
+    });
+    const run_abi_test = b.addRunArtifact(abi_test);
 
     if (!has_quicksilver) {
         const fail = b.addFail("qs-engine requires -Dquicksilver=true");
@@ -277,6 +326,7 @@ fn addQsEngineTarget(
             .{ .name = "quicksilver", .module = qs_mod },
             .{ .name = "qs_options", .module = qs_only_opts_mod },
             .{ .name = "mtp_lookup", .module = mtp_lookup_mod },
+            .{ .name = "qs_engine_abi", .module = qs_engine_abi_mod },
         },
     });
 
@@ -294,7 +344,7 @@ fn addQsEngineTarget(
     const install_qs = b.addInstallArtifact(qs_lib, .{});
     qs_step.dependOn(&install_qs.step);
 
-    // Plain zero-MLX Zig test binary that dlopens `libqwen4_hint8_qs.dylib` and verifies ABI + probe + fail-closed open.
+    // Plain zero-MLX Zig test binary that dlopens `libqwen4_hint8_qs.dylib` and verifies ABI + probe + fail-closed open/submit.
     const dlopen_opts = b.addOptions();
     dlopen_opts.addOptionPath("dylib_path", qs_lib.getEmittedBin());
     const dlopen_test = b.addTest(.{
@@ -306,11 +356,15 @@ fn addQsEngineTarget(
             .link_libc = true,
             .imports = &.{
                 .{ .name = "qs_dlopen_test_opts", .module = dlopen_opts.createModule() },
+                .{ .name = "qs_engine_abi", .module = qs_engine_abi_mod },
             },
         }),
     });
     const run_dlopen = b.addRunArtifact(dlopen_test);
     run_dlopen.step.dependOn(&install_qs.step);
+    qs_test_step.dependOn(&run_abi_test.step);
+    qs_test_step.dependOn(&run_sampler_test.step);
+    qs_test_step.dependOn(&run_inbox_test.step);
     qs_test_step.dependOn(&run_spec_test.step);
     qs_test_step.dependOn(&run_dlopen.step);
 }

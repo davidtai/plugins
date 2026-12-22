@@ -20,10 +20,16 @@ const serve = @import("serve.zig");
 const model_mod = @import("model.zig");
 const mtp_mod = @import("mtp.zig");
 const native_cache_mod = @import("native_cache.zig");
-const qe = @import("qs_engine_abi.zig");
+const qe = @import("qs_engine_abi");
+const inbox_mod = @import("qs_inbox.zig");
 const sampler = @import("qs_sampler.zig");
 const spec_session = @import("spec_session.zig");
 const SpecRounds = spec_session.rounds;
+
+const AtomicTriple = inbox_mod.AtomicTriple;
+const Req = inbox_mod.Req;
+const RequestInbox = inbox_mod.RequestInbox;
+const nowNs = inbox_mod.nowNs;
 
 comptime {
     if (plugin_abi.max_round_tokens != spec_session.MAX_ROUND_TOKENS) {
@@ -40,14 +46,6 @@ pub const engine_name = "qwen4_hint8";
 pub const engine_version = "0.2.0";
 pub const default_prefill_chunk: u32 = 18432;
 pub const default_context_window: u32 = 32768;
-
-fn nowNs() u64 {
-    return @intCast(std.Io.Clock.awake.now(io).nanoseconds);
-}
-
-fn realSeedNs() u64 {
-    return @truncate(@as(u128, @bitCast(@as(i128, std.Io.Clock.real.now(io).nanoseconds))));
-}
 
 fn parseEnvU32(name: [*:0]const u8) ?u32 {
     const raw = std.c.getenv(name) orelse return null;
@@ -243,13 +241,15 @@ fn parseOptionalU32Field(obj: std.json.ObjectMap, key: []const u8) u32 {
 /// Derives the exact `mlx-serve` `[vocab_size]bool` suppression mask from the model
 /// directory's own `tokenizer.json`, `chat_template.jinja` / `tokenizer_config.json`,
 /// and `config.json` (zero hardcoded token IDs).
+/// Fails closed on unreadable/malformed `tokenizer.json` or allocation failure so
+/// GPU/CPU sampling can never silently run unmasked on a broken pack.
 fn buildSuppressMaskFromModelDir(
     allocator: Allocator,
     model_dir: []const u8,
     config_json: []const u8,
     base_eos: []const u32,
     vocab_size: usize,
-) ?[]bool {
+) !?[]bool {
     if (model_dir.len == 0 or vocab_size == 0) return null;
 
     var arena_state = std.heap.ArenaAllocator.init(allocator);
@@ -258,14 +258,14 @@ fn buildSuppressMaskFromModelDir(
 
     // 1. Parse `tokenizer.json` for `defined_vocab` (max id + 1) and `flagged_specials` (`special: true`).
     const tok_raw = readFileInDirAlloc(arena, model_dir, "tokenizer.json", 64 * 1024 * 1024) catch |err| {
-        log.warn("[qwen4_hint8/suppress] tokenizer.json unreadable ({s}); suppression off\n", .{@errorName(err)});
-        return null;
+        log.err("[qwen4_hint8/suppress] tokenizer.json unreadable ({s}); refusing load\n", .{@errorName(err)});
+        return err;
     };
     const tok_parsed = std.json.parseFromSlice(std.json.Value, arena, tok_raw, .{}) catch |err| {
-        log.warn("[qwen4_hint8/suppress] tokenizer.json parse failed ({s}); suppression off\n", .{@errorName(err)});
-        return null;
+        log.err("[qwen4_hint8/suppress] tokenizer.json parse failed ({s}); refusing load\n", .{@errorName(err)});
+        return err;
     };
-    if (tok_parsed.value != .object) return null;
+    if (tok_parsed.value != .object) return error.InvalidTokenizerJson;
     const tok_root = tok_parsed.value.object;
 
     var highest_id: ?u32 = null;
@@ -296,10 +296,10 @@ fn buildSuppressMaskFromModelDir(
                 if (id_v != .integer or id_v.integer < 0 or content_v != .string) continue;
                 const id = std.math.cast(u32, id_v.integer) orelse continue;
                 if (highest_id == null or id > highest_id.?) highest_id = id;
-                special_lookup.put(arena, content_v.string, id) catch {};
+                try special_lookup.put(arena, content_v.string, id);
                 if (item.object.get("special")) |sv| {
                     if (sv == .bool and sv.bool) {
-                        flagged.append(arena, .{ .id = id, .content = content_v.string }) catch {};
+                        try flagged.append(arena, .{ .id = id, .content = content_v.string });
                     }
                 }
             }
@@ -309,70 +309,71 @@ fn buildSuppressMaskFromModelDir(
     // 2. Load chat template source (`chat_template.jinja`, else `tokenizer_config.json["chat_template"]`)
     //    and merge `tokenizer_config.json["eos_token"]` into exempt EOS ids (exact `mlx-serve` behavior).
     var exempt_eos: std.ArrayListUnmanaged(u32) = .empty;
-    exempt_eos.appendSlice(arena, base_eos) catch {};
+    try exempt_eos.appendSlice(arena, base_eos);
     for ([_][]const u8{ "<eos>", "<|im_end|>", "<|endoftext|>", "[SEP]" }) |cand| {
         if (special_lookup.get(cand)) |id| {
             if (std.mem.indexOfScalar(u32, exempt_eos.items, id) == null) {
-                exempt_eos.append(arena, id) catch {};
+                try exempt_eos.append(arena, id);
             }
             break;
         }
     }
 
-    var template_source: []const u8 = readFileInDirAlloc(arena, model_dir, "chat_template.jinja", 4 * 1024 * 1024) catch "";
+    var template_source: []const u8 = readFileInDirAlloc(arena, model_dir, "chat_template.jinja", 4 * 1024 * 1024) catch |err| switch (err) {
+        error.FileNotFound => "",
+        else => return err,
+    };
     if (readFileInDirAlloc(arena, model_dir, "tokenizer_config.json", 4 * 1024 * 1024)) |tc_raw| {
-        if (std.json.parseFromSlice(std.json.Value, arena, tc_raw, .{})) |tc_parsed| {
-            if (tc_parsed.value == .object) {
-                if (template_source.len == 0) {
-                    if (tc_parsed.value.object.get("chat_template")) |ctv| {
-                        if (ctv == .string) template_source = ctv.string;
-                    }
+        const tc_parsed = try std.json.parseFromSlice(std.json.Value, arena, tc_raw, .{});
+        if (tc_parsed.value == .object) {
+            if (template_source.len == 0) {
+                if (tc_parsed.value.object.get("chat_template")) |ctv| {
+                    if (ctv == .string) template_source = ctv.string;
                 }
-                if (tc_parsed.value.object.get("eos_token")) |etv| {
-                    const eos_str: ?[]const u8 = switch (etv) {
-                        .string => |s| s,
-                        .object => |obj| if (obj.get("content")) |cv| (if (cv == .string) cv.string else null) else null,
-                        else => null,
-                    };
-                    if (eos_str) |es| {
-                        if (special_lookup.get(es)) |eid| {
-                            if (std.mem.indexOfScalar(u32, exempt_eos.items, eid) == null) {
-                                exempt_eos.append(arena, eid) catch {};
-                            }
+            }
+            if (tc_parsed.value.object.get("eos_token")) |etv| {
+                const eos_str: ?[]const u8 = switch (etv) {
+                    .string => |s| s,
+                    .object => |obj| if (obj.get("content")) |cv| (if (cv == .string) cv.string else null) else null,
+                    else => null,
+                };
+                if (eos_str) |es| {
+                    if (special_lookup.get(es)) |eid| {
+                        if (std.mem.indexOfScalar(u32, exempt_eos.items, eid) == null) {
+                            try exempt_eos.append(arena, eid);
                         }
                     }
                 }
             }
-        } else |_| {}
-    } else |_| {}
+        }
+    } else |err| switch (err) {
+        error.FileNotFound => {},
+        else => return err,
+    }
 
     // 3. Optional `config.json` fields (`image/video/audio_token_id`, `unpadded_vocab_size`).
     var placeholders = [_]u32{ 0, 0, 0 };
     var unpadded_vocab_size: usize = 0;
     if (config_json.len > 0) {
-        if (std.json.parseFromSlice(std.json.Value, arena, config_json, .{})) |cfg_parsed| {
-            if (cfg_parsed.value == .object) {
-                const co = cfg_parsed.value.object;
-                placeholders = .{
-                    parseOptionalU32Field(co, "image_token_id"),
-                    parseOptionalU32Field(co, "video_token_id"),
-                    parseOptionalU32Field(co, "audio_token_id"),
-                };
-                unpadded_vocab_size = parseOptionalU32Field(co, "unpadded_vocab_size");
-            }
-        } else |_| {}
+        const cfg_parsed = try std.json.parseFromSlice(std.json.Value, arena, config_json, .{});
+        if (cfg_parsed.value == .object) {
+            const co = cfg_parsed.value.object;
+            placeholders = .{
+                parseOptionalU32Field(co, "image_token_id"),
+                parseOptionalU32Field(co, "video_token_id"),
+                parseOptionalU32Field(co, "audio_token_id"),
+            };
+            unpadded_vocab_size = parseOptionalU32Field(co, "unpadded_vocab_size");
+        }
     }
 
-    const ids = reservedOutputIds(arena, flagged.items, template_source, exempt_eos.items, &placeholders) catch |err| {
-        log.warn("[qwen4_hint8/suppress] reservedOutputIds failed ({s}); suppression off\n", .{@errorName(err)});
-        return null;
-    };
+    const ids = try reservedOutputIds(arena, flagged.items, template_source, exempt_eos.items, &placeholders);
     const logits_dim: usize = if (unpadded_vocab_size > 0 and unpadded_vocab_size <= vocab_size) unpadded_vocab_size else vocab_size;
     const defined_vocab: usize = if (unpadded_vocab_size > 0) 0 else if (highest_id) |h| @as(usize, h) + 1 else 0;
     const pad_rows: usize = if (defined_vocab > 0 and defined_vocab < logits_dim) logits_dim - defined_vocab else 0;
     if (ids.len == 0 and pad_rows == 0) return null;
 
-    const mask = allocator.alloc(bool, vocab_size) catch return null;
+    const mask = try allocator.alloc(bool, vocab_size);
     fillSuppressMask(mask, ids, defined_vocab);
     log.info(
         "[qwen4_hint8/suppress] {d} of {d} flagged specials masked from sampling (template + eos exempt); {d} padding rows past id {d} of {d}\n",
@@ -380,371 +381,6 @@ fn buildSuppressMaskFromModelDir(
     );
     return mask;
 }
-
-// ── Atomic Lock-Free Snapshots (for `status()` / `memory()` from any thread) ─
-
-const AtomicTriple = struct {
-    seq: std.atomic.Value(u64) = .init(0),
-    v0: std.atomic.Value(u64) = .init(0),
-    v1: std.atomic.Value(u64) = .init(0),
-    v2: std.atomic.Value(u64) = .init(0),
-
-    fn write(self: *AtomicTriple, a: u64, b: u64, c: u64) void {
-        const s0 = self.seq.load(.monotonic);
-        self.seq.store(s0 +% 1, .release);
-        self.v0.store(a, .monotonic);
-        self.v1.store(b, .monotonic);
-        self.v2.store(c, .monotonic);
-        self.seq.store(s0 +% 2, .release);
-    }
-
-    fn read(self: *const AtomicTriple) [3]u64 {
-        while (true) {
-            const s0 = self.seq.load(.acquire);
-            if ((s0 & 1) != 0) {
-                std.atomic.spinLoopHint();
-                continue;
-            }
-            const a = self.v0.load(.monotonic);
-            const b = self.v1.load(.monotonic);
-            const c = self.v2.load(.monotonic);
-            const s1 = self.seq.load(.acquire);
-            if (s0 == s1) return .{ a, b, c };
-        }
-    }
-};
-
-// ── Request Inbox ────────────────────────────────────────────────────────────
-
-const RequestOptions = struct {
-    detect_repetition_loop: bool = false,
-    loop_min_period: usize = 1,
-    loop_max_period: usize = 64,
-    loop_min_repeats: usize = 4,
-    loop_min_total_tokens: usize = 16,
-};
-
-fn parseRequestOptions(allocator: Allocator, raw: []const u8) RequestOptions {
-    if (raw.len == 0) return .{};
-    const parsed = std.json.parseFromSlice(RequestOptions, allocator, raw, .{ .ignore_unknown_fields = true }) catch return .{};
-    defer parsed.deinit();
-    return parsed.value;
-}
-
-const ReqState = enum(u8) { waiting, running };
-
-const Req = struct {
-    id: u64,
-    sink: qe.Sink,
-    prompt: []u32,
-    eos: []u32,
-    bias: []qe.Bias,
-    sampling: qe.Sampling,
-    cache: qe.CacheHint,
-    max_tokens: u32,
-    logprobs: u8,
-    no_drafts: bool,
-    background: bool,
-    loop_cfg: sampler.LoopDetectorConfig,
-
-    cancelled: std.atomic.Value(bool) = .init(false),
-    state: ReqState = .waiting,
-
-    // Worker-thread-only tracking:
-    emitted: u32 = 0,
-    did_prefill: bool = false,
-    t0_ns: u64 = 0,
-    prefill_end_ns: u64 = 0,
-    stats: qe.Stats = .{},
-    finish_details: qe.Str = .{},
-    loop_trim_start: u64 = std.math.maxInt(u64),
-
-    fn isCancelled(self: *const Req) bool {
-        return self.cancelled.load(.acquire);
-    }
-
-    fn effectiveSeed(self: *const Req) u64 {
-        if (self.sampling.seeded) return self.sampling.seed;
-        return realSeedNs() ^ (self.id *% 0x9e3779b97f4a7c15);
-    }
-
-    fn emitFinished(self: *Req, reason: qe.Reason, failure_verdict: qe.Verdict) void {
-        const ev: qe.Event = .{
-            .kind = .finished,
-            .reason = reason,
-            .stats = &self.stats,
-            .verdict = if (reason == .failed) failure_verdict else .{},
-            .prompt_tokens = @intCast(self.prompt.len),
-            .finish_details = self.finish_details,
-            .loop_trim_start = self.loop_trim_start,
-        };
-        _ = self.sink.event(self.sink.ctx, self.id, &ev);
-    }
-};
-
-const TrimReq = struct {
-    want_bytes: u64,
-    done: bool = false,
-    freed_bytes: u64 = 0,
-    next: ?*TrimReq = null,
-};
-
-const RequestInbox = struct {
-    allocator: Allocator,
-    max_waiting: u32 = 16,
-    mu: std.Io.Mutex = .init,
-    cond: std.Io.Condition = .init,
-    reqs: std.ArrayListUnmanaged(*Req) = .empty,
-    closing: bool = false,
-    worker_exited: bool = false,
-    decode_tps: f64 = 0.0,
-    prefill_tps: f64 = 0.0,
-    status_snap: AtomicTriple = .{},
-    trim_head: ?*TrimReq = null,
-    trim_tail: ?*TrimReq = null,
-
-    fn deinit(self: *RequestInbox) void {
-        std.debug.assert(self.reqs.items.len == 0);
-        self.reqs.deinit(self.allocator);
-    }
-
-    fn waitingCountLocked(self: *const RequestInbox) u32 {
-        var n: u32 = 0;
-        for (self.reqs.items) |r| {
-            if (r.state == .waiting) n += 1;
-        }
-        return n;
-    }
-
-    fn publishStatusLocked(self: *RequestInbox) void {
-        const waiting = self.waitingCountLocked();
-        const total: u32 = @intCast(self.reqs.items.len);
-        const running = total - waiting;
-        const packed_counts: u64 = (@as(u64, running) << 32) | @as(u64, waiting);
-        self.status_snap.write(packed_counts, @bitCast(self.decode_tps), @bitCast(self.prefill_tps));
-    }
-
-    fn submit(
-        self: *RequestInbox,
-        caps: qe.Caps,
-        context_window: u32,
-        id: u64,
-        r: *const qe.Request,
-        sink: qe.Sink,
-    ) qe.Verdict {
-        if (qe.refusal(caps, qe.needs(r))) |v| return v;
-
-        const prompt_slice = qe.items(u32, r.prompt);
-        if (prompt_slice.len == 0) {
-            return qe.Verdict.refuse(.unsupported, "empty prompt is not supported");
-        }
-        if (prompt_slice.len > context_window) {
-            return qe.Verdict.refuse(.too_large, "prompt exceeds engine context_window");
-        }
-
-        const req = self.copyReq(id, r, sink) catch {
-            return qe.Verdict.refuse(.failed, "out of memory");
-        };
-
-        self.mu.lockUncancelable(io);
-        defer self.mu.unlock(io);
-        if (self.closing) {
-            self.freeReq(req);
-            return qe.Verdict.refuse(.busy, "the engine is closing");
-        }
-        if (self.waitingCountLocked() >= self.max_waiting) {
-            self.freeReq(req);
-            return qe.Verdict.refuse(.busy, "the engine's queue is full");
-        }
-        self.reqs.append(self.allocator, req) catch {
-            self.freeReq(req);
-            return qe.Verdict.refuse(.failed, "out of memory");
-        };
-        self.publishStatusLocked();
-        self.cond.broadcast(io);
-        return qe.Verdict.ok;
-    }
-
-    fn copyReq(self: *RequestInbox, id: u64, r: *const qe.Request, sink: qe.Sink) !*Req {
-        const req = try self.allocator.create(Req);
-        errdefer self.allocator.destroy(req);
-
-        const prompt = try self.allocator.dupe(u32, qe.items(u32, r.prompt));
-        errdefer self.allocator.free(prompt);
-
-        const eos = try self.allocator.dupe(u32, qe.items(u32, r.eos));
-        errdefer self.allocator.free(eos);
-
-        const bias = try self.allocator.dupe(qe.Bias, qe.items(qe.Bias, r.sampling.logit_bias));
-        errdefer self.allocator.free(bias);
-
-        var sampling_cfg = r.sampling;
-        sampling_cfg.logit_bias = qe.span(qe.Bias, bias);
-
-        const opts = parseRequestOptions(self.allocator, qe.items(u8, r.options_json));
-
-        req.* = .{
-            .id = id,
-            .sink = sink,
-            .prompt = prompt,
-            .eos = eos,
-            .bias = bias,
-            .sampling = sampling_cfg,
-            .cache = r.cache,
-            .max_tokens = r.max_tokens,
-            .logprobs = r.logprobs,
-            .no_drafts = r.no_drafts,
-            .background = r.background,
-            .loop_cfg = .{
-                .enabled = opts.detect_repetition_loop,
-                .min_period = opts.loop_min_period,
-                .max_period = opts.loop_max_period,
-                .min_repeats = opts.loop_min_repeats,
-                .min_total_tokens = opts.loop_min_total_tokens,
-            },
-            .t0_ns = nowNs(),
-        };
-        return req;
-    }
-
-    fn freeReq(self: *RequestInbox, req: *Req) void {
-        self.allocator.free(req.prompt);
-        self.allocator.free(req.eos);
-        self.allocator.free(req.bias);
-        self.allocator.destroy(req);
-    }
-
-    fn nextWaiting(self: *RequestInbox, block: bool) ?*Req {
-        self.mu.lockUncancelable(io);
-        defer self.mu.unlock(io);
-        while (true) {
-            for (self.reqs.items) |r| {
-                if (r.state == .waiting) {
-                    r.state = .running;
-                    self.publishStatusLocked();
-                    return r;
-                }
-            }
-            if (!block or self.closing or self.trim_head != null) return null;
-            self.cond.waitUncancelable(io, &self.mu);
-        }
-    }
-
-    fn cancel(self: *RequestInbox, id: u64) void {
-        self.mu.lockUncancelable(io);
-        defer self.mu.unlock(io);
-        for (self.reqs.items) |r| {
-            if (r.id == id) {
-                r.cancelled.store(true, .release);
-            }
-        }
-        self.cond.broadcast(io);
-    }
-
-    fn markClosing(self: *RequestInbox) void {
-        self.mu.lockUncancelable(io);
-        defer self.mu.unlock(io);
-        self.closing = true;
-        for (self.reqs.items) |r| {
-            r.cancelled.store(true, .release);
-        }
-        self.cond.broadcast(io);
-    }
-
-    fn markWorkerExited(self: *RequestInbox) void {
-        self.mu.lockUncancelable(io);
-        defer self.mu.unlock(io);
-        self.worker_exited = true;
-        while (self.trim_head) |tr| {
-            self.trim_head = tr.next;
-            tr.next = null;
-            tr.freed_bytes = 0;
-            tr.done = true;
-        }
-        self.trim_tail = null;
-        self.cond.broadcast(io);
-    }
-
-    fn isClosingAndDrained(self: *RequestInbox) bool {
-        self.mu.lockUncancelable(io);
-        defer self.mu.unlock(io);
-        return self.closing and self.reqs.items.len == 0 and self.trim_head == null;
-    }
-
-    fn popTrim(self: *RequestInbox) ?*TrimReq {
-        self.mu.lockUncancelable(io);
-        defer self.mu.unlock(io);
-        const tr = self.trim_head orelse return null;
-        self.trim_head = tr.next;
-        if (self.trim_head == null) self.trim_tail = null;
-        tr.next = null;
-        return tr;
-    }
-
-    fn finishTrim(self: *RequestInbox, tr: *TrimReq, freed: u64) void {
-        self.mu.lockUncancelable(io);
-        defer self.mu.unlock(io);
-        tr.freed_bytes = freed;
-        tr.done = true;
-        self.cond.broadcast(io);
-    }
-
-    fn requestTrimBlocking(self: *RequestInbox, want_bytes: u64) u64 {
-        var tr: TrimReq = .{ .want_bytes = want_bytes };
-        self.mu.lockUncancelable(io);
-        defer self.mu.unlock(io);
-        if (self.closing or self.worker_exited) return 0;
-        if (self.trim_tail) |tail| {
-            tail.next = &tr;
-            self.trim_tail = &tr;
-        } else {
-            self.trim_head = &tr;
-            self.trim_tail = &tr;
-        }
-        self.cond.broadcast(io);
-        while (!tr.done and !self.worker_exited) {
-            self.cond.waitUncancelable(io, &self.mu);
-        }
-        return tr.freed_bytes;
-    }
-
-    fn complete(self: *RequestInbox, req: *Req, reason: qe.Reason, failure_verdict: qe.Verdict, host: qe.Host) void {
-        if (req.did_prefill) {
-            req.stats.decode_ns = nowNs() -| req.prefill_end_ns;
-        }
-        {
-            self.mu.lockUncancelable(io);
-            defer self.mu.unlock(io);
-            if (req.stats.prefill_ns > 0) {
-                self.prefill_tps = calcTps(req.prompt.len, req.stats.prefill_ns);
-            }
-            if (req.stats.decode_ns > 0 and req.emitted > 0) {
-                self.decode_tps = calcTps(req.emitted, req.stats.decode_ns);
-            }
-            if (std.mem.indexOfScalar(*Req, self.reqs.items, req)) |idx| {
-                _ = self.reqs.orderedRemove(idx);
-            }
-            self.publishStatusLocked();
-        }
-        req.emitFinished(reason, failure_verdict);
-        host.wake(host.ctx);
-        self.freeReq(req);
-    }
-
-    fn status(self: *const RequestInbox, out: *qe.Status) void {
-        const snap = self.status_snap.read();
-        out.* = .{
-            .running = @intCast(snap[0] >> 32),
-            .waiting = @intCast(snap[0] & 0xffff_ffff),
-            .decode_tps = @bitCast(snap[1]),
-            .prefill_tps = @bitCast(snap[2]),
-        };
-    }
-
-    fn calcTps(count: usize, ns: u64) f64 {
-        return @as(f64, @floatFromInt(count)) * 1e9 / @as(f64, @floatFromInt(ns));
-    }
-};
 
 // ── Engine Runtime (`Threading.own_thread`) ──────────────────────────────────
 
@@ -801,6 +437,10 @@ const Qwen4Engine = struct {
     }
 
     fn processPendingTrims(self: *Qwen4Engine) void {
+        if (self.inbox.takeDeferredTrim() > 0) {
+            _ = mlx.mlx_clear_cache();
+            self.refreshMemorySnapshot();
+        }
         while (self.inbox.popTrim()) |tr| {
             var before_cache: usize = 0;
             _ = mlx.mlx_get_cache_memory(&before_cache);
@@ -825,6 +465,7 @@ const Qwen4Engine = struct {
         var lv: plugin_abi.Verdict = .ok;
         const mp = serve.load(&load_ctx, &lv);
         if (mp == null or !lv.isOk()) {
+            if (mp) |m| serve.unload(m);
             const why = lv.why.slice();
             hs.mu.lockUncancelable(io);
             hs.verdict = if (why.len > 0)
@@ -834,7 +475,7 @@ const Qwen4Engine = struct {
             hs.done = true;
             hs.cond.broadcast(io);
             hs.mu.unlock(io);
-            self.inbox.markWorkerExited();
+            self.inbox.markWorkerExited(self.host);
             return;
         }
 
@@ -850,8 +491,53 @@ const Qwen4Engine = struct {
         };
         self.prefill_chunk = resolvePrefillChunk(self.context_window);
 
+        // Allocate worker logit scratch buffers BEFORE signaling handshake ok (N4).
+        const vocab: usize = @intCast(self.vocab_size);
+        const logits_work = self.allocator.alloc(f32, vocab) catch {
+            serve.unload(mp.?);
+            self.sv = null;
+            hs.mu.lockUncancelable(io);
+            hs.verdict = qe.Verdict.refuse(.failed, "qwen4_hint8: out of memory allocating logits_work");
+            hs.done = true;
+            hs.cond.broadcast(io);
+            hs.mu.unlock(io);
+            self.inbox.markWorkerExited(self.host);
+            return;
+        };
+        defer self.allocator.free(logits_work);
+        const raw_logits_work = self.allocator.alloc(f32, vocab) catch {
+            serve.unload(mp.?);
+            self.sv = null;
+            hs.mu.lockUncancelable(io);
+            hs.verdict = qe.Verdict.refuse(.failed, "qwen4_hint8: out of memory allocating raw_logits_work");
+            hs.done = true;
+            hs.cond.broadcast(io);
+            hs.mu.unlock(io);
+            self.inbox.markWorkerExited(self.host);
+            return;
+        };
+        defer self.allocator.free(raw_logits_work);
+
         // Build exact `mlx-serve` reserved-special + padding-row suppression mask once per load.
-        if (buildSuppressMaskFromModelDir(self.allocator, hs.model_dir, hs.config_json, self.eos_owned, @intCast(self.vocab_size))) |host_mask| {
+        // Fail closed on tokenizer/mask error so GPU greedy and CPU sampled never diverge (N6).
+        const maybe_host_mask = buildSuppressMaskFromModelDir(
+            self.allocator,
+            hs.model_dir,
+            hs.config_json,
+            self.eos_owned,
+            @intCast(self.vocab_size),
+        ) catch |err| {
+            serve.unload(mp.?);
+            self.sv = null;
+            hs.mu.lockUncancelable(io);
+            hs.verdict = qe.Verdict.named(.failed, @errorName(err));
+            hs.done = true;
+            hs.cond.broadcast(io);
+            hs.mu.unlock(io);
+            self.inbox.markWorkerExited(self.host);
+            return;
+        };
+        if (maybe_host_mask) |host_mask| {
             self.suppress_mask_host = host_mask;
             const m_shape = [_]c_int{@intCast(host_mask.len)};
             const m_arr = mlx.mlx_array_new_data(host_mask.ptr, &m_shape, 1, .bool_);
@@ -859,6 +545,15 @@ const Qwen4Engine = struct {
                 self.suppress_mask_arr = m_arr;
             } else {
                 _ = mlx.mlx_array_free(m_arr);
+                serve.unload(mp.?);
+                self.sv = null;
+                hs.mu.lockUncancelable(io);
+                hs.verdict = qe.Verdict.refuse(.failed, "qwen4_hint8: failed to materialize GPU suppress_mask");
+                hs.done = true;
+                hs.cond.broadcast(io);
+                hs.mu.unlock(io);
+                self.inbox.markWorkerExited(self.host);
+                return;
             }
         }
         // Run exact `mlx-serve` startup `[rounds]` ladder calibration (`warm_requests.zig:32`,
@@ -887,7 +582,7 @@ const Qwen4Engine = struct {
             hs.done = true;
             hs.cond.broadcast(io);
             hs.mu.unlock(io);
-            self.inbox.markWorkerExited();
+            self.inbox.markWorkerExited(self.host);
             return;
         }
         self.refreshMemorySnapshot();
@@ -920,7 +615,7 @@ const Qwen4Engine = struct {
         hs.cond.broadcast(io);
         hs.mu.unlock(io);
 
-        self.workerLoop(sv);
+        self.workerLoop(sv, logits_work, raw_logits_work);
 
         if (self.suppress_mask_arr.ctx != null) {
             _ = mlx.mlx_array_free(self.suppress_mask_arr);
@@ -928,16 +623,10 @@ const Qwen4Engine = struct {
         }
         serve.unload(mp.?);
         self.sv = null;
-        self.inbox.markWorkerExited();
+        self.inbox.markWorkerExited(self.host);
     }
 
-    fn workerLoop(self: *Qwen4Engine, sv: *serve.Served) void {
-        const vocab: usize = @intCast(self.vocab_size);
-        const logits_work = self.allocator.alloc(f32, vocab) catch return;
-        defer self.allocator.free(logits_work);
-        const raw_logits_work = self.allocator.alloc(f32, vocab) catch return;
-        defer self.allocator.free(raw_logits_work);
-
+    fn workerLoop(self: *Qwen4Engine, sv: *serve.Served, logits_work: []f32, raw_logits_work: []f32) void {
         var scratch: sampler.SamplerScratch = .{};
         defer scratch.deinit(self.allocator);
 
@@ -1040,7 +729,12 @@ const Qwen4Engine = struct {
                 .prefill = true,
             };
             var out: plugin_abi.ForwardOut = .{};
-            model_mod.forward(&sv.loaded, slot, ms, &f, &out) catch return;
+            model_mod.forward(&sv.loaded, slot, ms, &f, &out) catch |err| {
+                if (out.logits.ctx != null) _ = mlx.mlx_array_free(.{ .ctx = out.logits.ctx });
+                if (out.hidden.ctx != null) _ = mlx.mlx_array_free(.{ .ctx = out.hidden.ctx });
+                log.warn("[qwen4_hint8/rounds] startup calibration prefill failed ({s}); speculation disabled\n", .{@errorName(err)});
+                return;
+            };
             if (out.logits.ctx != null) _ = mlx.mlx_array_free(.{ .ctx = out.logits.ctx });
             if (out.hidden.ctx != null) _ = mlx.mlx_array_free(.{ .ctx = out.hidden.ctx });
         }
@@ -1060,7 +754,12 @@ const Qwen4Engine = struct {
                 .prefill = true,
             };
             var out: plugin_abi.ForwardOut = .{};
-            model_mod.forward(&sv.loaded, slot, ms, &f, &out) catch return;
+            model_mod.forward(&sv.loaded, slot, ms, &f, &out) catch |err| {
+                if (out.logits.ctx != null) _ = mlx.mlx_array_free(.{ .ctx = out.logits.ctx });
+                if (out.hidden.ctx != null) _ = mlx.mlx_array_free(.{ .ctx = out.hidden.ctx });
+                log.warn("[qwen4_hint8/rounds] startup calibration tail failed ({s}); speculation disabled\n", .{@errorName(err)});
+                return;
+            };
             defer {
                 if (out.logits.ctx != null) _ = mlx.mlx_array_free(.{ .ctx = out.logits.ctx });
                 if (out.hidden.ctx != null) _ = mlx.mlx_array_free(.{ .ctx = out.hidden.ctx });
@@ -1161,6 +860,8 @@ const Qwen4Engine = struct {
         if (timing.ladder()) |l| {
             self.ladder = l;
             logLadder("[qwen4_hint8/rounds]", l);
+        } else {
+            log.warn("[qwen4_hint8/rounds] startup calibration incomplete; speculative decoding disabled (plain_only)\n", .{});
         }
     }
 
@@ -1309,7 +1010,8 @@ const Qwen4Engine = struct {
             spec_session.dsparkArmFor(req.sampling.temperature, req.sampling.top_k, shaped, req.logprobs)
         else
             .off;
-        req.stats.spec_mode = if (arm != .off) qe.Str.of("speculative") else qe.Str.of("none");
+        // Derive `spec_mode` from actual round policy (`plain_only` when ladder calibration failed -> "none", N6).
+        req.stats.spec_mode = if (arm != .off and self.ladder != null) qe.Str.of("speculative") else qe.Str.of("none");
 
         var history: sampler.TokenHistory = .{};
         defer history.deinit(self.allocator);
@@ -1592,7 +1294,13 @@ const Qwen4Engine = struct {
                     serve.truncateNativeCacheToRoundPos(sv, slot_id, out.round.position);
                     self.refreshMemorySnapshot();
 
-                    const n_toks: usize = @intCast(@min(out.round.n, plugin_abi.max_round_tokens));
+                    if (out.round.n == 0 or out.round.n > plugin_abi.max_round_tokens or
+                        @as(usize, out.round.accepted) + 1 > @as(usize, out.round.n))
+                    {
+                        self.inbox.complete(req, .failed, qe.Verdict.refuse(.failed, "invalid draftStep token count"), self.host);
+                        return;
+                    }
+                    const n_toks: usize = @intCast(out.round.n);
                     const acc: usize = @intCast(out.round.accepted);
                     const verified_n: u32 = out.round.rows -| 1;
                     session.settleSpecRound(
@@ -1665,7 +1373,8 @@ const Qwen4Engine = struct {
                         return;
                     }
                     const n_rows: usize = @intCast(out.round.n);
-                    const k_draft: usize = n_rows - 1;
+                    const k_draft: usize = @min(n_rows - 1, @as(usize, plan.accept_cap));
+                    const verify_rows_n: usize = k_draft + 1;
                     const verified_n: u32 = out.round.rows -| 1;
                     const vocab: usize = @intCast(self.vocab_size);
                     const logits_flat = extractF32Matrix(.{ .ctx = out.logits.ctx }, sv.loaded.s, self.allocator, verify_logits_flat, n_rows * vocab) catch |e| {
@@ -1675,14 +1384,14 @@ const Qwen4Engine = struct {
                     };
 
                     var row_slices: [plugin_abi.max_round_tokens][]f32 = undefined;
-                    for (0..n_rows) |ri| {
+                    for (0..verify_rows_n) |ri| {
                         row_slices[ri] = logits_flat[ri * vocab .. (ri + 1) * vocab];
                         applyHostSuppressMask(row_slices[ri], self.suppress_mask_host);
                     }
 
                     var dp_row_slices: [plugin_abi.max_round_tokens][]const f32 = undefined;
                     const dp_rows_opt: ?[]const []const f32 = if (out.draft_probs.ctx != null and k_draft > 0) blk_dp: {
-                        const dp_flat = extractF32Matrix(.{ .ctx = out.draft_probs.ctx }, sv.loaded.s, self.allocator, draft_probs_flat, k_draft * vocab) catch |e| {
+                        const dp_flat = extractF32Matrix(.{ .ctx = out.draft_probs.ctx }, sv.loaded.s, self.allocator, draft_probs_flat, (n_rows - 1) * vocab) catch |e| {
                             ms.clearOpenVerify();
                             self.inbox.complete(req, .failed, qe.Verdict.named(.failed, @errorName(e)), self.host);
                             return;
@@ -1698,7 +1407,7 @@ const Qwen4Engine = struct {
                         self.allocator,
                         out.round.tokens[1 .. 1 + k_draft],
                         dp_rows_opt,
-                        row_slices[0..n_rows],
+                        row_slices[0..verify_rows_n],
                         req.sampling,
                         &history,
                         &rng,
@@ -1880,7 +1589,10 @@ const Qwen4Engine = struct {
     }
 
     fn trim(self: *Qwen4Engine, want_bytes: u64) u64 {
-        if (std.Thread.getCurrentId() == self.worker_tid) return 0;
+        if (std.Thread.getCurrentId() == self.worker_tid) {
+            self.inbox.deferTrim(want_bytes);
+            return 0;
+        }
         return self.inbox.requestTrimBlocking(want_bytes);
     }
 };
@@ -1910,18 +1622,20 @@ fn cProbe(model_dir: qe.Str, config_json: qe.Str, out: *qe.Verdict) callconv(.c)
     return true;
 }
 
-fn estimateResidentBytes(model_dir: []const u8, c: *const cfg_mod.Config) u64 {
+fn estimateResidentBytes(model_dir: []const u8, c: *cfg_mod.Config) u64 {
     const shards = sumSafetensorsBytes(model_dir);
-    const rows: u64 = if (ple_table.NgramHash.init(c.vocab_size, c.ngram_size, c.heads_per_ngram, c.ngram_vocab_base, c.ngram_vocab_divisor, c.ngram_seed, 0, c.ngram_eos)) |h| h.total_rows else |_| 0;
-    const external = c.ple_ngram_table.present or std.c.getenv("MLX_SERVE_QWEN4_NGRAM_TABLE") != null;
-    return ple_table.residentPackBytes(shards, c.ple_ngram_format, rows, external);
+    const parsed_tmp = cfg_mod.facts(c);
+    var out_bytes: u64 = 0;
+    _ = serve.residentBytes(&parsed_tmp, .{}, .{}, shards, &out_bytes);
+    return out_bytes;
 }
 
 /// Lower-bound memory needed to open `c` at `context_window` tokens (pack + PLE table + SSM + full-attn KV).
-fn estimateOpenBudgetBytes(model_dir: []const u8, c: *const cfg_mod.Config, context_window: u32) u64 {
+fn estimateOpenBudgetBytes(model_dir: []const u8, c: *cfg_mod.Config, context_window: u32) u64 {
     const pack_bytes = estimateResidentBytes(model_dir, c);
-    const rows: u64 = if (ple_table.NgramHash.init(c.vocab_size, c.ngram_size, c.heads_per_ngram, c.ngram_vocab_base, c.ngram_vocab_divisor, c.ngram_seed, 0, c.ngram_eos)) |h| h.total_rows else |_| 0;
-    const ple_min_bytes = ple_table.residentPackBytes(0, c.ple_ngram_format, rows, true);
+    const parsed_tmp = cfg_mod.facts(c);
+    var ple_min_bytes: u64 = 0;
+    _ = serve.residentBytes(&parsed_tmp, .{}, .{}, 0, &ple_min_bytes);
     const ssm_bytes = c.ssmCheckpointBytes();
     const full_layers: u64 = c.attnCacheLayerCount();
     const kv_bytes: u64 = full_layers *| @as(u64, c.num_key_value_heads) *| @as(u64, c.head_dim) *| 4 *| @as(u64, context_window);
@@ -2147,6 +1861,8 @@ fn cClose(e: *anyopaque) callconv(.c) void {
 }
 
 fn cSubmit(e: *anyopaque, id: u64, r: *const qe.Request, sink: qe.Sink) callconv(.c) qe.Verdict {
+    const sv = qe.validateSampling(r.sampling);
+    if (!sv.isOk()) return sv;
     return castEngine(e).submit(id, r, sink);
 }
 

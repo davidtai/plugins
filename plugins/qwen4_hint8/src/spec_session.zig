@@ -161,7 +161,7 @@ pub const RoundSession = struct {
     }
 
     /// Exact mirror of `mlx-serve` `spec/dspark.zig:210-229,511-522` (`nativePlan` + `ask`).
-    /// Returned `copy` and `round_ms` slices borrow from `self` for the duration of the round.
+    /// Returned `copy` and `round_ms` slices borrow from `self` and are invalidated by `settle*`.
     pub fn planRound(self: *const RoundSession) Plan {
         if (self.arm == .off) return .{ .kind = .plain };
         if (self.staysPlain()) return .{ .kind = .plain };
@@ -245,8 +245,12 @@ pub const RoundSession = struct {
         const expected_commit: u32 = 1 + committed_accepted;
         if (round_tokens.len == 0 or round_tokens.len > MAX_ROUND_TOKENS) return error.InvalidRoundTokenCount;
         if (expected_commit > round_tokens.len) return error.InvalidRoundAccepted;
+        if (round_tokens[0] != self.anchor) return error.RoundAnchorMismatch;
+        const max_acc: u32 = if (plan.kind == .copy) @min(plan.accept_cap, plan.drafts) else plan.accept_cap;
+        if (committed_accepted > max_acc) return error.RoundOverCap;
         const expected_pos = self.pos + expected_commit;
         if (new_position != expected_pos) return error.RoundPositionDesync;
+        if (new_position > self.context_window) return error.ContextOverflow;
 
         self.pos = new_position;
         self.completion_tokens += expected_commit;
@@ -320,7 +324,13 @@ fn parsePositiveF32(s: []const u8) !f32 {
 }
 
 fn parseFloatList(s: []const u8, out: []f32) !usize {
-    var it = std.mem.tokenizeAny(u8, s, "/, \t");
+    const sep: u8 = if (std.mem.indexOfScalar(u8, s, '/') != null)
+        '/'
+    else if (std.mem.indexOfScalar(u8, s, ',') != null)
+        ','
+    else
+        return error.InvalidFixedLadder;
+    var it = std.mem.splitScalar(u8, s, sep);
     var n: usize = 0;
     while (it.next()) |tok| {
         if (n >= out.len) return error.InvalidFixedLadder;
@@ -332,11 +342,11 @@ fn parseFloatList(s: []const u8, out: []f32) !usize {
 
 // ── Unit Tests (Exhaustive Boundary Matrix + r6 Replay) ──────────────────────
 
-// Exact `mlx-serve@1ae543e2` Run 1 `[rounds]` ladder from `m512-1` (r6 `ticket 1098`, `mlx_spec_on_r1_server.log:95`):
-const m512_r1_ladder_str = "9.0;8.4/9.6/10.8/11.4/12.3/13.1/14.2/14.8/16.5/17.6/18.7/19.2/19.1/19.1/19.0/19.1;8.4/10.8/12.0/12.9/13.0/13.0/12.9/13.0/12.8/12.9/12.8/12.8";
+// Reference sampled `[rounds]` calibration ladder (16 copy + 12 draft entries):
+const ref_ladder_str = "9.0;8.4/9.6/10.8/11.4/12.3/13.1/14.2/14.8/16.5/17.6/18.7/19.2/19.1/19.1/19.0/19.1;8.4/10.8/12.0/12.9/13.0/13.0/12.9/13.0/12.8/12.9/12.8/12.8";
 
-// Exact buggy r6 `qsrv` greedy-calibrated ladder (`qsrv_spec_on_server.log:39`, `drafted[1]=17.2`):
-const r6_buggy_qsrv_ladder_str = "8.8;7.6/10.4/9.9/10.4/11.3/12.1/13.0/13.7/15.6/16.5/17.5/17.7/17.8/17.8/17.7/17.7;7.6/17.2/10.6/10.7/11.3/10.8/10.9/11.3/10.9/10.8/11.6/10.9";
+// Comparison ladder with a high `drafted[1]=17.2 ms` outlier:
+const outlier_draft1_ladder_str = "8.8;7.6/10.4/9.9/10.4/11.3/12.1/13.0/13.7/15.6/16.5/17.5/17.7/17.8/17.8/17.7/17.7;7.6/17.2/10.6/10.7/11.3/10.8/10.9/11.3/10.9/10.8/11.6/10.9";
 
 test "qwen4_hint8: spec_session qpk-imported mtp_lookup exposes tailAgreement" {
     var idx = mtp_lookup.Index.init(std.testing.allocator);
@@ -369,7 +379,7 @@ test "qwen4_hint8: spec_session nativeBlock handles 0, 1, 12, 20" {
 }
 
 test "qwen4_hint8: spec_session budget matrix max_tokens 0/1 and left 0/1/2/3" {
-    const l = try parseFixedLadder(m512_r1_ladder_str);
+    const l = try parseFixedLadder(ref_ladder_str);
     const prompt = [_]u32{ 1, 2, 3, 4 };
 
     // max_tokens == 0 -> no decode
@@ -440,7 +450,7 @@ test "qwen4_hint8: spec_session budget matrix max_tokens 0/1 and left 0/1/2/3" {
 }
 
 test "qwen4_hint8: spec_session P11 context_window bounds rows without overshoot" {
-    const l = try parseFixedLadder(m512_r1_ladder_str);
+    const l = try parseFixedLadder(ref_ladder_str);
     const prompt = [_]u32{ 1, 2, 3, 4, 5, 6, 7, 8 };
 
     // pos == context_window right after prefill -> no decode
@@ -486,7 +496,7 @@ test "qwen4_hint8: spec_session P11 context_window bounds rows without overshoot
 }
 
 test "qwen4_hint8: spec_session P13 out-of-budget next_token EOS yields length not stop" {
-    const l = try parseFixedLadder(m512_r1_ladder_str);
+    const l = try parseFixedLadder(ref_ladder_str);
     const prompt = [_]u32{ 1, 2, 3, 4 };
     var s = try RoundSession.init(std.testing.allocator, .{
         .arm = .greedy,
@@ -547,7 +557,7 @@ test "qwen4_hint8: spec_session P03 + P07 ladder null with every_round false vs 
 }
 
 test "qwen4_hint8: spec_session P02 + P17 staysPlain copyAhead and plain lookup extend anchor" {
-    const l = try parseFixedLadder(m512_r1_ladder_str);
+    const l = try parseFixedLadder(ref_ladder_str);
     // Build prompt with a 20-token repeated block so tailAgreement >= 16 after committing the block.
     var prompt: [30]u32 = undefined;
     for (0..30) |i| prompt[i] = @intCast(500 + i);
@@ -584,7 +594,7 @@ test "qwen4_hint8: spec_session P02 + P17 staysPlain copyAhead and plain lookup 
 }
 
 test "qwen4_hint8: spec_session P17 settleSpecRound rejects position desync" {
-    const l = try parseFixedLadder(m512_r1_ladder_str);
+    const l = try parseFixedLadder(ref_ladder_str);
     const prompt = [_]u32{ 1, 2, 3, 4 };
     var s = try RoundSession.init(std.testing.allocator, .{
         .arm = .greedy,
@@ -607,7 +617,7 @@ test "qwen4_hint8: spec_session P17 settleSpecRound rejects position desync" {
 }
 
 test "qwen4_hint8: spec_session parseFixedLadder valid and fail-closed" {
-    const l_slash = try parseFixedLadder(m512_r1_ladder_str);
+    const l_slash = try parseFixedLadder(ref_ladder_str);
     try std.testing.expectApproxEqAbs(@as(f32, 9.0), l_slash.plain, 1e-4);
     try std.testing.expectEqual(@as(u32, 11), l_slash.block);
     try std.testing.expectApproxEqAbs(@as(f32, 10.8), l_slash.drafts[1], 1e-4);
@@ -623,16 +633,80 @@ test "qwen4_hint8: spec_session parseFixedLadder valid and fail-closed" {
     try std.testing.expectError(error.InvalidFixedLadder, parseFixedLadder("-1.0;1/1/1/1/1/1/1/1/1/1/1/1/1/1/1/1;1/2")); // negative
     try std.testing.expectError(error.InvalidFixedLadder, parseFixedLadder("9.0;1/1/1/1/1/1/1/1/1/1/1/1/1/1/1/1;1")); // <2 drafts
     try std.testing.expectError(error.InvalidFixedLadder, parseFixedLadder("9.0;1/1/1/1/1/1/1/1/1/1/1/1/1/1/1/1;1/2;extra"));
+    try std.testing.expectError(error.InvalidFixedLadder, parseFixedLadder("9.0;1//1/1/1/1/1/1/1/1/1/1/1/1/1/1/1;1/2"));
+    try std.testing.expectError(error.InvalidFixedLadder, parseFixedLadder("9.0;1/1/1/1/1/1/1/1/1/1/1/1/1/1/1/1/;1/2"));
 }
 
-test "qwen4_hint8: spec_session exact replay of r6 p21 round 336 and p14 round 235" {
-    const mlx_l = try parseFixedLadder(m512_r1_ladder_str);
-    const buggy_l = try parseFixedLadder(r6_buggy_qsrv_ladder_str);
+test "qwen4_hint8: spec_session (N8) settleSpecRound enforces cap, anchor, and context bounds" {
+    const l = try parseFixedLadder(ref_ladder_str);
+    const prompt = [_]u32{ 1, 2, 3, 4 };
+    var s = try RoundSession.init(std.testing.allocator, .{
+        .arm = .greedy,
+        .raw_native_block = 12,
+        .ladder = l,
+        .max_tokens = 100,
+        .context_window = 7, // pos=4 -> max commit=3 (pos 7), budget=2
+        .prompt = &prompt,
+    });
+    defer s.deinit();
+    s.noteStreamed(1, 10);
+    const plan = s.planRound(); // accept_cap = 2
+    try std.testing.expectEqual(@as(u32, 2), plan.accept_cap);
+
+    // Wrong anchor token at index 0 -> RoundAnchorMismatch
+    const bad_anchor = [_]u32{ 99, 11, 12 };
+    try std.testing.expectError(error.RoundAnchorMismatch, s.settleSpecRound(plan, &bad_anchor, 2, 3, 7, 2));
+
+    // Over accept_cap (accepted=3 > cap=2) -> RoundOverCap
+    const over_cap = [_]u32{ 10, 11, 12, 13 };
+    try std.testing.expectError(error.RoundOverCap, s.settleSpecRound(plan, &over_cap, 3, 4, 8, 3));
+
+    // Context overflow even if plan had larger cap -> ContextOverflow
+    var wide_plan = plan;
+    wide_plan.accept_cap = 5;
+    try std.testing.expectError(error.ContextOverflow, s.settleSpecRound(wide_plan, &over_cap, 3, 4, 8, 3));
+}
+
+test "qwen4_hint8: spec_session EOS at index 0 and copy clamped to budget" {
+    const l = try parseFixedLadder(ref_ladder_str);
+    var prompt: [30]u32 = undefined;
+    for (0..30) |i| prompt[i] = @intCast(500 + i);
+    var s = try RoundSession.init(std.testing.allocator, .{
+        .arm = .greedy,
+        .raw_native_block = 12,
+        .ladder = l,
+        .max_tokens = 25,
+        .context_window = 1024,
+        .prompt = &prompt,
+    });
+    defer s.deinit();
+    s.noteStreamed(1, 900);
+    // EOS at index 0 of a multi-token round emits 0 tokens and flags hit_eos.
+    const p0 = s.planSinkCommit(&.{ 999, 11, 12 }, &.{999});
+    try std.testing.expectEqual(@as(usize, 0), p0.emit_len);
+    try std.testing.expect(p0.hit_eos);
+
+    // Force strong suffix with tiny remaining budget (max_tokens=25, completion=21 -> budget=3).
+    for (0..18) |i| {
+        try s.settlePlainStep(prompt[i], s.pos + 1);
+        s.noteStreamed(1, prompt[i + 1]);
+    }
+    s.completion_tokens = 21;
+    s.streamed = 22;
+    for (0..30) |_| s.policy.controlled.acc.observe(11, 0);
+    const p_copy = s.planRound();
+    try std.testing.expectEqual(rounds.Timing.Kind.copy, p_copy.kind);
+    try std.testing.expect(p_copy.copy.len <= 3);
+    try std.testing.expect(p_copy.accept_cap <= 3);
+}
+
+test "qwen4_hint8: spec_session calibration ladder sensitivity (budget=1 and strong-suffix copy)" {
+    const mlx_l = try parseFixedLadder(ref_ladder_str);
+    const buggy_l = try parseFixedLadder(outlier_draft1_ladder_str);
     const prompt = [_]u32{ 1, 2, 3, 4 };
 
-    // 1. p21 round 336: rem=1 (completion_tokens=1022, max_tokens=1024, streamed=1023, budget=1).
-    // On the buggy r6 greedy ladder (drafted[1]=17.2), Controller chooses .plain; on mlx-serve's
-    // sampled ladder (drafted[1]=10.8), Controller chooses .draft with accept_cap=1!
+    // 1. budget=1 (completion_tokens=1022, max_tokens=1024, streamed=1023):
+    // Outlier drafted[1]=17.2 ms chooses .plain; calibrated drafted[1]=10.8 ms chooses .draft(1).
     {
         var s_bug = try RoundSession.init(std.testing.allocator, .{
             .arm = .greedy,
@@ -665,8 +739,8 @@ test "qwen4_hint8: spec_session exact replay of r6 p21 round 336 and p14 round 2
         try std.testing.expectEqual(@as(u32, 1), p_ok.accept_cap);
     }
 
-    // 2. p14 round 235: strong suffix (>=16) with 15 copy drafts available at p14's ~0.84 acceptance rate.
-    // On mlx-serve's real r6 ladder -> chooses .copy(15); on buggy r6 greedy-overlapped ladder -> chooses .draft!
+    // 2. Strong suffix (>=16) with 15 copy drafts available:
+    // Calibrated ladder chooses .copy(15); outlier ladder chooses .draft.
     {
         var ctl_mlx: rounds.Controller = .{ .ladder = mlx_l, .acc = .{ .prior = rounds.Acceptance.GREEDY } };
         var ctl_bug: rounds.Controller = .{ .ladder = buggy_l, .acc = .{ .prior = rounds.Acceptance.GREEDY } };

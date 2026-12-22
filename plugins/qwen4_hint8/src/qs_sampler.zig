@@ -6,7 +6,7 @@
 //! (ascending `token_id`) and exact `f64` softmax reductions.
 
 const std = @import("std");
-const abi = @import("qs_engine_abi.zig");
+const abi = @import("qs_engine_abi");
 
 const Allocator = std.mem.Allocator;
 
@@ -306,33 +306,39 @@ fn buildDistribution(
     var max_scaled: f32 = -std.math.inf(f32);
     var max_tok: u32 = 0;
     var any_finite = false;
+    var any_pos_inf = false;
     for (logits, 0..) |v, i| {
-        if (std.math.isNan(v) or !std.math.isFinite(v)) continue;
+        if (std.math.isNan(v)) continue;
+        if (std.math.isPositiveInf(v)) {
+            if (!any_pos_inf) {
+                any_pos_inf = true;
+                max_tok = @intCast(i);
+            }
+            continue;
+        }
+        if (!std.math.isFinite(v)) continue;
         const sv = v * inv_temp;
+        if (!std.math.isFinite(sv)) continue;
         if (!any_finite or sv > max_scaled) {
             max_scaled = sv;
             max_tok = @intCast(i);
             any_finite = true;
         }
     }
-    if (!any_finite) {
-        try scratch.candidates.append(gpa, .{ .token = 0, .val = 0.0 });
+    if (any_pos_inf) {
+        try scratch.candidates.append(gpa, .{ .token = max_tok, .val = std.math.inf(f32) });
         try scratch.probs.append(gpa, 1.0);
         return 1;
     }
+    if (!any_finite) return error.NonFiniteLogits;
 
-    if (s.min_p >= 1.0 or s.top_k == 1) {
+    if (s.top_k == 1) {
         try scratch.candidates.append(gpa, .{ .token = max_tok, .val = max_scaled });
         try scratch.probs.append(gpa, 1.0);
         return 1;
     }
 
-    const has_min_p = s.min_p > 0.0 and s.min_p < 1.0;
-    const min_p_thresh: f32 = if (has_min_p)
-        max_scaled + @as(f32, @floatCast(@log(@as(f64, s.min_p))))
-    else
-        -std.math.inf(f32);
-
+    // 1. Apply top-k ONLY while ranking candidates (exact `mlx-serve` order: top-k -> top-p -> min_p).
     const use_top_k = s.top_k > 0 and s.top_k < logits.len;
     if (use_top_k and s.top_k <= 256) {
         const k: usize = @intCast(s.top_k);
@@ -340,7 +346,7 @@ fn buildDistribution(
         for (logits, 0..) |v, i| {
             if (std.math.isNan(v) or !std.math.isFinite(v)) continue;
             const sv = v * inv_temp;
-            if (has_min_p and sv < min_p_thresh) continue;
+            if (!std.math.isFinite(sv)) continue;
             const cand: Candidate = .{ .token = @intCast(i), .val = sv };
             const items = scratch.candidates.items;
             if (items.len == k and !candidateDesc({}, cand, items[k - 1])) continue;
@@ -358,7 +364,7 @@ fn buildDistribution(
         for (logits, 0..) |v, i| {
             if (std.math.isNan(v) or !std.math.isFinite(v)) continue;
             const sv = v * inv_temp;
-            if (has_min_p and sv < min_p_thresh) continue;
+            if (!std.math.isFinite(sv)) continue;
             if (!use_top_k and (sv - max_scaled) < -80.0) continue;
             try scratch.candidates.append(gpa, .{ .token = @intCast(i), .val = sv });
         }
@@ -385,19 +391,30 @@ fn buildDistribution(
         sum += w;
     }
 
+    // 2. Apply top-p (nucleus) on the top-k ranked set using an exclusive cumulative scan
+    //    matching `mlx-serve` (`limit = @max(top_p, floatMin(f32))`, so `top_p == 0` is greedy rank 0).
     var keep: usize = m;
-    if (s.top_p > 0.0 and s.top_p < 1.0 and sum > 0.0) {
-        var cum: f64 = 0.0;
-        const limit: f64 = s.top_p;
+    if (s.top_p < 1.0 and sum > 0.0) {
+        const limit: f64 = @max(s.top_p, std.math.floatMin(f32));
+        var cum_before: f64 = 0.0;
         keep = 0;
-        for (scratch.probs.items) |w| {
-            cum += w / sum;
+        for (scratch.probs.items, 0..) |w, idx| {
+            if (idx > 0 and cum_before >= limit) break;
             keep += 1;
-            if (cum >= limit) break;
+            cum_before += w / sum;
         }
         if (keep == 0) keep = 1;
         scratch.candidates.shrinkRetainingCapacity(keep);
         scratch.probs.shrinkRetainingCapacity(keep);
+    }
+
+    // 3. Apply min_p AFTER top-p (since `probs[0] == 1.0`, `w_i >= min_p` <=> `p_i >= min_p * p_max`).
+    if (s.min_p > 0.0) {
+        const thresh: f64 = @as(f64, s.min_p);
+        var min_keep: usize = 1;
+        while (min_keep < scratch.probs.items.len and scratch.probs.items[min_keep] >= thresh) : (min_keep += 1) {}
+        scratch.candidates.shrinkRetainingCapacity(min_keep);
+        scratch.probs.shrinkRetainingCapacity(min_keep);
     }
 
     var norm_sum: f64 = 0.0;
@@ -430,15 +447,18 @@ pub fn sample(
         const inv_temp: f32 = 1.0 / s.temperature;
         var max_v: f32 = -std.math.inf(f32);
         var any_finite = false;
-        for (logits) |v| {
-            if (std.math.isNan(v) or !std.math.isFinite(v)) continue;
+        for (logits, 0..) |v, i| {
+            if (std.math.isNan(v)) continue;
+            if (std.math.isPositiveInf(v)) return @intCast(i);
+            if (!std.math.isFinite(v)) continue;
             const sv = v * inv_temp;
+            if (!std.math.isFinite(sv)) continue;
             if (!any_finite or sv > max_v) {
                 max_v = sv;
                 any_finite = true;
             }
         }
-        if (!any_finite) return 0;
+        if (!any_finite) return error.NonFiniteLogits;
         var sum: f64 = 0.0;
         for (logits) |v| {
             if (std.math.isNan(v) or !std.math.isFinite(v)) continue;
@@ -524,7 +544,7 @@ pub fn verifySpeculative(
         if (shaped) applyPenaltiesAndBias(row, s, &round_hist);
 
         const draft_tok = draft_tokens[i];
-        if (s.temperature <= 0.0) {
+        if (s.temperature < 0.01 or s.top_k == 1) {
             const target_tok = argmaxDeterministic(row);
             if (target_tok == draft_tok) {
                 out_tokens[i] = draft_tok;
@@ -543,11 +563,15 @@ pub fn verifySpeculative(
                     break;
                 }
             }
-            const q_row_opt: ?[]const f32 = if (draft_prob_rows) |rows| (if (i < rows.len) rows[i] else null) else null;
-            const q_raw: f64 = if (q_row_opt) |qr|
-                (if (draft_tok < qr.len and qr[draft_tok] > 0.0 and std.math.isFinite(qr[draft_tok])) @as(f64, qr[draft_tok]) else 1.0)
+            const raw_q_row: ?[]const f32 = if (draft_prob_rows) |rows| (if (i < rows.len) rows[i] else null) else null;
+            // If `q(draft)` is missing, <= 0, or non-finite, degrade the whole row to a point mass
+            // so both the acceptance test and the residual use the exact same rule (rejected draft
+            // can never be redrawn from the residual).
+            const valid_q_row: ?[]const f32 = if (raw_q_row) |qr|
+                (if (draft_tok < qr.len and qr[draft_tok] > 0.0 and std.math.isFinite(qr[draft_tok])) qr else null)
             else
-                1.0;
+                null;
+            const q_raw: f64 = if (valid_q_row) |qr| @as(f64, qr[draft_tok]) else 1.0;
 
             const accept_prob = @min(1.0, p_draft / @max(q_raw, 1e-12));
             const u = rng.nextUniformF64();
@@ -558,10 +582,10 @@ pub fn verifySpeculative(
             } else {
                 var res_sum: f64 = 0.0;
                 for (scratch.candidates.items, scratch.probs.items) |cand, *p| {
-                    const q_c: f64 = if (q_row_opt) |qr|
+                    const q_c: f64 = if (valid_q_row) |qr|
                         (if (cand.token < qr.len and qr[cand.token] > 0.0 and std.math.isFinite(qr[cand.token])) @as(f64, qr[cand.token]) else 0.0)
                     else
-                        (if (cand.token == draft_tok) q_raw else 0.0);
+                        (if (cand.token == draft_tok) 1.0 else 0.0);
                     p.* = @max(0.0, p.* - q_c);
                     res_sum += p.*;
                 }
@@ -589,4 +613,205 @@ pub fn verifySpeculative(
     const bonus_tok = try sample(gpa, bonus_row, s, rng, scratch);
     out_tokens[k] = bonus_tok;
     return .{ .accepted = k, .emitted = k + 1 };
+}
+
+// ── Unit Tests (Philox KAT, Filter Ordering, Logprobs, Penalties, Verify) ────
+
+test "qs_sampler: Philox4x32-10 matches Random123 KAT vectors" {
+    const testing = std.testing;
+    const z = Philox4x32.block(.{ 0, 0, 0, 0 }, .{ 0, 0 });
+    try testing.expectEqualSlices(u32, &.{ 0x6627e8d5, 0xe169c58d, 0xbc57ac4c, 0x9b00dbd8 }, &z);
+
+    const m = Philox4x32.block(
+        .{ 0xffff_ffff, 0xffff_ffff, 0xffff_ffff, 0xffff_ffff },
+        .{ 0xffff_ffff, 0xffff_ffff },
+    );
+    try testing.expectEqualSlices(u32, &.{ 0x408f276d, 0x41c83b0e, 0xa20bc7c6, 0x6d5451fd }, &m);
+}
+
+test "qs_sampler (B3/N7): top_p = 0 is greedy rank 0, never full-vocab sampling" {
+    const testing = std.testing;
+    const logits = [_]f32{ 1.0, 2.5, 2.0, 1.5 };
+    var scratch: SamplerScratch = .{};
+    defer scratch.deinit(testing.allocator);
+    var rng = Philox4x32.init(12345);
+
+    const s: abi.Sampling = .{ .temperature = 0.7, .top_p = 0.0 };
+    const m = try buildDistribution(testing.allocator, &logits, s, &scratch);
+    try testing.expectEqual(@as(usize, 1), m);
+    try testing.expectEqual(@as(u32, 1), scratch.candidates.items[0].token);
+    try testing.expectApproxEqAbs(@as(f64, 1.0), scratch.probs.items[0], 1e-12);
+
+    for (0..50) |_| {
+        const tok = try sample(testing.allocator, &logits, s, &rng, &scratch);
+        try testing.expectEqual(@as(u32, 1), tok);
+    }
+}
+
+test "qs_sampler (N7): top_p runs before min_p (matches mlx-serve)" {
+    const testing = std.testing;
+    // Probabilities after temperature=1: [0.45, 0.40, 0.10, 0.05]
+    // top_p = 0.88 (exclusive scan: [0, 0.45, 0.85, 0.95] -> keeps {0, 1, 2})
+    // min_p = 0.15 (0.15 * 0.45 = 0.0675 -> all three {0, 1, 2} survive)
+    // Renormalized: [0.45/0.95, 0.40/0.95, 0.10/0.95] = [0.473684, 0.421053, 0.105263]
+    const logits = [_]f32{ @log(@as(f32, 0.45)), @log(@as(f32, 0.40)), @log(@as(f32, 0.10)), @log(@as(f32, 0.05)) };
+    var scratch: SamplerScratch = .{};
+    defer scratch.deinit(testing.allocator);
+
+    const s: abi.Sampling = .{ .temperature = 1.0, .top_p = 0.88, .min_p = 0.15 };
+    const m = try buildDistribution(testing.allocator, &logits, s, &scratch);
+    try testing.expectEqual(@as(usize, 3), m);
+    try testing.expectEqual(@as(u32, 0), scratch.candidates.items[0].token);
+    try testing.expectEqual(@as(u32, 1), scratch.candidates.items[1].token);
+    try testing.expectEqual(@as(u32, 2), scratch.candidates.items[2].token);
+    try testing.expectApproxEqAbs(@as(f64, 0.45 / 0.95), scratch.probs.items[0], 1e-5);
+    try testing.expectApproxEqAbs(@as(f64, 0.40 / 0.95), scratch.probs.items[1], 1e-5);
+    try testing.expectApproxEqAbs(@as(f64, 0.10 / 0.95), scratch.probs.items[2], 1e-5);
+}
+
+test "qs_sampler (N7): verifySpeculative with invalid q(draft)=0 never redraws rejected draft" {
+    const testing = std.testing;
+    const base_r0 = [_]f32{ @log(@as(f32, 0.40)), @log(@as(f32, 0.35)), @log(@as(f32, 0.25)) };
+    const base_r1 = [_]f32{ 1.0, 2.0, 3.0 };
+    const q0_zero = [_]f32{ 0.0, 0.5, 0.5 }; // q(draft=0) == 0.0 (invalid / underflowed)
+    const q_rows = [_][]const f32{&q0_zero};
+
+    const hist: TokenHistory = .{};
+    var scratch: SamplerScratch = .{};
+    defer scratch.deinit(testing.allocator);
+    var rng = Philox4x32.init(2026);
+
+    var accepts: usize = 0;
+    var rejects: usize = 0;
+    for (0..2000) |_| {
+        var r0 = base_r0;
+        var r1 = base_r1;
+        const rows = [_][]f32{ &r0, &r1 };
+        var out: [2]u32 = undefined;
+        const res = try verifySpeculative(
+            testing.allocator,
+            &.{0},
+            &q_rows,
+            &rows,
+            .{ .temperature = 1.0 },
+            &hist,
+            &rng,
+            &scratch,
+            &out,
+        );
+        if (res.accepted == 1) {
+            accepts += 1;
+            try testing.expectEqual(@as(u32, 0), out[0]);
+        } else {
+            rejects += 1;
+            // Rejected draft token 0 MUST NEVER be redrawn from the residual!
+            try testing.expect(out[0] != 0);
+        }
+    }
+    try testing.expect(accepts > 600 and accepts < 1000); // ~0.40 * 2000 = 800
+    try testing.expect(rejects > 1000);
+}
+
+test "qs_sampler: all-NaN logits fail closed with NonFiniteLogits" {
+    const testing = std.testing;
+    const nan_logits = [_]f32{ std.math.nan(f32), std.math.nan(f32) };
+    var scratch: SamplerScratch = .{};
+    defer scratch.deinit(testing.allocator);
+    var rng = Philox4x32.init(1);
+
+    try testing.expectError(error.NonFiniteLogits, sample(testing.allocator, &nan_logits, .{ .temperature = 1.0 }, &rng, &scratch));
+    try testing.expectError(error.NonFiniteLogits, sample(testing.allocator, &nan_logits, .{ .temperature = 1.0, .top_k = 2 }, &rng, &scratch));
+}
+
+test "qs_sampler: penalties, logit_bias, and computeLogprob exact math + tie-break" {
+    const testing = std.testing;
+    var hist: TokenHistory = .{};
+    defer hist.deinit(testing.allocator);
+    try hist.record(testing.allocator, 0);
+    try hist.record(testing.allocator, 0);
+    try hist.record(testing.allocator, 1);
+
+    const biases = [_]abi.Bias{.{ .token = 2, .bias = 1.5 }};
+    const s: abi.Sampling = .{
+        .repeat_penalty = 2.0,
+        .presence_penalty = 0.5,
+        .frequency_penalty = 0.25,
+        .logit_bias = abi.span(abi.Bias, &biases),
+    };
+    var logits = [_]f32{ 4.0, -2.0, 1.0, 0.0 };
+    applyPenaltiesAndBias(&logits, s, &hist);
+    // tok 0 (count=2, >0): 4/2 - (0.5 + 0.25*2) = 2.0 - 1.0 = 1.0
+    try testing.expectApproxEqAbs(@as(f32, 1.0), logits[0], 1e-6);
+    // tok 1 (count=1, <=0): -2*2 - (0.5 + 0.25*1) = -4.0 - 0.75 = -4.75
+    try testing.expectApproxEqAbs(@as(f32, -4.75), logits[1], 1e-6);
+    // tok 2 (bias +1.5): 1.0 + 1.5 = 2.5
+    try testing.expectApproxEqAbs(@as(f32, 2.5), logits[2], 1e-6);
+
+    // computeLogprob with tie-break (ascending token id)
+    const raw = [_]f32{ 2.0, 2.0, 0.0 };
+    var top_buf: [2]abi.Bias = undefined;
+    const lp = computeLogprob(&raw, 1, &top_buf);
+    const expected_lse: f32 = 2.0 + @as(f32, @floatCast(@log(2.0 + @exp(-2.0))));
+    try testing.expectApproxEqAbs(2.0 - expected_lse, lp.logprob, 1e-5);
+    const top = abi.items(abi.Bias, lp.top);
+    try testing.expectEqual(@as(usize, 2), top.len);
+    try testing.expectEqual(@as(u32, 0), top[0].token);
+    try testing.expectEqual(@as(u32, 1), top[1].token);
+}
+
+test "qs_sampler: verifySpeculative empirical distribution matches target p (point-mass and full q)" {
+    const testing = std.testing;
+    const target_p = [_]f64{ 0.15, 0.55, 0.30 };
+    const base_r0 = [_]f32{ @log(@as(f32, 0.15)), @log(@as(f32, 0.55)), @log(@as(f32, 0.30)) };
+    const base_r1 = [_]f32{ 0.0, 1.0, 0.0 };
+    const hist: TokenHistory = .{};
+    var scratch: SamplerScratch = .{};
+    defer scratch.deinit(testing.allocator);
+
+    // Case 1: point-mass draft (token 0, p=0.15 -> mostly rejects, residual covers {1,2}).
+    {
+        var rng = Philox4x32.init(777);
+        var counts = [_]f64{ 0, 0, 0 };
+        const n_trials: usize = 6000;
+        for (0..n_trials) |_| {
+            var r0 = base_r0;
+            var r1 = base_r1;
+            const rows = [_][]f32{ &r0, &r1 };
+            var out: [2]u32 = undefined;
+            _ = try verifySpeculative(testing.allocator, &.{0}, null, &rows, .{ .temperature = 1.0 }, &hist, &rng, &scratch, &out);
+            counts[out[0]] += 1.0;
+        }
+        var chi2: f64 = 0.0;
+        for (0..3) |i| {
+            const exp_c = target_p[i] * @as(f64, @floatFromInt(n_trials));
+            chi2 += (counts[i] - exp_c) * (counts[i] - exp_c) / exp_c;
+        }
+        try testing.expect(chi2 < 18.0); // df=2, p < 1e-4 threshold is 18.42
+    }
+
+    // Case 2: full drafter distribution q = [0.70, 0.20, 0.10] (strongly mismatched with p -> high rejection).
+    {
+        const q_dist = [_]f32{ 0.70, 0.20, 0.10 };
+        const q_rows = [_][]const f32{&q_dist};
+        var rng = Philox4x32.init(888);
+        var draft_rng = Philox4x32.init(999);
+        var counts = [_]f64{ 0, 0, 0 };
+        const n_trials: usize = 6000;
+        for (0..n_trials) |_| {
+            const u = draft_rng.nextUniformF64();
+            const d_tok: u32 = if (u < 0.70) 0 else if (u < 0.90) 1 else 2;
+            var r0 = base_r0;
+            var r1 = base_r1;
+            const rows = [_][]f32{ &r0, &r1 };
+            var out: [2]u32 = undefined;
+            _ = try verifySpeculative(testing.allocator, &.{d_tok}, &q_rows, &rows, .{ .temperature = 1.0 }, &hist, &rng, &scratch, &out);
+            counts[out[0]] += 1.0;
+        }
+        var chi2: f64 = 0.0;
+        for (0..3) |i| {
+            const exp_c = target_p[i] * @as(f64, @floatFromInt(n_trials));
+            chi2 += (counts[i] - exp_c) * (counts[i] - exp_c) / exp_c;
+        }
+        try testing.expect(chi2 < 18.0);
+    }
 }

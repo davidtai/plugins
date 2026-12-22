@@ -5,9 +5,7 @@ sections:
     backend: metal
     os: macos
     arch: arm64
-    gpu_family: apple10
-    chip: Apple M5
-    resolution: "3fb91ff59de499b82dab696fdad47fb42a4bd7d7955415c8b7dddca0d8c28d35"
+    resolution: "d43fd6c6c8ef43cd908179f886ae4cd70da534810ea0bf244a7fa0bbbb52f995"
     packages:
       mlx_serve_spec:
         kind: libs
@@ -17,10 +15,25 @@ sections:
         commit: 7fbc9abe35457b0450fd84c66c46d2a3fc8049d1
         adapter: raw_asset
         install_path: .quickpack/libs/mlx_serve_spec
-        sha256: sha256-tree-v2:1545d2bd64a639135c2e35c5c4d5ab9dedf36ad16c7c6389e0b1d2542605ff46
+        sha256: sha256-tree-v2:c0d69a7f9546c6b536df7ecc38a002a8900a8b02539acd4a30c9295060262df3
         source_sha256: sha256-tree-v2:994bd7f2faa9d8f26b4f152250df91ff594506704055366586935d5b0719218c
-        prepared_sha256: sha256-tree-v2:1545d2bd64a639135c2e35c5c4d5ab9dedf36ad16c7c6389e0b1d2542605ff46
+        prepared_sha256: sha256-tree-v2:c0d69a7f9546c6b536df7ecc38a002a8900a8b02539acd4a30c9295060262df3
         edges:
           - from: root:qwen4_hint8
             want: rev:7fbc9abe35457b0450fd84c66c46d2a3fc8049d1
-            request_sha256: 7f626d9b991b1db486122893447e2147e58f6554746a81de472c9deedd0986b7
+            request_sha256: ca4ee78822005ac64cfe373de09596b3ab402a867eaae8a069de8aea0aaba05e
+      quicksilver_engine_abi:
+        kind: libs
+        source: github
+        resolved: git+https://github.com/quicksilver-ai/quicksilver.git
+        base_identity_sha256: qpk-base-inputs-v1:8e07e4f2a0d78f10be7967ca7a2ca257cc26aeb2df218d199742a7272b0112a3
+        commit: acfbc3a756e14ab9bcd6acda5026bb3ee48b6fc9
+        adapter: raw_asset
+        install_path: .quickpack/libs/quicksilver_engine_abi
+        sha256: sha256-tree-v2:352743e6e3bf61b7e9c1fb50481a7d4ca11673eb2373208d2db2a61a099310e4
+        source_sha256: sha256-tree-v2:5ce637890660ce508a5c7596fe78f756ca68853f6720e8e44b2fbc6b6ac0df7c
+        prepared_sha256: sha256-tree-v2:352743e6e3bf61b7e9c1fb50481a7d4ca11673eb2373208d2db2a61a099310e4
+        edges:
+          - from: root:qwen4_hint8
+            want: rev:acfbc3a756e14ab9bcd6acda5026bb3ee48b6fc9
+            request_sha256: e4749e04eca783ec070e7a3db2e30164a534f9610c30546aefbc4773e71ec4db

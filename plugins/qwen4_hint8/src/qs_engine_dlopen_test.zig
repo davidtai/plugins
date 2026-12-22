@@ -10,13 +10,16 @@
 
 const std = @import("std");
 const opts = @import("qs_dlopen_test_opts");
-const qe = @import("qs_engine_abi.zig");
+const qe = @import("qs_engine_abi");
 const sampler = @import("qs_sampler.zig");
 
 const testing = std.testing;
 
 fn noopLog(_: *anyopaque, _: u8, _: qe.Str) callconv(.c) void {}
 fn noopWake(_: *anyopaque) callconv(.c) void {}
+fn noopEvent(_: *anyopaque, _: u64, _: *const qe.Event) callconv(.c) qe.Action {
+    return .go;
+}
 
 const qwen4_hint4l_cfg =
     \\{"model_type":"qwen4_moe","text_config":{"vocab_size":248320,"hidden_size":2048,"num_hidden_layers":40,
@@ -45,9 +48,9 @@ test "qs_engine_v1: dlopen zero-MLX dylib, ABI layout, probe, context_for, and f
     const qs_tbl = lib.lookup(*const qe.Engine, qe.qs_entry_symbol) orelse return error.MissingQsSymbol;
     const ms_tbl = lib.lookup(*const qe.Engine, qe.entry_symbol) orelse return error.MissingMlxServeSymbol;
 
-    try testing.expectEqual(@as(u32, 168), qs_tbl.size);
+    try testing.expectEqual(@as(u32, @sizeOf(qe.Engine)), qs_tbl.size);
     try testing.expectEqual(@as(u32, qe.version), qs_tbl.version);
-    try testing.expectEqual(@as(u32, 168), ms_tbl.size);
+    try testing.expectEqual(@as(u32, @sizeOf(qe.Engine)), ms_tbl.size);
     try testing.expectEqual(@as(u32, qe.version), ms_tbl.version);
     try testing.expect(qs_tbl.step == null); // Threading.own_thread
     try testing.expect(qs_tbl.contextFor() != null);
@@ -163,6 +166,26 @@ test "qs_engine_v1: dlopen zero-MLX dylib, ABI layout, probe, context_for, and f
     const ref_g = qe.refusal(declared_caps, qe.needs(&req_grammar)).?;
     try testing.expectEqual(qe.Verdict.Code.unsupported, ref_g.code);
     try testing.expectEqualStrings("Caps.grammar is not declared by this engine for this model", qe.items(u8, ref_g.why));
+
+    // 5. Real dylib C-ABI `submit` refuses invalid Sampling parameters (B3).
+    var dummy_eng: u64 = 0;
+    const dummy_sink: qe.Sink = .{ .ctx = &host_dummy, .event = noopEvent };
+    const bad_samplings = [_]qe.Sampling{
+        .{ .temperature = 0.7, .top_p = 0.0 },
+        .{ .temperature = -1.0 },
+        .{ .min_p = 2.0 },
+        .{ .repeat_penalty = 0.0 },
+        .{ .logit_bias = .{ .ptr = null, .len = 1 } },
+    };
+    for (bad_samplings, 1..) |s, idx| {
+        const bad_req: qe.Request = .{
+            .prompt = qe.span(u32, &prompt),
+            .max_tokens = 4,
+            .sampling = s,
+        };
+        const sv = qs_tbl.submit(@ptrCast(&dummy_eng), idx, &bad_req, dummy_sink);
+        try testing.expectEqual(qe.Verdict.Code.unsupported, sv.code);
+    }
 }
 
 test "qs_sampler: deterministic greedy argmax and speculative verification (point-mass and full draft_probs)" {

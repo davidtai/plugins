@@ -1375,6 +1375,19 @@ pub fn draftActive(mp: *anyopaque) callconv(.c) bool {
     return (sv.loaded.mtp != null and mtp_mod.configuredDraftDepth() > 0) or sv.loaded.dflash2 != null;
 }
 
+var round_trace_state: std.atomic.Value(u8) = .init(0);
+
+fn roundTraceEnabledCached() bool {
+    const cur = round_trace_state.load(.monotonic);
+    if (cur != 0) return cur == 2;
+    const on = if (std.c.getenv("QS_ROUND_TRACE")) |rt| blk: {
+        const s_rt = std.mem.span(rt);
+        break :blk s_rt.len > 0 and s_rt[0] == '1';
+    } else false;
+    round_trace_state.store(if (on) 2 else 1, .monotonic);
+    return on;
+}
+
 pub fn draftStep(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv(.c) abi.Verdict {
     const sv = servedOf(mp);
     mtp_mod.clearBatchDf2OverlapForModel(@intFromPtr(&sv.loaded));
@@ -1408,18 +1421,15 @@ pub fn draftStep(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) ca
         if (sv.zero_mlx) freeInternalForwardOut(out, f_eff.capture_layers.len);
         return abi.Verdict.named(.failed, @errorName(e));
     };
-    if (std.c.getenv("QS_ROUND_TRACE")) |rt| {
-        const s_rt = std.mem.span(rt);
-        if (s_rt.len > 0 and s_rt[0] == '1') {
-            const p0: u64 = if (f_eff.positions.len > 0) f_eff.positions.slice()[0] else 0;
-            const copy_len: usize = if (f_eff.size >= @offsetOf(abi.Forward, "draft_ids") + @sizeOf(abi.Span(u32)))
-                f_eff.draft_ids.len
-            else
-                0;
-            log.info("[round_trace] p0={d} copy={d} cap={d} rows={d} acc={d} next={d}\n", .{
-                p0, copy_len, f_eff.accept_cap, out.round.rows, out.round.accepted, out.round.next_token,
-            });
-        }
+    if (roundTraceEnabledCached()) {
+        const p0: u64 = if (f_eff.positions.len > 0) f_eff.positions.slice()[0] else 0;
+        const copy_len: usize = if (f_eff.size >= @offsetOf(abi.Forward, "draft_ids") + @sizeOf(abi.Span(u32)))
+            f_eff.draft_ids.len
+        else
+            0;
+        log.info("[round_trace] p0={d} copy={d} cap={d} rows={d} acc={d} next={d}\n", .{
+            p0, copy_len, f_eff.accept_cap, out.round.rows, out.round.accepted, out.round.next_token,
+        });
     }
     if (sv.zero_mlx) {
         truncateNativeCacheToRoundPos(sv, slot_id, out.round.position);
