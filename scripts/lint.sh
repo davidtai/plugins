@@ -172,6 +172,27 @@ for f in tracked:
     bad += found
 for f in sorted(DECLS_DEBT - set(tracked)):
     bad.append(f"{f}: in lint.sh's DECLS_DEBT but not in the repository: take it off the list")
+# Single-owner SlotBinding location fence: plugins must use core SlotBinding methods
+# (fromTensor, resolvePatch, relocate, toPatch), never write location fields directly outside tests.
+BINDING_LOC_WRITE = re.compile(
+    r"\.(?:bind_buf|offset_or_len|host_lo|host_hi|span_back|span_len)\s*(?:[+\-*/%&|^|]?=)(?!=)"
+    r"|\.kind\s*=\s*\.(?:buffer|patch_tensor)\b"
+)
+for f in tracked:
+    if not (f.startswith("plugins/") and f.endswith(".zig")):
+        continue
+    if f.endswith("_test.zig") or "/fixtures/" in f:
+        continue
+    depth, in_test = 0, False
+    for n, line in enumerate((root / f).read_text(errors="replace").split("\n"), 1):
+        c = "" if line.lstrip().startswith("\\\\") else code(line)
+        if depth == 0 and re.match(r"\s*test\b", c):
+            in_test = True
+        if not in_test and BINDING_LOC_WRITE.search(c):
+            bad.append(f"{f}:{n}: direct write to SlotBinding location field outside tests: use core SlotBinding methods")
+        depth += c.count("{") - c.count("}")
+        if depth <= 0:
+            depth, in_test = 0, False
 if bad:
     print("\n".join(bad), file=sys.stderr); sys.exit(1)
 print("lint: ok")

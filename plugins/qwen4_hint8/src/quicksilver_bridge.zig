@@ -295,7 +295,8 @@ fn pinPersistentArrayInner(arr: raw_mlx.mlx_array, commit_now: bool) ?qs.buffer.
     const ptr = mlxDataPtr(arr, dt_raw) orelse return null;
     const nb = raw_mlx.mlx_array_size(arr) * dt.byteSize();
     if (nb == 0) return null;
-    const bounds = qs.buffer.WrapCache.computePageBounds(@intFromPtr(ptr), nb);
+    const page = ctx.dev.pageSize() catch return null;
+    const bounds = qs.buffer.computePageBoundsWithPage(@intFromPtr(ptr), nb, page) orelse return null;
     const key: qs.buffer.WrapKey = .{ .page_base = bounds.base, .page_len = bounds.len };
 
     _ = std.c.pthread_mutex_lock(&g_pin_mu);
@@ -378,7 +379,8 @@ pub fn pinArraySpan(arr: raw_mlx.mlx_array, slot_rec: *PinnedRange) bool {
     const ptr = mlxDataPtr(arr, dt_raw) orelse return false;
     const span_b = computeArraySpanBytes(arr, dt) orelse return false;
     if (span_b == 0) return false;
-    const bounds = qs.buffer.WrapCache.computePageBounds(@intFromPtr(ptr), span_b);
+    const page = ctx.dev.pageSize() catch return false;
+    const bounds = qs.buffer.computePageBoundsWithPage(@intFromPtr(ptr), span_b, page) orelse return false;
     if (slot_rec.page_base == bounds.base and slot_rec.page_len == bounds.len) return false;
 
     if (slot_rec.page_len > 0) unpinArraySpan(slot_rec);
@@ -447,7 +449,9 @@ pub fn unpinPersistentArray(arr: raw_mlx.mlx_array) void {
     const ptr = mlxDataPtr(arr, dt_raw) orelse return;
     const nb = raw_mlx.mlx_array_size(arr) * dt.byteSize();
     if (nb == 0) return;
-    const bounds = qs.buffer.WrapCache.computePageBounds(@intFromPtr(ptr), nb);
+    const ctx = getContext() catch return;
+    const page = ctx.dev.pageSize() catch return;
+    const bounds = qs.buffer.computePageBoundsWithPage(@intFromPtr(ptr), nb, page) orelse return;
     const key: qs.buffer.WrapKey = .{ .page_base = bounds.base, .page_len = bounds.len };
 
     _ = std.c.pthread_mutex_lock(&g_pin_mu);
@@ -475,7 +479,8 @@ const KernelMeta = struct {
     header: []u8,
     ensure_row_contiguous: bool,
     atomic_outputs: bool,
-    declared_write_inputs: ?u32 = null,
+    declared_write_inputs: u32 = 0,
+    applied: bool = false,
 
     fn deinit(self: *KernelMeta, a: Allocator) void {
         a.free(self.name);
@@ -648,12 +653,16 @@ pub fn recordKernelNew(
     };
 }
 
-pub fn recordKernelWriteMask(handle: raw_mlx.mlx_fast_metal_kernel, write_in_mask: u32) void {
+pub fn recordKernelWriteMask(handle: raw_mlx.mlx_fast_metal_kernel, write_in_mask: u32) ext.Error!void {
     const key = @intFromPtr(handle.ctx orelse return);
+    const norm: u32 = if (write_in_mask == 0xFFFF_FFFF) 0 else write_in_mask;
     _ = std.c.pthread_mutex_lock(&g_meta_mu);
     defer _ = std.c.pthread_mutex_unlock(&g_meta_mu);
     if (g_kernels.getPtr(key)) |km| {
-        km.declared_write_inputs = if (write_in_mask == 0xFFFF_FFFF) null else write_in_mask;
+        if (km.applied and norm != km.declared_write_inputs) {
+            return ext.Error.UnsupportedOperation;
+        }
+        km.declared_write_inputs = norm;
     }
 }
 
@@ -853,14 +862,7 @@ const TraceRec = struct {
     out_t: ext.Tensor,
 };
 
-const ArenaAlloc = struct {
-    old_off: usize,
-    size: usize,
-    first_cmd: u32 = std.math.maxInt(u32),
-    last_cmd: u32 = 0,
-    new_off: usize = 0,
-    used: bool = false,
-};
+const ArenaAlloc = ext.replay.ArenaAlloc;
 
 const Session = struct {
     ctx: *qs.Context,
@@ -1398,34 +1400,23 @@ pub const QsGraph = struct {
             ctx.commitResidency();
         }
 
-        // Select a ping-pong ring slot guaranteed disjoint from every live input pointer!
+        // Select a ping-pong ring slot via the single-owner `chooseRingSlot` (core `checkLiveQuiet`)
+        // so overlapping views, distinct handles, and external bindings are validated uniformly.
         var slot: usize = self.ring_idx;
         if (self.out_pool.len > 0) {
-            var chosen: ?usize = null;
-            for (0..OUT_POOL_RING_LEN) |attempt| {
-                const cand = (slot + attempt) % OUT_POOL_RING_LEN;
-                var collides = false;
-                outer_chk: for (self.out_pool) |ent| {
-                    const p_cand = ent.ptrs[cand];
-                    for (patch_buf[0..inputs.len]) |in_t| {
-                        if (in_t.host_ptr) |hp| {
-                            if (@intFromPtr(hp) == p_cand) {
-                                collides = true;
-                                break :outer_chk;
-                            }
-                        }
-                    }
-                }
-                if (!collides) {
-                    chosen = cand;
-                    break;
-                }
+            var ring_buf: [MAX_PATCH_TENSORS]RingSlotBinding = undefined;
+            if (self.out_pool.len > ring_buf.len) return error.BufferSlotOverflow;
+            for (self.out_pool, 0..) |*ent, ri| {
+                ring_buf[ri] = .{ .patch_id = ent.patch_id, .tensors = &ent.tensors };
             }
-            slot = chosen orelse return error.InvalidShape;
+            slot = try chooseRingSlot(
+                &self.replay,
+                slot,
+                patch_buf[0..total_patch],
+                ring_buf[0..self.out_pool.len],
+                ctx.dev.vt.kind,
+            );
             self.ring_idx = @intCast((slot + 1) % OUT_POOL_RING_LEN);
-            for (self.out_pool) |ent| {
-                patch_buf[ent.patch_id] = ent.tensors[slot];
-            }
         }
         const t2 = if (do_time) monoNs() else 0;
 
@@ -1636,6 +1627,7 @@ var g_dir_splice_misses: std.atomic.Value(u64) = .init(0);
 var g_dir_eval_ns: std.atomic.Value(u64) = .init(0);
 var g_dir_eval_cnt: std.atomic.Value(u64) = .init(0);
 var g_dir_eph_cnt: std.atomic.Value(u64) = .init(0);
+var g_dir_pool_refused: std.atomic.Value(u64) = .init(0);
 var g_dir_profiled: std.atomic.Value(u32) = .init(0);
 var g_dir_reject_logged: std.atomic.Value(u32) = .init(0);
 
@@ -1776,19 +1768,21 @@ pub const DirectSession = struct {
                         }
                         const bind_base = self.replay.bindings.items.len;
                         const cap_raw = self.cap_arena.buf.raw;
+                        const cap_ptr = self.cap_arena.buf.ptr;
+                        const tmpl_base: ext.replay.SlotBinding.Base = .{ .raw = null, .host_ptr = null, .off = 0 };
                         try self.replay.bindings.ensureUnusedCapacity(alloc, seg.bindings.len);
                         for (seg.bindings, 0..) |b_src, bi| {
                             var b = b_src;
                             const rel_a = seg.binding_alloc_rel[bi];
                             if (rel_a >= 0) {
-                                b.kind = .buffer;
-                                b.mtl_buf = cap_raw;
-                                b.offset_or_len = new_offs[@intCast(rel_a)] + b.offset_or_len;
+                                const cap_off = new_offs[@intCast(rel_a)];
+                                b.relocate(tmpl_base, .{
+                                    .raw = cap_raw,
+                                    .host_ptr = if (cap_ptr) |p| p + cap_off else null,
+                                    .off = cap_off,
+                                });
                             } else if (b.kind == .patch_tensor) {
-                                const it = in_t_buf[b.patch_id];
-                                b.kind = .buffer;
-                                b.mtl_buf = it.mtl_buf;
-                                b.offset_or_len = it.byte_offset + b.offset_or_len;
+                                try b.resolvePatch(in_t_buf[b.patch_id]);
                             } else if (b.kind == .inline_bytes) {
                                 b.bytes_pool_off += @intCast(bytes_base);
                             }
@@ -1803,7 +1797,6 @@ pub const DirectSession = struct {
 
                         const outs = try alloc.alloc(raw_mlx.mlx_array, seg.out_specs.len);
                         errdefer alloc.free(outs);
-                        const cap_ptr = self.cap_arena.buf.ptr;
                         for (seg.out_specs, 0..) |os, oi| {
                             var t: ext.Tensor = .{
                                 .mtl_buf = null,
@@ -1932,13 +1925,13 @@ pub const DirectSession = struct {
         if (can_store) {
             for (self.replay.bindings.items[bind0..bind1]) |b| {
                 if (b.kind == .buffer) {
-                    if (b.mtl_buf == cap_raw) {
+                    if (b.bind_buf == cap_raw) {
                         if (findArenaAlloc(seg_allocs, b.offset_or_len) == null) {
                             can_store = false;
                             reject_why = "bind_cap_outside";
                             break;
                         }
-                    } else if (b.mtl_buf == const_raw and b.offset_or_len < const0) {
+                    } else if (b.bind_buf == const_raw and b.offset_or_len < const0) {
                         can_store = false;
                         reject_why = "bind_const_before";
                         break;
@@ -1994,13 +1987,10 @@ pub const DirectSession = struct {
         }
 
         // Resolve all `.patch_tensor` bindings in `[bind0..bind1]` back to live `in_t_buf` tensors
-        // so THIS round executes cleanly in `executeAndMaterialize`!
+        // via core `resolvePatch` so THIS round executes cleanly in `executeAndMaterialize`!
         for (self.replay.bindings.items[bind0..bind1]) |*b| {
             if (b.kind == .patch_tensor) {
-                const it = in_t_buf[b.patch_id];
-                b.kind = .buffer;
-                b.mtl_buf = it.mtl_buf;
-                b.offset_or_len = it.byte_offset + b.offset_or_len;
+                try b.resolvePatch(in_t_buf[b.patch_id]);
             }
         }
         for (outs) |oa| {
@@ -2097,18 +2087,33 @@ pub const DirectSession = struct {
         errdefer alloc.free(bindings);
         const binding_alloc_rel = try alloc.alloc(i32, n_binds);
         errdefer alloc.free(binding_alloc_rel);
+        const cap_ptr = self.cap_arena.buf.ptr;
+        const const_ptr = self.const_arena.buf.ptr;
+        const tmpl_base: ext.replay.SlotBinding.Base = .{ .raw = null, .host_ptr = null, .off = 0 };
         for (self.replay.bindings.items[bind0..bind1], 0..) |b_src, bi| {
             var b = b_src;
             var rel_a: i32 = -1;
             if (b.kind == .buffer) {
-                if (b.mtl_buf == cap_raw) {
+                if (b.bind_buf == cap_raw) {
                     const ai = findArenaAlloc(seg_allocs, b.offset_or_len) orelse return error.InvalidShape;
                     rel_a = @intCast(ai);
-                    b.offset_or_len = b.offset_or_len - seg_allocs[ai].old_off;
-                    b.mtl_buf = null;
-                } else if (b.mtl_buf == const_raw) {
-                    b.mtl_buf = seg_const_buf.?.raw;
-                    b.offset_or_len -= const0;
+                    const old_off = seg_allocs[ai].old_off;
+                    b.relocate(.{
+                        .raw = cap_raw,
+                        .host_ptr = if (cap_ptr) |p| p + old_off else null,
+                        .off = old_off,
+                    }, tmpl_base);
+                } else if (b.bind_buf == const_raw) {
+                    const cb = seg_const_buf.?;
+                    b.relocate(.{
+                        .raw = const_raw,
+                        .host_ptr = if (const_ptr) |p| p + const0 else null,
+                        .off = const0,
+                    }, .{
+                        .raw = cb.raw,
+                        .host_ptr = cb.ptr,
+                        .off = 0,
+                    });
                 }
             } else if (b.kind == .inline_bytes) {
                 b.bytes_pool_off -= @intCast(bytes0);
@@ -2295,14 +2300,13 @@ pub const DirectSession = struct {
         tls_session = self.prev_sess;
 
         const use_conc = !serialReplayEnabled();
-        const sched = try scheduleConcurrentGraph(
-            self.replay,
+        var sched = try self.replay.scheduleConcurrentGraph(
             self.sess.arena_allocs.items,
             self.cap_arena.buf.raw,
             0,
             use_conc,
         );
-        defer alloc.free(sched.cmd_waves);
+        defer sched.deinit(self.replay.allocator);
 
         // 2. Promote large unaliased `cap_arena` outputs (>= 64 KiB) directly into `g_shared_out_pool`
         //    so GPU writes straight into resident MLX buffers (zero CPU memcpy on `B=64` Hard TUI!).
@@ -2317,6 +2321,7 @@ pub const DirectSession = struct {
         if (self.replay.cmdCount() >= 200 and out_specs.len > 0 and self.sess.arena_allocs.items.len > 0) {
             const allocs = self.sess.arena_allocs.items;
             const cap_raw = self.cap_arena.buf.raw;
+            const cap_ptr = self.cap_arena.buf.ptr;
             const alloc_patch = try alloc.alloc(u16, allocs.len);
             defer alloc.free(alloc_patch);
             @memset(alloc_patch, 0);
@@ -2330,22 +2335,17 @@ pub const DirectSession = struct {
                 }
             }
 
-            // Collect set of live input MTLBuffers referenced by this graph so we never alias an input!
-            var live_in_bufs: std.AutoHashMapUnmanaged(usize, void) = .empty;
-            defer live_in_bufs.deinit(alloc);
-            for (self.replay.bindings.items) |b| {
-                if (b.kind == .buffer) {
-                    if (b.mtl_buf) |mb| {
-                        if (mb != cap_raw and mb != self.const_arena.buf.raw) {
-                            live_in_bufs.put(alloc, @intFromPtr(mb), {}) catch {};
-                        }
-                    }
-                }
-            }
-
             const ShapeKey = struct { dtype: ext.DType, ndim: u8, shape: [ext.types.MAX_DIMS]i32 };
             var shape_ord: std.AutoHashMapUnmanaged(ShapeKey, u16) = .empty;
             defer shape_ord.deinit(alloc);
+
+            const CandOut = struct {
+                oi: usize,
+                ai: usize,
+                shared_slot: SharedOutPoolSlot,
+            };
+            var cand_outs: [MAX_PATCH_TENSORS]CandOut = undefined;
+            var n_cand: usize = 0;
 
             var new_residency = false;
             const pref_slot: usize = g_direct_ring_idx;
@@ -2355,7 +2355,7 @@ pub const DirectSession = struct {
             defer _ = std.c.pthread_mutex_unlock(&g_shared_out_pool_mu);
 
             for (out_specs, 0..) |*os, oi| {
-                if (n_pooled >= MAX_PATCH_TENSORS) break;
+                if (n_cand >= MAX_PATCH_TENSORS) break;
                 if (os.mtl_buf != cap_raw or os.patch_id != null) continue;
                 if (!os.isRowContiguous() or os.host_ptr == null) continue;
                 const nb = os.nbytes();
@@ -2443,35 +2443,45 @@ pub const DirectSession = struct {
                     break :blk_new ns;
                 };
 
-                // Pick ring slot guaranteed disjoint from all live input buffers!
-                var chosen_slot: ?usize = null;
-                for (0..OUT_POOL_RING_LEN) |attempt| {
-                    const cand = (pref_slot + attempt) % OUT_POOL_RING_LEN;
-                    const mb_u = @intFromPtr(shared_slot.tensors[cand].mtl_buf.?);
-                    if (!live_in_bufs.contains(mb_u)) {
-                        chosen_slot = cand;
-                        break;
-                    }
-                }
-                const slot = chosen_slot orelse continue;
-                const pid: u16 = @intCast(n_pooled);
-                patch_buf[pid] = shared_slot.tensors[slot];
-                out_pool_arrs[oi] = shared_slot.arrs[slot];
-                alloc_patch[ai] = pid + 1;
-                os.mtl_buf = null;
-                n_pooled += 1;
+                cand_outs[n_cand] = .{ .oi = oi, .ai = ai, .shared_slot = shared_slot };
+                n_cand += 1;
             }
             if (new_residency) self.ctx.commitResidency();
-            if (n_pooled > 0) {
-                for (self.replay.bindings.items) |*b| {
-                    if (b.kind == .buffer and b.mtl_buf == cap_raw) {
-                        const ai = findArenaAlloc(allocs, b.offset_or_len) orelse return error.InvalidShape;
-                        const tagged_pid = alloc_patch[ai];
-                        if (tagged_pid != 0) {
-                            b.kind = .patch_tensor;
-                            b.mtl_buf = null;
-                            b.patch_id = tagged_pid - 1;
-                            b.offset_or_len = b.offset_or_len - allocs[ai].old_off;
+
+            // Pick ONE ring index per round via the single-owner `chooseRingSlot` (core
+            // `checkLiveQuiet`), retrying the alternate ring index once if core refuses.
+            if (n_cand > 0) {
+                var cand_tensors: [MAX_PATCH_TENSORS][OUT_POOL_RING_LEN]ext.Tensor = undefined;
+                for (cand_outs[0..n_cand], 0..) |co, pid| {
+                    cand_tensors[pid] = co.shared_slot.tensors;
+                }
+                const chosen_slot: ?usize = chooseDirectRingSlot(
+                    self.replay,
+                    pref_slot,
+                    patch_buf[0..n_cand],
+                    cand_tensors[0..n_cand],
+                    self.ctx.dev.vt.kind,
+                    &g_dir_pool_refused,
+                );
+                if (chosen_slot) |slot| {
+                    for (cand_outs[0..n_cand], 0..) |co, pid| {
+                        out_pool_arrs[co.oi] = co.shared_slot.arrs[slot];
+                        alloc_patch[co.ai] = @intCast(pid + 1);
+                        out_specs[co.oi].mtl_buf = null;
+                    }
+                    n_pooled = n_cand;
+                    for (self.replay.bindings.items) |*b| {
+                        if (b.kind == .buffer and b.bind_buf == cap_raw) {
+                            const ai = findArenaAlloc(allocs, b.offset_or_len) orelse return error.InvalidShape;
+                            const tagged_pid = alloc_patch[ai];
+                            if (tagged_pid != 0) {
+                                const old_off = allocs[ai].old_off;
+                                b.toPatch(tagged_pid - 1, .{
+                                    .raw = cap_raw,
+                                    .host_ptr = if (cap_ptr) |p| p + old_off else null,
+                                    .off = old_off,
+                                });
+                            }
                         }
                     }
                 }
@@ -2482,8 +2492,7 @@ pub const DirectSession = struct {
         //      compact resident SLC-hot `locked_arena` (~5-45 MiB instead of 3.5 GiB cold `cap_arena`!).
         var compacted_hw: usize = 0;
         if (self.sess.arena_allocs.items.len > 0) {
-            compacted_hw = try compactGraphArena(
-                self.replay,
+            compacted_hw = try self.replay.compactGraphArena(
                 out_specs,
                 self.sess.arena_allocs.items,
                 sched.cmd_waves,
@@ -2586,10 +2595,11 @@ pub const DirectSession = struct {
                 const ev_ms = @as(f64, @floatFromInt(g_dir_eval_ns.swap(0, .monotonic))) / 1e6;
                 const ev_n = g_dir_eval_cnt.swap(0, .monotonic);
                 const eph_n = g_dir_eph_cnt.swap(0, .monotonic);
+                const pool_ref_n = g_dir_pool_refused.load(.monotonic);
                 const arena_mb = @as(f64, @floatFromInt(compacted_hw)) / (1024.0 * 1024.0);
                 raw_kit.log.info(
-                    "[qs-direct-break] per-round (cmds={d}, waves={d}, pooled={d}, arena={d:.1}MiB, splice={d}/{d}, eph={d}): sync={d:.2}ms bld={d:.2}ms (eval={d:.2}ms/{d}) sched={d:.2}ms enc={d:.2}ms wait={d:.2}ms (gpu_hw={d:.2}ms) mat={d:.2}ms ({d}t/{d:.1}MiB) tot={d:.2}ms\n",
-                    .{ self.replay.cmdCount(), sched.n_waves, n_pooled, arena_mb, sp_h, sp_h + sp_m, eph_n / 10, s_ms / 10.0, b_ms / 10.0, ev_ms / 10.0, ev_n / 10, sc_ms / 10.0, e_ms / 10.0, w_ms / 10.0, hw_ms / 10.0, m_ms / 10.0, up_n / 10, up_mb / 10.0, (s_ms + b_ms + sc_ms + e_ms + w_ms + m_ms) / 10.0 },
+                    "[qs-direct-break] per-round (cmds={d}, waves={d}, pooled={d}, pool_refused={d}, arena={d:.1}MiB, splice={d}/{d}, eph={d}): sync={d:.2}ms bld={d:.2}ms (eval={d:.2}ms/{d}) sched={d:.2}ms enc={d:.2}ms wait={d:.2}ms (gpu_hw={d:.2}ms) mat={d:.2}ms ({d}t/{d:.1}MiB) tot={d:.2}ms\n",
+                    .{ self.replay.cmdCount(), sched.n_waves, n_pooled, pool_ref_n, arena_mb, sp_h, sp_h + sp_m, eph_n / 10, s_ms / 10.0, b_ms / 10.0, ev_ms / 10.0, ev_n / 10, sc_ms / 10.0, e_ms / 10.0, w_ms / 10.0, hw_ms / 10.0, m_ms / 10.0, up_n / 10, up_mb / 10.0, (s_ms + b_ms + sc_ms + e_ms + w_ms + m_ms) / 10.0 },
                 );
             }
         }
@@ -2808,19 +2818,30 @@ pub fn compileGraph(
     // and `compactGraphArena`, so concurrent dispatches overlap on the 80-core GPU with zero
     // data races and zero arena aliasing across same-wave intermediates!
     const use_conc = !serialReplayEnabled();
-    const sched = try scheduleConcurrentGraph(&g.replay, sess.arena_allocs.items, cap_arena.buf.raw, g.in_count, use_conc);
-    defer alloc.free(sched.cmd_waves);
+    var sched = try g.replay.scheduleConcurrentGraphWithPatches(
+        sess.arena_allocs.items,
+        cap_arena.buf.raw,
+        in_specs,
+        use_conc,
+    );
+    defer sched.deinit(g.replay.allocator);
     g.use_concurrent = use_conc;
     g.n_waves = sched.n_waves;
 
     // Promote large unaliased `cap_arena` outputs (>= 16 KiB) of 1-Graph 40L (`cmds >= 200`) into
     // a shared 2-slot ping-pong resident MLX output pool BEFORE `compactGraphArena`.
-    try promotePooledOutputs(ctx, g, &g.replay, out_specs, sess.arena_allocs.items, cap_arena.buf.raw);
+    try promotePooledOutputs(ctx, g, &g.replay, out_specs, sess.arena_allocs.items, cap_arena.buf.raw, cap_arena.buf.ptr);
     const tc4 = if (logEnabled()) monoNs() else 0;
 
     // Compact dead intermediate allocations via exact wave-level liveness intervals and remap
     // every binding + out_spec from temporary `cap_arena` onto permanent `locked.arena`!
-    g.arena_hw = try compactGraphArena(&g.replay, out_specs, sess.arena_allocs.items, sched.cmd_waves, cap_arena.buf.raw, locked.arena);
+    g.arena_hw = try g.replay.compactGraphArena(
+        out_specs,
+        sess.arena_allocs.items,
+        sched.cmd_waves,
+        cap_arena.buf.raw,
+        locked.arena,
+    );
     const tc5 = if (logEnabled()) monoNs() else 0;
 
     // Pin all static buffers referenced by this ReplayGraph (arena, const_arena, model weights)
@@ -2830,7 +2851,7 @@ pub fn compileGraph(
     for (g.owned_const_bufs.items) |ob| ctx.makeBufferResident(ob.raw);
     for (g.replay.bindings.items) |b| {
         if (b.kind == .buffer) {
-            if (b.mtl_buf) |mb| ctx.makeBufferResident(mb);
+            if (b.bind_buf) |mb| ctx.makeBufferResident(mb);
         }
     }
     ctx.commitResidency();
@@ -2887,6 +2908,7 @@ fn promotePooledOutputs(
     out_specs: []ext.Tensor,
     allocs: []const ArenaAlloc,
     cap_raw: *anyopaque,
+    cap_ptr: ?[*]u8,
 ) ext.Error!void {
     const a_mem = std.heap.c_allocator;
     const out_map = a_mem.alloc(i16, out_specs.len) catch return ext.Error.OutOfMemory;
@@ -3043,14 +3065,16 @@ fn promotePooledOutputs(
 
     // Rewrite every ReplayGraph binding targeting a promoted `cap_raw` allocation to `.patch_tensor`.
     for (replay.bindings.items) |*b| {
-        if (b.kind == .buffer and b.mtl_buf == cap_raw) {
+        if (b.kind == .buffer and b.bind_buf == cap_raw) {
             const ai = findArenaAlloc(allocs, b.offset_or_len) orelse return ext.Error.InvalidShape;
             const tagged_pid = alloc_patch[ai];
             if (tagged_pid != 0) {
-                b.kind = .patch_tensor;
-                b.mtl_buf = null;
-                b.patch_id = tagged_pid - 1;
-                b.offset_or_len = b.offset_or_len - allocs[ai].old_off;
+                const old_off = allocs[ai].old_off;
+                b.toPatch(tagged_pid - 1, .{
+                    .raw = cap_raw,
+                    .host_ptr = if (cap_ptr) |p| p + old_off else null,
+                    .off = old_off,
+                });
             }
         }
     }
@@ -3059,257 +3083,142 @@ fn promotePooledOutputs(
     _ = ctx;
 }
 
-const ScheduleResult = struct {
-    cmd_waves: []u32,
-    n_waves: u32,
+pub const TestArenaAlloc = ArenaAlloc;
+const ScheduleResult = ext.replay.ScheduleResult;
+const findArenaAlloc = ext.replay.findArenaAlloc;
+
+/// Descriptor for one ring-buffered output slot evaluated by `chooseRingSlot`.
+pub const RingSlotBinding = struct {
+    patch_id: usize,
+    tensors: *const [OUT_POOL_RING_LEN]ext.Tensor,
 };
 
-/// Optimal BFS level-order concurrent scheduler with exact RAW/WAW/WAR dependency barriers.
-/// - `cap_arena` allocations and dynamic `.patch_tensor` inputs use recorded read (`!b.is_write`)
-///   vs write (`b.is_write`) edges derived from `ext.custom_kernel.effectiveWriteInMask` / op binding
-///   read-write contracts (preserving in-place mutations like `gdnVerifyTreeBatchLazyCommitInplace`,
-///   trunk/df2 pool imports, and `df2_kv` ring writes with exact RAW/WAW/WAR barriers).
-/// - Static model weights / `const_arena` / `inline_bytes` are immutable read-only (zero barriers!).
-/// Returns `cmd_waves[ci]` (strictly ordered barrier wave per command) for hazard-free arena compaction.
-fn scheduleConcurrentGraph(
+/// Single-owner ring-slot chooser shared by `QsGraph.runIntoBuf`, `DirectSession`, and tests:
+/// probes up to `OUT_POOL_RING_LEN` candidates starting at `pref_slot`, populates
+/// `patch_buf[ro.patch_id] = ro.tensors[cand]`, and returns the first candidate accepted by
+/// core `ReplayGraph.checkLiveQuiet` (leaving `patch_buf` populated for immediate replay).
+pub fn chooseRingSlot(
+    replay: *const ext.ReplayGraph,
+    pref_slot: usize,
+    patch_buf: []ext.Tensor,
+    ring_outputs: []const RingSlotBinding,
+    vt_kind: qs.backend.BackendKind,
+) ext.Error!usize {
+    for (0..OUT_POOL_RING_LEN) |attempt| {
+        const cand = (pref_slot + attempt) % OUT_POOL_RING_LEN;
+        for (ring_outputs) |ro| {
+            if (ro.patch_id >= patch_buf.len) return ext.Error.BufferSlotOverflow;
+            patch_buf[ro.patch_id] = ro.tensors[cand];
+        }
+        if (replay.checkLiveQuiet(patch_buf, .scheduled, vt_kind)) |_| {
+            return cand;
+        } else |_| {}
+    }
+    return ext.Error.UnsupportedOperation;
+}
+
+/// Caller helper for `DirectSession`: builds `RingSlotBinding` descriptors for candidate outputs
+/// and delegates to the single `chooseRingSlot`, counting and logging any refusal (never silent).
+pub fn chooseDirectRingSlot(
+    replay: *const ext.ReplayGraph,
+    pref_slot: usize,
+    patch_buf: []ext.Tensor,
+    cand_tensors: []const [OUT_POOL_RING_LEN]ext.Tensor,
+    vt_kind: qs.backend.BackendKind,
+    refused_counter: *std.atomic.Value(u64),
+) ?usize {
+    var ring_buf: [MAX_PATCH_TENSORS]RingSlotBinding = undefined;
+    if (cand_tensors.len > ring_buf.len or cand_tensors.len > patch_buf.len) {
+        const total = refused_counter.fetchAdd(1, .monotonic) + 1;
+        raw_kit.log.err(
+            "[qs-direct-pool] refused output pooling: candidates={d} exceeds limit={d} (total_refused={d})\n",
+            .{ cand_tensors.len, @min(ring_buf.len, patch_buf.len), total },
+        );
+        return null;
+    }
+    for (cand_tensors, 0..) |*tensors, pid| {
+        ring_buf[pid] = .{ .patch_id = pid, .tensors = tensors };
+    }
+    return chooseRingSlot(
+        replay,
+        pref_slot,
+        patch_buf[0..cand_tensors.len],
+        ring_buf[0..cand_tensors.len],
+        vt_kind,
+    ) catch |err| {
+        const total = refused_counter.fetchAdd(1, .monotonic) + 1;
+        raw_kit.log.err(
+            "[qs-direct-pool] chooseRingSlot refused {d} candidate outputs (pref_slot={d}, err={s}, total_refused={d})\n",
+            .{ cand_tensors.len, pref_slot, @errorName(err), total },
+        );
+        return null;
+    };
+}
+
+/// Test seam exercising the exact scheduler used by `DirectSession.executeAndMaterialize`.
+pub fn scheduleDirectReplayForTest(
     replay: *ext.ReplayGraph,
     allocs: []const ArenaAlloc,
     cap_raw: *anyopaque,
-    in_count: usize,
     enable_concurrent: bool,
 ) ext.Error!ScheduleResult {
-    const a_mem = std.heap.c_allocator;
-    const n_cmds = replay.cmds.items.len;
-    const cmd_waves = a_mem.alloc(u32, n_cmds) catch return ext.Error.OutOfMemory;
-    errdefer a_mem.free(cmd_waves);
-    if (n_cmds == 0) return .{ .cmd_waves = cmd_waves, .n_waves = 0 };
-
-    if (!enable_concurrent) {
-        for (0..n_cmds) |ci| cmd_waves[ci] = @intCast(ci);
-        return .{ .cmd_waves = cmd_waves, .n_waves = @intCast(n_cmds) };
-    }
-
-    const n_res = allocs.len + in_count;
-    const last_write_lvl = a_mem.alloc(i32, n_res) catch return ext.Error.OutOfMemory;
-    defer a_mem.free(last_write_lvl);
-    @memset(last_write_lvl, -1);
-
-    const max_read_lvl = a_mem.alloc(i32, n_res) catch return ext.Error.OutOfMemory;
-    defer a_mem.free(max_read_lvl);
-    @memset(max_read_lvl, -1);
-
-    const orig_lvl = a_mem.alloc(i32, n_cmds) catch return ext.Error.OutOfMemory;
-    defer a_mem.free(orig_lvl);
-
-    for (replay.cmds.items, 0..) |cmd, ci| {
-        var lvl: i32 = 0;
-        if (cmd.barrier_before and ci > 0) {
-            lvl = @max(lvl, orig_lvl[ci - 1] + 1);
-        }
-        const start = cmd.binding_start;
-        const end = start + cmd.binding_count;
-        for (replay.bindings.items[start..end]) |b| {
-            var res_id: usize = undefined;
-            var is_w: bool = true;
-            if (b.kind == .buffer and b.mtl_buf == cap_raw) {
-                res_id = findArenaAlloc(allocs, b.offset_or_len) orelse return ext.Error.InvalidShape;
-                is_w = b.is_write;
-            } else if (b.kind == .patch_tensor) {
-                if (b.patch_id >= in_count) return ext.Error.InvalidShape;
-                res_id = allocs.len + b.patch_id;
-                is_w = b.is_write;
-            } else {
-                continue;
-            }
-            if (is_w) {
-                if (last_write_lvl[res_id] >= 0) lvl = @max(lvl, last_write_lvl[res_id] + 1);
-                if (max_read_lvl[res_id] >= 0) lvl = @max(lvl, max_read_lvl[res_id] + 1);
-            } else {
-                if (last_write_lvl[res_id] >= 0) lvl = @max(lvl, last_write_lvl[res_id] + 1);
-            }
-        }
-        orig_lvl[ci] = lvl;
-        for (replay.bindings.items[start..end]) |b| {
-            var res_id: usize = undefined;
-            var is_w: bool = true;
-            if (b.kind == .buffer and b.mtl_buf == cap_raw) {
-                res_id = findArenaAlloc(allocs, b.offset_or_len) orelse return ext.Error.InvalidShape;
-                is_w = b.is_write;
-            } else if (b.kind == .patch_tensor) {
-                res_id = allocs.len + b.patch_id;
-                is_w = b.is_write;
-            } else {
-                continue;
-            }
-            if (is_w) {
-                if (lvl > last_write_lvl[res_id]) last_write_lvl[res_id] = lvl;
-            } else {
-                if (lvl > max_read_lvl[res_id]) max_read_lvl[res_id] = lvl;
-            }
-        }
-    }
-
-    // Stably sort commands by `(orig_lvl[idx], idx)` (BFS level order, 100% deterministic!).
-    const perm = a_mem.alloc(usize, n_cmds) catch return ext.Error.OutOfMemory;
-    defer a_mem.free(perm);
-    for (0..n_cmds) |i| perm[i] = i;
-    const PermSort = struct {
-        lvls: []const i32,
-        pub fn lessThan(self: @This(), lhs: usize, rhs: usize) bool {
-            if (self.lvls[lhs] != self.lvls[rhs]) return self.lvls[lhs] < self.lvls[rhs];
-            return lhs < rhs;
-        }
-    };
-    std.mem.sort(usize, perm, PermSort{ .lvls = orig_lvl }, PermSort.lessThan);
-
-    const sorted_cmds = a_mem.alloc(ext.replay.DispatchCmd, n_cmds) catch return ext.Error.OutOfMemory;
-    defer a_mem.free(sorted_cmds);
-    var max_wave: u32 = 0;
-    for (perm, 0..) |orig_i, k| {
-        var c = replay.cmds.items[orig_i];
-        const w: u32 = @intCast(orig_lvl[orig_i]);
-        c.barrier_before = (k > 0 and orig_lvl[orig_i] > orig_lvl[perm[k - 1]]);
-        sorted_cmds[k] = c;
-        cmd_waves[k] = w;
-        if (w > max_wave) max_wave = w;
-    }
-    @memcpy(replay.cmds.items, sorted_cmds);
-    return .{ .cmd_waves = cmd_waves, .n_waves = max_wave + 1 };
+    return replay.scheduleConcurrentGraph(allocs, cap_raw, 0, enable_concurrent);
 }
 
-fn findArenaAlloc(allocs: []const ArenaAlloc, off: usize) ?usize {
-    var lo: usize = 0;
-    var hi: usize = allocs.len;
-    while (lo < hi) {
-        const mid = lo + (hi - lo) / 2;
-        const a = allocs[mid];
-        if (off < a.old_off) {
-            hi = mid;
-        } else if (off >= a.old_off + a.size) {
-            lo = mid + 1;
-        } else {
-            return mid;
-        }
-    }
-    return null;
-}
-
-fn compactGraphArena(
+/// Test seam exercising the exact scheduler used by `compileGraph`.
+pub fn scheduleCompiledReplayForTest(
     replay: *ext.ReplayGraph,
-    out_specs: []ext.Tensor,
-    allocs: []ArenaAlloc,
-    cmd_waves: []const u32,
+    allocs: []const ArenaAlloc,
     cap_raw: *anyopaque,
-    target_arena: *ext.Arena,
-) ext.Error!usize {
-    const a_mem = std.heap.c_allocator;
-    // 1. Compute exact [first_wave, last_wave] liveness interval for every allocation in `cap_raw`.
-    for (replay.cmds.items, 0..) |cmd, ci| {
-        const w_u32: u32 = cmd_waves[ci];
-        const start = cmd.binding_start;
-        const end = start + cmd.binding_count;
-        for (replay.bindings.items[start..end]) |b| {
-            if (b.kind == .buffer and b.mtl_buf == cap_raw) {
-                const ai = findArenaAlloc(allocs, b.offset_or_len) orelse return ext.Error.InvalidShape;
-                allocs[ai].used = true;
-                if (w_u32 < allocs[ai].first_cmd) allocs[ai].first_cmd = w_u32;
-                if (w_u32 > allocs[ai].last_cmd) allocs[ai].last_cmd = w_u32;
-            }
-        }
-    }
-    for (out_specs) |os| {
-        if (os.mtl_buf == cap_raw) {
-            const ai = findArenaAlloc(allocs, os.byte_offset) orelse return ext.Error.InvalidShape;
-            allocs[ai].used = true;
-            if (allocs[ai].first_cmd == std.math.maxInt(u32)) allocs[ai].first_cmd = 0;
-            allocs[ai].last_cmd = std.math.maxInt(u32);
-        }
-    }
+    patches: []const ext.Tensor,
+    enable_concurrent: bool,
+) ext.Error!ScheduleResult {
+    return replay.scheduleConcurrentGraphWithPatches(allocs, cap_raw, patches, enable_concurrent);
+}
 
-    // 2. Sort used allocation indices by (first_cmd, old_off) for greedy first-fit interval packing.
-    var order: std.ArrayListUnmanaged(usize) = .empty;
-    defer order.deinit(a_mem);
-    for (allocs, 0..) |al, i| {
-        if (al.used) order.append(a_mem, i) catch return ext.Error.OutOfMemory;
-    }
-    const SortCtx = struct {
-        allocs: []const ArenaAlloc,
-        pub fn lessThan(self: @This(), lhs: usize, rhs: usize) bool {
-            const a = self.allocs[lhs];
-            const b = self.allocs[rhs];
-            if (a.first_cmd != b.first_cmd) return a.first_cmd < b.first_cmd;
-            return a.old_off < b.old_off;
-        }
+/// Test seam: registers a minimal MLX-free kernel entry to verify write-mask freezing on `recordKernelWriteMask`.
+pub fn registerDummyKernelForTest(handle: raw_mlx.mlx_fast_metal_kernel) void {
+    const key = @intFromPtr(handle.ctx orelse return);
+    const a = std.heap.c_allocator;
+    const nm = a.dupe(u8, "test_cbc_freeze") catch return;
+    const src = a.dupe(u8, "") catch {
+        a.free(nm);
+        return;
     };
-    std.mem.sort(usize, order.items, SortCtx{ .allocs = allocs }, SortCtx.lessThan);
-
-    const LiveBlock = struct {
-        start: usize,
-        end: usize,
-        last_cmd: u32,
+    const hdr = a.dupe(u8, "") catch {
+        a.free(nm);
+        a.free(src);
+        return;
     };
-    var active: std.ArrayListUnmanaged(LiveBlock) = .empty;
-    defer active.deinit(a_mem);
-
-    const target_cap = target_arena.capacity();
-    var compacted_hw: usize = 0;
-    for (order.items) |ai| {
-        const cur = &allocs[ai];
-        // Expire any block strictly dead BEFORE `cur.first_cmd` (strict `<` prevents aliasing
-        // an input and output of the same dispatch!).
-        var w: usize = 0;
-        for (active.items) |blk| {
-            if (blk.last_cmd >= cur.first_cmd) {
-                active.items[w] = blk;
-                w += 1;
-            }
-        }
-        active.items.len = w;
-
-        // Find lowest 256-byte-aligned gap `[cand, cand + cur.size)` (active is kept sorted by `start`).
-        var cand: usize = 0;
-        var insert_pos: usize = active.items.len;
-        for (active.items, 0..) |blk, bi| {
-            if (cand + cur.size <= blk.start) {
-                insert_pos = bi;
-                break;
-            }
-            if (blk.end > cand) {
-                cand = ext.types.alignUp(blk.end, qs.arena.ARENA_ALIGN);
-            }
-        }
-        const cand_end = std.math.add(usize, cand, cur.size) catch return ext.Error.ArenaOutOfMemory;
-        if (cand_end > target_cap) return ext.Error.ArenaOutOfMemory;
-        cur.new_off = cand;
-        if (cand_end > compacted_hw) compacted_hw = cand_end;
-        active.insert(a_mem, insert_pos, .{
-            .start = cand,
-            .end = cand_end,
-            .last_cmd = cur.last_cmd,
-        }) catch return ext.Error.OutOfMemory;
+    const meta: KernelMeta = .{
+        .name = nm,
+        .input_names = &.{},
+        .output_names = &.{},
+        .source = src,
+        .header = hdr,
+        .ensure_row_contiguous = false,
+        .atomic_outputs = false,
+    };
+    _ = std.c.pthread_mutex_lock(&g_meta_mu);
+    defer _ = std.c.pthread_mutex_unlock(&g_meta_mu);
+    if (g_kernels.fetchRemove(key)) |old| {
+        var old_v = old.value;
+        old_v.deinit(a);
     }
+    g_kernels.put(a, key, meta) catch {
+        var m = meta;
+        m.deinit(a);
+    };
+}
 
-    // 3. Remap every ReplayGraph binding + out_spec from `cap_raw` -> `target_arena.buf.raw`.
-    const dst_raw = target_arena.buf.raw;
-    const dst_ptr = target_arena.buf.ptr;
-    for (replay.bindings.items) |*b| {
-        if (b.kind == .buffer and b.mtl_buf == cap_raw) {
-            const ai = findArenaAlloc(allocs, b.offset_or_len) orelse return ext.Error.InvalidShape;
-            const delta = b.offset_or_len - allocs[ai].old_off;
-            b.mtl_buf = dst_raw;
-            b.offset_or_len = allocs[ai].new_off + delta;
-        }
+/// Test seam: marks a recorded kernel handle as applied to verify post-apply write-mask refusal.
+pub fn markKernelAppliedForTest(handle: raw_mlx.mlx_fast_metal_kernel) void {
+    const key = @intFromPtr(handle.ctx orelse return);
+    _ = std.c.pthread_mutex_lock(&g_meta_mu);
+    defer _ = std.c.pthread_mutex_unlock(&g_meta_mu);
+    if (g_kernels.getPtr(key)) |km| {
+        km.applied = true;
     }
-    for (out_specs) |*os| {
-        if (os.mtl_buf == cap_raw) {
-            const ai = findArenaAlloc(allocs, os.byte_offset) orelse return ext.Error.InvalidShape;
-            const delta = os.byte_offset - allocs[ai].old_off;
-            os.mtl_buf = dst_raw;
-            os.byte_offset = allocs[ai].new_off + delta;
-            os.host_ptr = if (dst_ptr) |p| p + os.byte_offset else null;
-        }
-    }
-    return compacted_hw;
 }
 
 fn profileDirectCmds(ctx: *qs.Context, replay: *ext.ReplayGraph, sess: *Session, patches: []const ext.Tensor) void {
@@ -4021,15 +3930,16 @@ pub fn hookFastMetalKernelApply(
         defer tmp_arena.deinit();
         const tmp_a = tmp_arena.allocator();
         var desc: ext.custom_kernel.KernelDesc = undefined;
-        var declared_write_inputs: ?u32 = null;
+        var declared_write_inputs: u32 = 0;
         var in_name_slices: [31][]const u8 = undefined;
         var out_name_slices: [16][]const u8 = undefined;
         var tmpls_duped: [32]ext.custom_kernel.TemplateBinding = undefined;
         {
             _ = std.c.pthread_mutex_lock(&g_meta_mu);
             defer _ = std.c.pthread_mutex_unlock(&g_meta_mu);
-            const km = g_kernels.get(k_key) orelse return logFail("hookFastMetalKernelApply", "kernel vanished on miss");
+            const km = g_kernels.getPtr(k_key) orelse return logFail("hookFastMetalKernelApply", "kernel vanished on miss");
             const cm = g_configs.get(c_key) orelse return logFail("hookFastMetalKernelApply", "config vanished on miss");
+            km.applied = true;
             declared_write_inputs = km.declared_write_inputs;
             for (km.input_names, 0..) |s, i| in_name_slices[i] = tmp_a.dupe(u8, s) catch |err| return logFailErr("hookFastMetalKernelApply.dupeIn", err);
             for (km.output_names, 0..) |s, i| out_name_slices[i] = tmp_a.dupe(u8, s) catch |err| return logFailErr("hookFastMetalKernelApply.dupeOut", err);
@@ -4040,16 +3950,16 @@ pub fn hookFastMetalKernelApply(
                 .source = tmp_a.dupe(u8, km.source) catch |err| return logFailErr("hookFastMetalKernelApply.dupeSource", err),
                 .header = tmp_a.dupe(u8, km.header) catch |err| return logFailErr("hookFastMetalKernelApply.dupeHeader", err),
                 .atomic_outputs = km.atomic_outputs,
+                .write_inputs = declared_write_inputs,
             };
-            if (@hasField(ext.custom_kernel.KernelDesc, "write_inputs")) {
-                desc.write_inputs = declared_write_inputs;
-            }
             for (cm.templates.items, 0..) |tb, i| {
                 var tb_copy = tb;
                 tb_copy.name = tmp_a.dupe(u8, tb.name) catch |err| return logFailErr("hookFastMetalKernelApply.dupeTmpl", err);
                 tmpls_duped[i] = tb_copy;
             }
         }
+        ext.custom_kernel.checkDeclaredWriteInputs(declared_write_inputs, n_ins) catch |err|
+            return logFailErr("hookFastMetalKernelApply.checkDeclared", err);
         var gen = ext.custom_kernel.generateSource(
             std.heap.c_allocator,
             desc,
@@ -4070,19 +3980,12 @@ pub fn hookFastMetalKernelApply(
             }
             return -1;
         };
-        // Resolve written-input bitmask via Quicksilver's single-owner `WriteSet.resolve`
-        // (with fallback for pre-WriteSet Quicksilver `main`).
-        const write_in_mask: u32 = if (@hasDecl(ext.custom_kernel, "WriteSet")) blk_ws: {
-            if (declared_write_inputs) |decl| {
-                ext.custom_kernel.WriteSet.checkDeclared(decl, n_ins) catch |err|
-                    return logFailErr("hookFastMetalKernelApply.checkDeclared", err);
-            }
-            const ws = ext.custom_kernel.WriteSet.resolve(declared_write_inputs, in_tensors[0..n_ins], 0);
-            break :blk_ws ws.may_write;
-        } else if (@hasDecl(ext.custom_kernel, "effectiveWriteInMask"))
-            ext.custom_kernel.effectiveWriteInMask(desc)
-        else
-            ext.custom_kernel.computeWriteInMaskDesc(desc);
+        // Read reflected binding access directly from the compiled Metal pipeline (#875 CbC).
+        const write_in_mask = ext.custom_kernel.writtenInputsFromPipeline(
+            pso,
+            in_tensors[0..n_ins],
+            gen.shape_infos[0..n_ins],
+        ) catch |err| return logFailErr("hookFastMetalKernelApply.writtenInputs", err);
         var ce: CkFastEntry = .{ .pso = pso, .n_ins = @intCast(n_ins), .write_in_mask = write_in_mask };
         for (0..n_ins) |i| ce.shape_infos[i] = gen.shape_infos[i];
         {

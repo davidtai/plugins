@@ -10773,6 +10773,8 @@ const DFLASH_RING_WRITE_INPLACE_SOURCE: [*:0]const u8 =
     \\if (dst_pos >= 0 && dst_pos < cap) {
     \\  const size_t src_off = ((size_t(kv_idx) * size_t(HKV) + size_t(h)) * size_t(p_rows) + size_t(m)) * size_t(D) + size_t(d);
     \\  const size_t dst_off = ((size_t(kv_idx) * size_t(HKV) + size_t(h)) * size_t(cap) + size_t(dst_pos)) * size_t(D) + size_t(d);
+    // Stock libmlx always emits `const device T*` for inputs; Quicksilver emits `device T*`
+    // via `setFastMetalKernelWriteMask(k, 1 << 1)`.
     \\  ((device T*)kv_buf)[dst_off] = kv_in[src_off];
     \\}
     \\if (m == 0 && kh == 0 && d == 0) {
@@ -10867,6 +10869,8 @@ const DFLASH_RING_WRITE_BATCH_SOURCE: [*:0]const u8 =
     \\if (dst_row >= 0 && dst_pos >= 0 && dst_pos < RING_CAP) {
     \\  const size_t src_off = ((size_t(kv_idx) * size_t(HKV) + size_t(h)) * size_t(m_acc) + size_t(m)) * size_t(D) + size_t(d);
     \\  const size_t dst_off = ((((size_t(dst_row) * 2ul + size_t(kv_idx)) * size_t(HKV) + size_t(h)) * size_t(RING_CAP) + size_t(dst_pos)) * size_t(D)) + size_t(d);
+    // Stock libmlx always emits `const device T*` for inputs; Quicksilver emits `device T*`
+    // via `setFastMetalKernelWriteMask(k, 1 << 1)`.
     \\  ((device T*)pool_kv)[dst_off] = kv_all[src_off];
     \\}
     \\if (m == 0 && kh == 0 && d == 0) {
@@ -10891,6 +10895,8 @@ const DFLASH_POOL_IMPORT_ROW_SOURCE: [*:0]const u8 =
     \\const int src_pos = (sp >= src_cap) ? (sp - src_cap) : sp;
     \\const size_t src_off = ((size_t(kv_idx) * size_t(HKV) + size_t(h)) * size_t(src_cap) + size_t(src_pos)) * size_t(D) + size_t(d);
     \\const size_t dst_off = ((((size_t(dst_row) * 2ul + size_t(kv_idx)) * size_t(HKV) + size_t(h)) * size_t(ring_cap) + size_t(t)) * size_t(D)) + size_t(d);
+    // Stock libmlx always emits `const device T*` for inputs; Quicksilver emits `device T*`
+    // via `setFastMetalKernelWriteMask(k, 1 << 1)`.
     \\((device T*)pool_kv)[dst_off] = src_kv[src_off];
     \\if (t == 0 && kh == 0 && d == 0) {
     \\  sync_out[0] = dep[0] + 1;

@@ -106,15 +106,17 @@ pub const NativeWeightSource = struct {
     /// single `model.safetensors`, or sole `*.safetensors` file), `mmap` all shards zero-copy,
     /// and register every shard `MTLBuffer` into Metal's `MTLResidencySet` in one commit.
     pub fn openDir(allocator: Allocator, dir_path: []const u8) !*NativeWeightSource {
-        const shards = try qs.ShardedSafetensors.openDir(allocator, dir_path);
-        return initFromShards(allocator, shards);
+        const ctx = try qs_mlx.getContext();
+        const shards = try qs.ShardedSafetensors.openDir(allocator, ctx.dev, dir_path);
+        return initFromShardsWithContext(allocator, shards, ctx);
     }
 
     /// Open a single `.safetensors` file directly (e.g. DFlash2 drafter weights), `mmap` it
     /// zero-copy, and register its `MTLBuffer` into Metal's `MTLResidencySet` in one commit.
     pub fn openSingleFile(allocator: Allocator, file_path: []const u8) !*NativeWeightSource {
-        const shards = try qs.ShardedSafetensors.openSingleFile(allocator, file_path);
-        return initFromShards(allocator, shards);
+        const ctx = try qs_mlx.getContext();
+        const shards = try qs.ShardedSafetensors.openSingleFile(allocator, ctx.dev, file_path);
+        return initFromShardsWithContext(allocator, shards, ctx);
     }
 
     /// Build a `NativeWeightSource` over an already-opened `ShardedSafetensors` (takes ownership
@@ -608,6 +610,48 @@ const CountingBackend = struct {
         }
         return vt;
     }
+
+    const TestCtxGuard = struct {
+        ctx: qs.Context,
+        facts: *qs.device_facts.DeviceFacts,
+        fn deinit(self: *TestCtxGuard) void {
+            self.ctx.deinit();
+            qs.device_facts.deinitForTest(self.facts);
+        }
+    };
+
+    fn initTestContext(alloc: Allocator, vt: *const qs.backend.VTable) !TestCtxGuard {
+        var prof: qs.quickdevice.DeviceProfile = .{};
+        defer prof.deinit(alloc);
+        try prof.setField(alloc, .page_size, 16384, .host);
+        try prof.setField(alloc, .max_buffer_bytes, 64 * 1024 * 1024, .host);
+        try prof.setField(alloc, .recommended_working_set_bytes, 128 * 1024 * 1024, .host);
+        const facts = try qs.device_facts.initForTest(&prof);
+        errdefer qs.device_facts.deinitForTest(facts);
+        var info: qs.DeviceInfo = .{ .backend = .metal, .has_unified_memory = true };
+        const dev_raw = try vt.deviceInitDefault(.{}, &info);
+        errdefer vt.deviceRelease(dev_raw);
+        const queue_raw = try vt.streamCreate(dev_raw);
+        errdefer vt.streamRelease(queue_raw);
+        const hc = try qs.HoldContext.createForQueue(queue_raw, vt.residencyAdd, vt.residencyRemove, vt.residencyCommit);
+        return .{
+            .facts = facts,
+            .ctx = .{
+                .allocator = alloc,
+                .dev = .{
+                    .vt = vt,
+                    .raw = dev_raw,
+                    .info = info,
+                    .env = try qs.config.snapshot(),
+                    .facts = facts,
+                },
+                .queue = .{ .vt = vt, .raw = queue_raw },
+                .pipelines = qs.PipelineCache.init(alloc),
+                .wraps = qs.WrapCache.initWithVTableAndHoldContext(alloc, vt, hc),
+                .hold_ctx = hc,
+            },
+        };
+    }
 };
 
 test "qwen4_hint8: native_weights residencyAdd/Remove/Commit counts and ordering via counting vtable" {
@@ -632,13 +676,14 @@ test "qwen4_hint8: native_weights residencyAdd/Remove/Commit counts and ordering
     {
         CountingBackend.reset(alloc);
         const vt = CountingBackend.makeVTable(true);
-        var ctx = try qs.Context.initWithVTable(alloc, &vt);
-        defer ctx.deinit();
+        var guard = try CountingBackend.initTestContext(alloc, &vt);
+        defer guard.deinit();
+        const ctx = &guard.ctx;
         try std.testing.expect(ctx.queue.supportsResidency());
 
         const bufs = [_][]align(std.heap.page_size_min) const u8{page_buf[0..total_len]};
         const shards = try qs.ShardedSafetensors.parseFromBuffers(alloc, &bufs);
-        const native = try NativeWeightSource.initFromShardsWithContext(alloc, shards, &ctx);
+        const native = try NativeWeightSource.initFromShardsWithContext(alloc, shards, ctx);
 
         const wrap_idx = CountingBackend.indexOf(.wrap_shard, null, 0) orelse return error.TestUnexpectedResult;
         const shard_buf = CountingBackend.events()[wrap_idx].buf.?;
@@ -687,13 +732,14 @@ test "qwen4_hint8: native_weights residencyAdd/Remove/Commit counts and ordering
     {
         CountingBackend.reset(alloc);
         const vt = CountingBackend.makeVTable(false);
-        var ctx = try qs.Context.initWithVTable(alloc, &vt);
-        defer ctx.deinit();
+        var guard = try CountingBackend.initTestContext(alloc, &vt);
+        defer guard.deinit();
+        const ctx = &guard.ctx;
         try std.testing.expect(!ctx.queue.supportsResidency());
 
         const bufs = [_][]align(std.heap.page_size_min) const u8{page_buf[0..total_len]};
         const shards = try qs.ShardedSafetensors.parseFromBuffers(alloc, &bufs);
-        const native = try NativeWeightSource.initFromShardsWithContext(alloc, shards, &ctx);
+        const native = try NativeWeightSource.initFromShardsWithContext(alloc, shards, ctx);
         const w = native.asSource().tensor("w.weight");
         try std.testing.expect(w.ctx != null);
         try std.testing.expectEqual(@as(usize, 0), native.align_fail_count);
@@ -724,12 +770,13 @@ test "qwen4_hint8: native_weights FP8 null-dtype fails closed with UnsupportedDT
 
     CountingBackend.reset(alloc);
     const vt = CountingBackend.makeVTable(true);
-    var ctx = try qs.Context.initWithVTable(alloc, &vt);
-    defer ctx.deinit();
+    var guard = try CountingBackend.initTestContext(alloc, &vt);
+    defer guard.deinit();
+    const ctx = &guard.ctx;
 
     const bufs = [_][]align(std.heap.page_size_min) const u8{page_buf[0..total_len]};
     const shards = try qs.ShardedSafetensors.parseFromBuffers(alloc, &bufs);
-    const native = try NativeWeightSource.initFromShardsWithContext(alloc, shards, &ctx);
+    const native = try NativeWeightSource.initFromShardsWithContext(alloc, shards, ctx);
     defer native.deinit();
 
     const fp8_meta = native.shards.getMeta("fp8.weight") orelse return error.TestUnexpectedResult;
@@ -740,7 +787,7 @@ test "qwen4_hint8: native_weights FP8 null-dtype fails closed with UnsupportedDT
     defer probe_arena.deinit();
     try std.testing.expectError(
         error.UnsupportedDType,
-        copyAlignedMeta(&probe_arena, &ctx, &[_]u8{ 0x38, 0x3c, 0x40, 0x44 }, fp8_meta, null),
+        copyAlignedMeta(&probe_arena, ctx, &[_]u8{ 0x38, 0x3c, 0x40, 0x44 }, fp8_meta, null),
     );
 
     // Source.get on the FP8 tensor must fail closed (null handle), while F32 still succeeds cleanly.

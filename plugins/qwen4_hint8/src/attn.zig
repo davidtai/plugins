@@ -3584,6 +3584,9 @@ const TRUNK_KV_POOL_IMPORT_ROW_SOURCE: [*:0]const u8 =
     \\const int h = kh - kv_idx * HKV;
     \\const size_t src_off = (size_t(h) * size_t(src_cap) + size_t(t)) * 256ul + size_t(d);
     \\const size_t dst_idx = ((((size_t(dst_row) * 2ul + size_t(kv_idx)) * size_t(HKV) + size_t(h)) * size_t(kv_cap) + size_t(dst_off + t)) * 256ul) + size_t(d);
+    // Stock libmlx always emits `const device T*` for inputs; Quicksilver emits `device T*`
+    // via `setFastMetalKernelWriteMask(k, 1 << 2)` so this cast is a no-op under Quicksilver
+    // while keeping Stock-MLX / `-Dquicksilver=false` / `gpu-test` builds compiling.
     \\((device T*)kv_pool)[dst_idx] = (kv_idx == 0) ? src_k[src_off] : src_v[src_off];
     \\if (t == 0 && kh == 0 && d == 0) {
     \\  sync_out[0] = dep[0] + 1;
@@ -3601,6 +3604,8 @@ const TRUNK_QSA_POOL_IMPORT_ROW_SOURCE: [*:0]const u8 =
     \\if (d >= 128 || t >= src_len || (dst_off + t) >= dst_cap) return;
     \\const size_t src_off = size_t(t) * 128ul + size_t(d);
     \\const size_t dst_idx = (size_t(dst_row) * size_t(dst_cap) + size_t(dst_off + t)) * 128ul + size_t(d);
+    // Stock libmlx always emits `const device T*` for inputs; Quicksilver emits `device T*`
+    // via `setFastMetalKernelWriteMask(k, 1 << 1)`.
     \\((device T*)dst_pool)[dst_idx] = src[src_off];
     \\if (t == 0 && d == 0) {
     \\  sync_out[0] = dep[0] + 1;

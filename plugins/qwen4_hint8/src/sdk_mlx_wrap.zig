@@ -33,6 +33,7 @@ pub const quicksilver_bridge = struct {
     pub const ArenaDomain = raw_qs_b.ArenaDomain;
     pub const QsGraph = raw_qs_b.QsGraph;
     pub const PinnedRange = raw_qs_b.PinnedRange;
+    pub const bridge_impl = if (has_quicksilver) raw_qs_b else struct {};
 
     pub const has_native_direct: bool = has_quicksilver and @hasDecl(qs.mlx, "NativeDirectSession");
     pub const has_native_graph: bool = has_quicksilver and @hasDecl(qs.mlx, "NativeGraph");
@@ -456,7 +457,8 @@ const NativeSingleFileWeights = if (has_quicksilver) struct {
     map: std.StringHashMapUnmanaged(mlx.mlx_array) = .empty,
 
     pub fn load(allocator: std.mem.Allocator, abs_path: []const u8) !@This() {
-        var sf = try qs.SafetensorsFile.open(allocator, abs_path);
+        const ctx = try qs.mlx.getContext();
+        var sf = try qs.SafetensorsFile.open(allocator, ctx.dev, abs_path);
         defer sf.deinit(null);
 
         var out: @This() = .{ .allocator = allocator, .map = .empty };
@@ -1038,16 +1040,23 @@ pub const mlx = struct {
 
     pub fn setFastMetalKernelWriteMask(k: base.mlx_fast_metal_kernel, write_in_mask: u32) void {
         const ctx = k.ctx orelse return;
-        recordWriteSetDeclared(ctx);
         if (comptime has_quicksilver) {
             if (zeroMlxEnabled()) {
                 if (@hasDecl(qs.mlx, "setFastMetalKernelWriteMask")) {
-                    qs.mlx.setFastMetalKernelWriteMask(toQsKern(k).ctx, write_in_mask) catch {};
+                    qs.mlx.setFastMetalKernelWriteMask(toQsKern(k).ctx, write_in_mask) catch |err| {
+                        raw.log.err("[qwen4_hint8] setFastMetalKernelWriteMask(zero_mlx, mask=0x{x}) refused: {s}\n", .{ write_in_mask, @errorName(err) });
+                        return;
+                    };
                 }
+                recordWriteSetDeclared(ctx);
                 return;
             }
         }
-        qs_b.recordKernelWriteMask(k, write_in_mask);
+        qs_b.recordKernelWriteMask(k, write_in_mask) catch |err| {
+            raw.log.err("[qwen4_hint8] setFastMetalKernelWriteMask(bridge, mask=0x{x}) refused: {s}\n", .{ write_in_mask, @errorName(err) });
+            return;
+        };
+        recordWriteSetDeclared(ctx);
     }
 
     pub fn mlx_fast_metal_kernel_new(
