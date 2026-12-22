@@ -12,9 +12,9 @@
 //! - Therefore `NativeWeightSource` MUST remain alive (e.g. owned by `Served` in `serve.zig`
 //!   or `Dflash2Weights` in `dflash2.zig`) until AFTER `loaded.deinit()` / `dflash2.deinit()`
 //!   has freed every model tensor handle referencing those shard buffers.
-//! - `deinit()` frees all cached `mlx_array` handles, evicts every shard range from Metal's
-//!   `MTLResidencySet` + `ctx.wraps`, commits residency once, unmaps every shard via
-//!   `shards.deinitWithWraps(&ctx.wraps)`, and destroys `self`.
+//! - `deinit()` frees all cached `mlx_array` handles, drops `aligned_arena`, closes `shards`
+//!   via `shards.close()` (evicting wraps and committing residency removal before `munmap`),
+//!   and destroys `self`.
 
 const std = @import("std");
 const kit = @import("mlx_serve");
@@ -50,16 +50,6 @@ fn wrapBorrowedTensor(t: qs.Tensor) qs.Error!qs_mlx.mlx_array {
     return qs_mlx.fromArenaTensor(t);
 }
 
-/// Evict every shard's wrapped `MTLBuffer` pages from Metal's `MTLResidencySet` and `ctx.wraps`
-/// strictly before `munmap` (each removed `WrapEntry` evicts and commits through
-/// `HoldContext.evictResident` on drop, safe across in-flight CB completion and teardown).
-fn evictShardsFromContext(ctx: *qs.Context, shards: *const qs.ShardedSafetensors) void {
-    for (shards.shards) |*sf| {
-        if (sf.data.len == 0) continue;
-        ctx.invalidateExternalRange(@ptrCast(sf.data.ptr), sf.data.len);
-    }
-}
-
 /// Zero-copy native Quicksilver weight source implementing `kit.abi.quant.Source`.
 ///
 /// Owns:
@@ -88,7 +78,7 @@ pub const NativeWeightSource = struct {
     /// and register every shard `MTLBuffer` into Metal's `MTLResidencySet` in one commit.
     pub fn openDir(allocator: Allocator, dir_path: []const u8) !*NativeWeightSource {
         const ctx = try qs_mlx.getContext();
-        const shards = try qs.ShardedSafetensors.openDir(allocator, ctx.dev, dir_path);
+        const shards = try qs.ShardedSafetensors.openDir(allocator, ctx, dir_path);
         return initFromShardsWithContext(allocator, shards, ctx);
     }
 
@@ -96,7 +86,7 @@ pub const NativeWeightSource = struct {
     /// zero-copy, and register its `MTLBuffer` into Metal's `MTLResidencySet` in one commit.
     pub fn openSingleFile(allocator: Allocator, file_path: []const u8) !*NativeWeightSource {
         const ctx = try qs_mlx.getContext();
-        const shards = try qs.ShardedSafetensors.openSingleFile(allocator, ctx.dev, file_path);
+        const shards = try qs.ShardedSafetensors.openSingleFile(allocator, ctx, file_path);
         return initFromShardsWithContext(allocator, shards, ctx);
     }
 
@@ -113,16 +103,9 @@ pub const NativeWeightSource = struct {
         ctx: *qs.Context,
     ) !*NativeWeightSource {
         var shards = shards_in;
-        errdefer shards.deinit();
+        errdefer shards.close();
 
-        // If `makeAllShardsResident` fails partway through shard k, shards 0..k-1 are already
-        // wrapped & resident; this LIFO errdefer evicts them strictly before `shards.deinit()` unmaps.
-        var registered_any = false;
-        errdefer if (registered_any) {
-            evictShardsFromContext(ctx, &shards);
-        };
-        registered_any = true;
-        const chunks = try shards.makeAllShardsResident(ctx.dev, &ctx.wraps);
+        const chunks = try shards.makeAllShardsResident();
 
         const self = try allocator.create(NativeWeightSource);
         self.* = .{
@@ -162,7 +145,7 @@ pub const NativeWeightSource = struct {
         }
         self.pinned_alive = false;
 
-        // 1. Free all cached `mlx_array` handles and destroy the map BEFORE `shards.deinitWithWraps`
+        // 1. Free all cached `mlx_array` handles and destroy the map BEFORE `shards.close()`
         //    because map keys borrow shard-owned `TensorMeta.name` slices.
         var it = self.cached_handles.valueIterator();
         while (it.next()) |arr_ptr| {
@@ -174,19 +157,11 @@ pub const NativeWeightSource = struct {
         self.cached_handles.deinit(self.allocator);
         self.cached_handles = .empty;
 
-        // 2. Evict shard buffers and aligned-weight slabs from Metal's `MTLResidencySet` + `ctx.wraps`
-        //    and commit ONCE, strictly BEFORE releasing slab buffers or unmapping the backing pages.
-        if (self.ctx) |ctx| {
-            const evicted_slabs = self.aligned_arena.evictFromResidency();
-            evictShardsFromContext(ctx, &self.shards);
-            if (evicted_slabs) ctx.commitResidency();
-            self.aligned_arena.deinit();
-            self.shards.deinitWithWraps(&ctx.wraps);
-            self.ctx = null;
-        } else {
-            self.aligned_arena.deinit();
-            self.shards.deinit();
-        }
+        // 2. Single-owner teardown (#395): `aligned_arena.deinit()` and `shards.close()` each
+        //    evict residency and commit strictly before `bufferRelease` / `munmap`.
+        self.aligned_arena.deinit();
+        self.shards.close();
+        self.ctx = null;
         self.resident_chunk_count = 0;
         _ = std.c.pthread_mutex_unlock(&self.mu);
     }
@@ -233,7 +208,7 @@ pub const NativeWeightSource = struct {
         const meta = self.shards.getMeta(name) orelse return .{};
         const ctx = self.ctx orelse return .{};
 
-        const raw_tensor = self.shards.wrapTensor(ctx.dev, &ctx.wraps, meta.name) catch return .{};
+        const raw_tensor = self.shards.wrapTensor(meta.name) catch return .{};
         var tensor = raw_tensor;
         const nbytes = raw_tensor.nbytes();
         if (ctx.dev.info.has_unified_memory and
@@ -408,7 +383,8 @@ test "gpu-q4h8: native_weights zero-copy Source get/cache/replace/release lifecy
     @memcpy(page_buf[8 + hdr.len .. total_len], payload);
 
     const bufs = [_][]align(std.heap.page_size_min) const u8{page_buf[0..total_len]};
-    const shards = try qs.ShardedSafetensors.parseFromBuffers(std.testing.allocator, &bufs);
+    const ctx = try qs_mlx.getContext();
+    const shards = try qs.ShardedSafetensors.parseFromBuffersForContext(std.testing.allocator, ctx, &bufs);
 
     const native = try NativeWeightSource.initFromShards(std.testing.allocator, shards);
     defer native.deinit();
@@ -648,7 +624,7 @@ test "qwen4_hint8: native_weights residencyAdd/Remove/Commit counts and ordering
         try std.testing.expect(ctx.queue.supportsResidency());
 
         const bufs = [_][]align(std.heap.page_size_min) const u8{page_buf[0..total_len]};
-        const shards = try qs.ShardedSafetensors.parseFromBuffers(alloc, &bufs);
+        const shards = try qs.ShardedSafetensors.parseFromBuffersForContext(alloc, ctx, &bufs);
         const native = try NativeWeightSource.initFromShardsWithContext(alloc, shards, ctx);
 
         const wrap_idx = CountingBackend.indexOf(.wrap_shard, null, 0) orelse return error.TestUnexpectedResult;
@@ -677,21 +653,24 @@ test "qwen4_hint8: native_weights residencyAdd/Remove/Commit counts and ordering
         try std.testing.expectEqual(@as(usize, 2), CountingBackend.countKind(.residency_add));
         try std.testing.expectEqual(@as(usize, 2), CountingBackend.countKind(.residency_commit));
 
-        // Teardown must evict slab and shard buffers and commit residency strictly before releasing slabs.
+        // Teardown must evict each slab and shard buffer and commit residency strictly before releasing it.
         native.deinit();
 
         const rem_slab_idx = CountingBackend.indexOf(.residency_remove, slab_buf, commit_slab_idx + 1) orelse return error.TestUnexpectedResult;
-        const rem_shard_idx = CountingBackend.indexOf(.residency_remove, shard_buf, commit_slab_idx + 1) orelse return error.TestUnexpectedResult;
-        const rel_shard_idx = CountingBackend.indexOf(.buffer_release, shard_buf, commit_slab_idx + 1) orelse return error.TestUnexpectedResult;
+        const commit_slab_rel_idx = CountingBackend.indexOf(.residency_commit, null, rem_slab_idx + 1) orelse return error.TestUnexpectedResult;
         const rel_slab_idx = CountingBackend.indexOf(.buffer_release, slab_buf, commit_slab_idx + 1) orelse return error.TestUnexpectedResult;
-        const commit_teardown_idx = CountingBackend.indexOf(.residency_commit, null, @max(rem_slab_idx, rem_shard_idx) + 1) orelse return error.TestUnexpectedResult;
 
-        try std.testing.expect(rem_shard_idx < rel_shard_idx);
-        try std.testing.expect(rem_slab_idx < commit_teardown_idx);
-        try std.testing.expect(commit_teardown_idx < rel_slab_idx);
+        const rem_shard_idx = CountingBackend.indexOf(.residency_remove, shard_buf, commit_slab_idx + 1) orelse return error.TestUnexpectedResult;
+        const commit_shard_rel_idx = CountingBackend.indexOf(.residency_commit, null, rem_shard_idx + 1) orelse return error.TestUnexpectedResult;
+        const rel_shard_idx = CountingBackend.indexOf(.buffer_release, shard_buf, commit_slab_idx + 1) orelse return error.TestUnexpectedResult;
+
+        try std.testing.expect(rem_slab_idx < commit_slab_rel_idx);
+        try std.testing.expect(commit_slab_rel_idx < rel_slab_idx);
+        try std.testing.expect(rem_shard_idx < commit_shard_rel_idx);
+        try std.testing.expect(commit_shard_rel_idx < rel_shard_idx);
         try std.testing.expectEqual(@as(usize, 2), CountingBackend.countKind(.residency_remove));
         try std.testing.expectEqual(@as(usize, 2), CountingBackend.countKind(.buffer_release));
-        try std.testing.expect(CountingBackend.countKind(.residency_commit) >= 3);
+        try std.testing.expect(CountingBackend.countKind(.residency_commit) >= 4);
     }
 
     // Arm 2: backend without residency hooks — supportsResidency() is false; 0 residency calls, all buffers released.
@@ -704,7 +683,7 @@ test "qwen4_hint8: native_weights residencyAdd/Remove/Commit counts and ordering
         try std.testing.expect(!ctx.queue.supportsResidency());
 
         const bufs = [_][]align(std.heap.page_size_min) const u8{page_buf[0..total_len]};
-        const shards = try qs.ShardedSafetensors.parseFromBuffers(alloc, &bufs);
+        const shards = try qs.ShardedSafetensors.parseFromBuffersForContext(alloc, ctx, &bufs);
         const native = try NativeWeightSource.initFromShardsWithContext(alloc, shards, ctx);
         const w = native.asSource().tensor("w.weight");
         try std.testing.expect(w.ctx != null);
@@ -741,7 +720,7 @@ test "qwen4_hint8: native_weights FP8 null-dtype fails closed with UnsupportedDT
     const ctx = &guard.ctx;
 
     const bufs = [_][]align(std.heap.page_size_min) const u8{page_buf[0..total_len]};
-    const shards = try qs.ShardedSafetensors.parseFromBuffers(alloc, &bufs);
+    const shards = try qs.ShardedSafetensors.parseFromBuffersForContext(alloc, ctx, &bufs);
     const native = try NativeWeightSource.initFromShardsWithContext(alloc, shards, ctx);
     defer native.deinit();
 

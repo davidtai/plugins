@@ -492,7 +492,7 @@ const NativeSingleFileWeights = if (has_quicksilver) struct {
 
     pub fn load(allocator: std.mem.Allocator, abs_path: []const u8) !@This() {
         var sf = try qs.SafetensorsFile.openHostReadOnly(allocator, abs_path);
-        defer sf.deinit(null);
+        defer sf.close();
 
         var out: @This() = .{ .allocator = allocator, .map = .empty };
         errdefer out.deinit();
