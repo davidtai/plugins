@@ -235,7 +235,7 @@ fn getReusableDirectConstArena(ctx: *qs.Context) ext.Error!*ext.Arena {
         return existing;
     }
     g_direct_const_arena = try ctx.createArena(8 * 1024 * 1024);
-    if (g_direct_const_arena.?.buf.tryMakeResident()) ctx.commitResidency();
+    if (g_direct_const_arena.?.buf.wire()) ctx.commitResidency();
     return &g_direct_const_arena.?;
 }
 
@@ -257,7 +257,7 @@ fn lockDomainArena(ctx: *qs.Context, domain: ArenaDomain) ext.Error!struct { mu:
         const default_mb: usize = if (domain == .df2) 256 else 1024;
         const mb = parseUsizeEnv("MLX_SERVE_QWEN4_QS_ARENA_MB", default_mb);
         slot.* = try ctx.createArena(@max(mb, 16) * 1024 * 1024);
-        if (slot.*.?.buf.tryMakeResident()) ctx.commitResidency();
+        if (slot.*.?.buf.wire()) ctx.commitResidency();
     }
     return .{ .mu = mu, .arena = &slot.*.? };
 }
@@ -305,12 +305,12 @@ fn pinPersistentArrayInner(arr: raw_mlx.mlx_array, commit_now: bool) ?qs.buffer.
             return existing;
         }
         // Fallback if evicted externally: re-wrap below and keep refcount >= 1.
-        const res = ctx.wraps.wrapExternalResident(ctx.dev, ptr, nb, false) catch return null;
+        const res = ctx.wraps.wrapAndWire(ctx.dev, ptr, nb, null) catch return null;
         if (commit_now and res.wired) ctx.commitResidency();
         cnt.* +|= 1;
         return res.view;
     }
-    const res = ctx.wraps.wrapExternalResident(ctx.dev, ptr, nb, false) catch return null;
+    const res = ctx.wraps.wrapAndWire(ctx.dev, ptr, nb, null) catch return null;
     if (commit_now and res.wired) ctx.commitResidency();
     g_pin_counts.put(std.heap.c_allocator, key, 1) catch {
         invalidateExternalRange(ptr, nb);
@@ -386,7 +386,7 @@ pub fn pinArraySpan(arr: raw_mlx.mlx_array, slot_rec: *PinnedRange) bool {
     defer _ = std.c.pthread_mutex_unlock(&g_pin_mu);
     if (g_pin_counts.getPtr(key)) |cnt| {
         if (ctx.wraps.lookupExternal(ptr, span_b) == null) {
-            const res = ctx.wraps.wrapExternalResident(ctx.dev, ptr, span_b, false) catch return false;
+            const res = ctx.wraps.wrapAndWire(ctx.dev, ptr, span_b, null) catch return false;
             cnt.* +|= 1;
             slot_rec.* = .{ .page_base = bounds.base, .page_len = bounds.len };
             return res.wired;
@@ -395,7 +395,7 @@ pub fn pinArraySpan(arr: raw_mlx.mlx_array, slot_rec: *PinnedRange) bool {
         slot_rec.* = .{ .page_base = bounds.base, .page_len = bounds.len };
         return false;
     }
-    const res = ctx.wraps.wrapExternalResident(ctx.dev, ptr, span_b, false) catch return false;
+    const res = ctx.wraps.wrapAndWire(ctx.dev, ptr, span_b, null) catch return false;
     g_pin_counts.put(std.heap.c_allocator, key, 1) catch {
         invalidateExternalRange(ptr, span_b);
         return false;
@@ -1048,7 +1048,7 @@ fn wrapExternalMlxArray(
             t.byte_offset = view.byte_offset;
         }
     } else {
-        const res = try ctx.wraps.wrapExternalResident(ctx.dev, ptr, span_bytes, false);
+        const res = try ctx.wraps.wrapAndWire(ctx.dev, ptr, span_bytes, null);
         t.mtl_buf = res.view.mtl_buf;
         t.byte_offset = res.view.byte_offset;
     }
@@ -1244,9 +1244,9 @@ pub const QsGraph = struct {
         if (self.out_pool.len > 0) a.free(self.out_pool);
         if (self.out_pool_map.len > 0) a.free(self.out_pool_map);
         if (getContext()) |ctx| {
-            var evicted = self.const_arena.buf.evictResidency();
+            var evicted = self.const_arena.buf.evict().was_wired;
             for (self.owned_const_bufs.items) |*b| {
-                if (b.evictResidency()) evicted = true;
+                if (b.evict().was_wired) evicted = true;
             }
             if (evicted) ctx.commitResidency();
         } else |_| {}
@@ -2044,7 +2044,7 @@ pub const DirectSession = struct {
             const src_ptr = self.const_arena.buf.ptr orelse return error.InvalidShape;
             const dst_ptr = cb.ptr orelse return error.InvalidShape;
             @memcpy(dst_ptr[0..n_const], src_ptr[const0..const1]);
-            if (cb.tryMakeResident()) need_commit = true;
+            if (cb.wire()) need_commit = true;
             seg_const_buf = cb;
         }
 
@@ -2054,7 +2054,7 @@ pub const DirectSession = struct {
             seg_owned_const = try alloc.alloc(ext.Buffer, n_oc);
             for (0..n_oc) |i| {
                 var b = self.owned_const_bufs.items[oc0 + i];
-                if (b.tryMakeResident()) need_commit = true;
+                if (b.wire()) need_commit = true;
                 seg_owned_const[i] = b;
             }
             self.owned_const_bufs.items.len = oc0;
@@ -2837,10 +2837,10 @@ pub fn compileGraph(
     // Pin static arena/const buffers referenced by this ReplayGraph through the budgeted
     // HoldContext path; wrapped weights and persistent pools are already wired via WrapCache.
     var need_res_commit = false;
-    if (locked.arena.buf.tryMakeResident()) need_res_commit = true;
-    if (g.const_arena.buf.tryMakeResident()) need_res_commit = true;
+    if (locked.arena.buf.wire()) need_res_commit = true;
+    if (g.const_arena.buf.wire()) need_res_commit = true;
     for (g.owned_const_bufs.items) |*ob| {
-        if (ob.tryMakeResident()) need_res_commit = true;
+        if (ob.wire()) need_res_commit = true;
     }
     if (need_res_commit) ctx.commitResidency();
     const tc6 = if (logEnabled()) monoNs() else 0;

@@ -28,13 +28,11 @@ const AbiArray = kit.abi.quant.Array;
 
 fn copyAlignedMeta(
     arena: *qs.AlignedWeightArena,
-    ctx: *qs.Context,
     src_bytes: []const u8,
     meta: qs.weights.TensorMeta,
 ) !qs.Tensor {
     const dt = meta.dtype orelse return error.UnsupportedDType;
     return arena.copyAligned(
-        ctx.dev,
         src_bytes,
         meta.shape[0..meta.ndim],
         dt,
@@ -62,7 +60,7 @@ fn wrapBorrowedTensor(t: qs.Tensor) qs.Error!qs_mlx.mlx_array {
 pub const NativeWeightSource = struct {
     allocator: Allocator,
     shards: qs.ShardedSafetensors,
-    aligned_arena: qs.AlignedWeightArena = .{ .allocator = std.heap.c_allocator },
+    aligned_arena: qs.AlignedWeightArena,
     align_max_bytes: usize = qs.AlignedWeightArena.DEFAULT_MAX_TENSOR_BYTES,
     align_fail_count: usize = 0,
     align_last_err: ?[]const u8 = null,
@@ -105,7 +103,7 @@ pub const NativeWeightSource = struct {
         var shards = shards_in;
         errdefer shards.deinit();
 
-        const chunks = try shards.makeAllShardsResident();
+        const chunks = try shards.wireAll();
 
         const self = try allocator.create(NativeWeightSource);
         self.* = .{
@@ -218,14 +216,10 @@ pub const NativeWeightSource = struct {
             const src_bytes: []const u8 = @as([*]const u8, @ptrCast(raw_tensor.host_ptr.?))[0..nbytes];
             if (copyAlignedMeta(
                 &self.aligned_arena,
-                ctx,
                 src_bytes,
                 meta,
             )) |aligned_t| {
                 tensor = aligned_t;
-                if (self.aligned_arena.takeResidencyDirty()) {
-                    ctx.commitResidency();
-                }
             } else |e| {
                 self.align_fail_count += 1;
                 if (self.align_last_err == null) self.align_last_err = @errorName(e);
@@ -342,6 +336,7 @@ test "qwen4_hint8: native_weights Source ABI layout and null-ctx safety" {
     var dummy = NativeWeightSource{
         .allocator = std.testing.allocator,
         .shards = .{ .allocator = std.testing.allocator },
+        .aligned_arena = undefined,
         .pinned_alive = false,
     };
     const src = dummy.asSource();
@@ -732,7 +727,7 @@ test "qwen4_hint8: native_weights FP8 null-dtype fails closed with UnsupportedDT
     defer probe_arena.deinit();
     try std.testing.expectError(
         error.UnsupportedDType,
-        copyAlignedMeta(&probe_arena, ctx, &[_]u8{ 0x38, 0x3c, 0x40, 0x44 }, fp8_meta),
+        copyAlignedMeta(&probe_arena, &[_]u8{ 0x38, 0x3c, 0x40, 0x44 }, fp8_meta),
     );
 
     // Source.get on the FP8 tensor must fail closed (null handle), while F32 still succeeds cleanly.

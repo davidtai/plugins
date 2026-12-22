@@ -5,7 +5,7 @@ sections:
     backend: metal
     os: macos
     arch: arm64
-    resolution: "bd121de689b92c8b346f4ef00e57f48a678e9d5dd7667b4d0f6217ad98aff045"
+    resolution: "d77fae97a01094f7355e64aa54a28272d09558f6d885cf1c16d22996a3397396"
     packages:
       mlx_serve_spec:
         kind: libs
@@ -27,13 +27,13 @@ sections:
         source: github
         resolved: git+https://github.com/quicksilver-ai/quicksilver.git
         base_identity_sha256: qpk-base-inputs-v1:8e07e4f2a0d78f10be7967ca7a2ca257cc26aeb2df218d199742a7272b0112a3
-        commit: a2c68fc72b2f8603b02135f365b32db232f670ce
+        commit: a8a9d960102351dfb0050095462f891507232556
         adapter: raw_asset
         install_path: .quickpack/libs/quicksilver_engine_abi
-        sha256: sha256-tree-v2:f1a115a7e71567cea838908234d55b4c0333b2ab3a66c11c4d8348e370d121f7
-        source_sha256: sha256-tree-v2:5ce637890660ce508a5c7596fe78f756ca68853f6720e8e44b2fbc6b6ac0df7c
-        prepared_sha256: sha256-tree-v2:f1a115a7e71567cea838908234d55b4c0333b2ab3a66c11c4d8348e370d121f7
+        sha256: sha256-tree-v2:ce6f10bfddedd8bb5fe8e8eac5142af7a98feb3dc019a4f2bf0d6f647848926c
+        source_sha256: sha256-tree-v2:bf0f0251b68394b95d98cf8c2629abf82a792927286f99df6f6650713b165e7a
+        prepared_sha256: sha256-tree-v2:ce6f10bfddedd8bb5fe8e8eac5142af7a98feb3dc019a4f2bf0d6f647848926c
         edges:
           - from: root:qwen4_hint8
-            want: rev:a2c68fc72b2f8603b02135f365b32db232f670ce
-            request_sha256: a658820739f4c94ac9374ae00e113654b0ed9a6ca71bbf3f23c303c397413250
+            want: rev:a8a9d960102351dfb0050095462f891507232556
+            request_sha256: aef2127d02e23f5f98721c169c0a937206fa33d72aea470053c3b6856eaf72e4
