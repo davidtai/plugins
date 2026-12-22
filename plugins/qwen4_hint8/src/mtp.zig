@@ -10178,8 +10178,8 @@ fn tryTrunkVerifyForwardPrecompiled(
                 .df2_tap_mode = df2_tap_mode,
                 .use_solo_lazy_gdn = seg_use_solo_lazy_gdn,
             };
-            const fp_hash = std.hash.Wyhash.hash(0, std.mem.asBytes(&fp));
-            const seg_hash = std.hash.Wyhash.hash(1, std.mem.asBytes(&seg_key));
+            const fp_hash = fp.hashWithSeed(0);
+            const seg_hash = seg_key.hashWithSeed(1);
             const raw_outs = ds.spliceOrRecord(
                 fp_hash,
                 seg_hash,
@@ -17805,8 +17805,8 @@ fn tryTrunkVerifyForwardGroupPrecompiled(
                 .want_streams = want_streams,
                 .df2_tap_mode = df2_tap_mode,
             };
-            const fp_hash = std.hash.Wyhash.hash(0, std.mem.asBytes(&fp));
-            const seg_hash = std.hash.Wyhash.hash(2, std.mem.asBytes(&seg_key));
+            const fp_hash = fp.hashWithSeed(0);
+            const seg_hash = seg_key.hashWithSeed(2);
             const outs_slice = ds.spliceOrRecord(
                 fp_hash,
                 seg_hash,

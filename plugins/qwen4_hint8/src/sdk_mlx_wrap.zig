@@ -29,6 +29,7 @@ var g_native_direct_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off, 2=
 ///   whenever `@hasDecl(qs.mlx, "NativeDirectSession")` is present, and turns all `WrapCache`
 ///   pin/unpin hooks into zero-cost no-ops.
 pub const quicksilver_bridge = struct {
+    pub const raw_for_test = raw_qs_b;
     pub const ArenaDomain = raw_qs_b.ArenaDomain;
     pub const QsGraph = raw_qs_b.QsGraph;
     pub const PinnedRange = raw_qs_b.PinnedRange;
