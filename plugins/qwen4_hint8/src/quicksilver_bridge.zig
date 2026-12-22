@@ -1627,6 +1627,7 @@ var g_dir_splice_misses: std.atomic.Value(u64) = .init(0);
 var g_dir_eval_ns: std.atomic.Value(u64) = .init(0);
 var g_dir_eval_cnt: std.atomic.Value(u64) = .init(0);
 var g_dir_eph_cnt: std.atomic.Value(u64) = .init(0);
+var g_dir_pool_refused: std.atomic.Value(u64) = .init(0);
 var g_dir_profiled: std.atomic.Value(u32) = .init(0);
 var g_dir_reject_logged: std.atomic.Value(u32) = .init(0);
 
@@ -2450,17 +2451,18 @@ pub const DirectSession = struct {
             // Pick ONE ring index per round via the single-owner `chooseRingSlot` (core
             // `checkLiveQuiet`), retrying the alternate ring index once if core refuses.
             if (n_cand > 0) {
-                var ring_buf: [MAX_PATCH_TENSORS]RingSlotBinding = undefined;
+                var cand_tensors: [MAX_PATCH_TENSORS][OUT_POOL_RING_LEN]ext.Tensor = undefined;
                 for (cand_outs[0..n_cand], 0..) |co, pid| {
-                    ring_buf[pid] = .{ .patch_id = pid, .tensors = &co.shared_slot.tensors };
+                    cand_tensors[pid] = co.shared_slot.tensors;
                 }
-                const chosen_slot: ?usize = chooseRingSlot(
+                const chosen_slot: ?usize = chooseDirectRingSlot(
                     self.replay,
                     pref_slot,
                     patch_buf[0..n_cand],
-                    ring_buf[0..n_cand],
+                    cand_tensors[0..n_cand],
                     self.ctx.dev.vt.kind,
-                ) catch null;
+                    &g_dir_pool_refused,
+                );
                 if (chosen_slot) |slot| {
                     for (cand_outs[0..n_cand], 0..) |co, pid| {
                         out_pool_arrs[co.oi] = co.shared_slot.arrs[slot];
@@ -2593,10 +2595,11 @@ pub const DirectSession = struct {
                 const ev_ms = @as(f64, @floatFromInt(g_dir_eval_ns.swap(0, .monotonic))) / 1e6;
                 const ev_n = g_dir_eval_cnt.swap(0, .monotonic);
                 const eph_n = g_dir_eph_cnt.swap(0, .monotonic);
+                const pool_ref_n = g_dir_pool_refused.load(.monotonic);
                 const arena_mb = @as(f64, @floatFromInt(compacted_hw)) / (1024.0 * 1024.0);
                 raw_kit.log.info(
-                    "[qs-direct-break] per-round (cmds={d}, waves={d}, pooled={d}, arena={d:.1}MiB, splice={d}/{d}, eph={d}): sync={d:.2}ms bld={d:.2}ms (eval={d:.2}ms/{d}) sched={d:.2}ms enc={d:.2}ms wait={d:.2}ms (gpu_hw={d:.2}ms) mat={d:.2}ms ({d}t/{d:.1}MiB) tot={d:.2}ms\n",
-                    .{ self.replay.cmdCount(), sched.n_waves, n_pooled, arena_mb, sp_h, sp_h + sp_m, eph_n / 10, s_ms / 10.0, b_ms / 10.0, ev_ms / 10.0, ev_n / 10, sc_ms / 10.0, e_ms / 10.0, w_ms / 10.0, hw_ms / 10.0, m_ms / 10.0, up_n / 10, up_mb / 10.0, (s_ms + b_ms + sc_ms + e_ms + w_ms + m_ms) / 10.0 },
+                    "[qs-direct-break] per-round (cmds={d}, waves={d}, pooled={d}, pool_refused={d}, arena={d:.1}MiB, splice={d}/{d}, eph={d}): sync={d:.2}ms bld={d:.2}ms (eval={d:.2}ms/{d}) sched={d:.2}ms enc={d:.2}ms wait={d:.2}ms (gpu_hw={d:.2}ms) mat={d:.2}ms ({d}t/{d:.1}MiB) tot={d:.2}ms\n",
+                    .{ self.replay.cmdCount(), sched.n_waves, n_pooled, pool_ref_n, arena_mb, sp_h, sp_h + sp_m, eph_n / 10, s_ms / 10.0, b_ms / 10.0, ev_ms / 10.0, ev_n / 10, sc_ms / 10.0, e_ms / 10.0, w_ms / 10.0, hw_ms / 10.0, m_ms / 10.0, up_n / 10, up_mb / 10.0, (s_ms + b_ms + sc_ms + e_ms + w_ms + m_ms) / 10.0 },
                 );
             }
         }
@@ -3112,6 +3115,44 @@ pub fn chooseRingSlot(
         } else |_| {}
     }
     return ext.Error.UnsupportedOperation;
+}
+
+/// Caller helper for `DirectSession`: builds `RingSlotBinding` descriptors for candidate outputs
+/// and delegates to the single `chooseRingSlot`, counting and logging any refusal (never silent).
+pub fn chooseDirectRingSlot(
+    replay: *const ext.ReplayGraph,
+    pref_slot: usize,
+    patch_buf: []ext.Tensor,
+    cand_tensors: []const [OUT_POOL_RING_LEN]ext.Tensor,
+    vt_kind: qs.backend.BackendKind,
+    refused_counter: *std.atomic.Value(u64),
+) ?usize {
+    var ring_buf: [MAX_PATCH_TENSORS]RingSlotBinding = undefined;
+    if (cand_tensors.len > ring_buf.len or cand_tensors.len > patch_buf.len) {
+        const total = refused_counter.fetchAdd(1, .monotonic) + 1;
+        raw_kit.log.err(
+            "[qs-direct-pool] refused output pooling: candidates={d} exceeds limit={d} (total_refused={d})\n",
+            .{ cand_tensors.len, @min(ring_buf.len, patch_buf.len), total },
+        );
+        return null;
+    }
+    for (cand_tensors, 0..) |*tensors, pid| {
+        ring_buf[pid] = .{ .patch_id = pid, .tensors = tensors };
+    }
+    return chooseRingSlot(
+        replay,
+        pref_slot,
+        patch_buf[0..cand_tensors.len],
+        ring_buf[0..cand_tensors.len],
+        vt_kind,
+    ) catch |err| {
+        const total = refused_counter.fetchAdd(1, .monotonic) + 1;
+        raw_kit.log.err(
+            "[qs-direct-pool] chooseRingSlot refused {d} candidate outputs (pref_slot={d}, err={s}, total_refused={d})\n",
+            .{ cand_tensors.len, pref_slot, @errorName(err), total },
+        );
+        return null;
+    };
 }
 
 /// Test seam exercising the exact scheduler used by `DirectSession.executeAndMaterialize`.

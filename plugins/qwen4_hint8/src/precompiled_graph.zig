@@ -2665,3 +2665,113 @@ test "qwen4_hint8: CbC step 3 recordKernelWriteMask refuses mutation after first
     try qs_b.bridge_impl.recordKernelWriteMask(handle, 1 << 1);
     try testing.expectError(ext.Error.UnsupportedOperation, qs_b.bridge_impl.recordKernelWriteMask(handle, 0));
 }
+
+test "qwen4_hint8: P-R4 DirectSession multi-round ring-slot pooling pools outputs across rounds and counts refusals" {
+    if (comptime !kit.has_quicksilver) return;
+    const testing = std.testing;
+    const ext = kit.qs.ext;
+
+    const N_OUT: usize = 4;
+    var cap_sentinel: u64 = 0xCAFE;
+    const cap_raw: *anyopaque = @ptrCast(&cap_sentinel);
+    const vt = kit.qs.backend.stubVTable(.metal);
+    const dummy_pso: kit.qs.device.Pipeline = .{
+        .vt = &vt,
+        .raw = cap_raw,
+        .max_tg_threads = 256,
+        .simd_width = 32,
+        .static_tg_memory_bytes = null,
+        .math_mode = .fast,
+        .kernel_id = 0,
+    };
+
+    // Allocate 4 outputs × 2 ping-pong ring slots with distinct handles and distinct backing memory.
+    var slot_mem: [N_OUT][2][256]u8 align(16) = undefined;
+    var slot_handles: [N_OUT][2]u64 = undefined;
+    var cand_tensors: [N_OUT][2]ext.Tensor = undefined;
+    for (0..N_OUT) |oi| {
+        for (0..2) |si| {
+            @memset(&slot_mem[oi][si], 0);
+            slot_handles[oi][si] = @intCast(100 + oi * 2 + si);
+            cand_tensors[oi][si] = try ext.Tensor.initContiguous(
+                @ptrCast(&slot_handles[oi][si]),
+                0,
+                &slot_mem[oi][si],
+                &.{64},
+                .float32,
+            );
+        }
+    }
+
+    var allocs: [N_OUT]qs_b.bridge_impl.TestArenaAlloc = undefined;
+    for (0..N_OUT) |oi| {
+        allocs[oi] = .{ .old_off = oi * 256, .size = 256 };
+    }
+
+    var refused: std.atomic.Value(u64) = .init(0);
+    var prev_slot: ?usize = null;
+    var pref_slot: usize = 0;
+
+    // 4 consecutive DirectSession rounds: round k feeds round k-1's chosen ring outputs back
+    // as live external read-only `.buffer` inputs. Every round MUST pool all N_OUT outputs.
+    for (0..4) |round| {
+        var replay = ext.ReplayGraph.init(testing.allocator);
+        defer replay.deinit();
+        for (0..N_OUT) |oi| {
+            var b = replay.beginCmd();
+            if (prev_slot) |ps| {
+                try b.bindTensorReadOnly(0, cand_tensors[oi][ps]);
+            }
+            try b.bindTensor(1, try ext.Tensor.initContiguous(cap_raw, oi * 256, null, &.{64}, .float32));
+            try b.finish(dummy_pso, .{ 1, 1, 1 }, .{ 1, 1, 1 }, true, false);
+        }
+        var sched = try qs_b.bridge_impl.scheduleDirectReplayForTest(&replay, &allocs, cap_raw, true);
+        defer sched.deinit(testing.allocator);
+
+        var patch_buf: [N_OUT]ext.Tensor = undefined;
+        const chosen = qs_b.bridge_impl.chooseDirectRingSlot(
+            &replay,
+            pref_slot,
+            &patch_buf,
+            &cand_tensors,
+            .metal,
+            &refused,
+        );
+        try testing.expect(chosen != null);
+        const slot = chosen.?;
+        if (prev_slot) |ps| try testing.expect(slot != ps);
+        for (0..N_OUT) |oi| {
+            try testing.expectEqual(cand_tensors[oi][slot].mtl_buf, patch_buf[oi].mtl_buf);
+        }
+        // Keep pref_slot stuck at 0 on round 1 to also verify flip-to-alternate on live conflict.
+        pref_slot = if (round == 0) 0 else (slot + 1) % 2;
+        prev_slot = slot;
+    }
+    try testing.expectEqual(@as(u64, 0), refused.load(.monotonic));
+
+    // Refusal visibility: when BOTH slot 0 and slot 1 are live external inputs simultaneously,
+    // chooseDirectRingSlot MUST return null AND increment the refusal counter (never silent).
+    {
+        var replay = ext.ReplayGraph.init(testing.allocator);
+        defer replay.deinit();
+        var b = replay.beginCmd();
+        try b.bindTensorReadOnly(0, cand_tensors[0][0]);
+        try b.bindTensorReadOnly(1, cand_tensors[0][1]);
+        try b.bindTensor(2, try ext.Tensor.initContiguous(cap_raw, 0, null, &.{64}, .float32));
+        try b.finish(dummy_pso, .{ 1, 1, 1 }, .{ 1, 1, 1 }, true, false);
+        var sched = try qs_b.bridge_impl.scheduleDirectReplayForTest(&replay, &allocs, cap_raw, true);
+        defer sched.deinit(testing.allocator);
+
+        var patch_buf: [N_OUT]ext.Tensor = undefined;
+        const chosen = qs_b.bridge_impl.chooseDirectRingSlot(
+            &replay,
+            0,
+            &patch_buf,
+            &cand_tensors,
+            .metal,
+            &refused,
+        );
+        try testing.expectEqual(@as(?usize, null), chosen);
+        try testing.expectEqual(@as(u64, 1), refused.load(.monotonic));
+    }
+}
