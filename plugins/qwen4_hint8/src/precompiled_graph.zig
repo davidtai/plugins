@@ -2262,7 +2262,7 @@ test "qwen4_hint8: B1 (#1022) overlapping unequal WrapCache spans order whole->s
         }
     };
     const vt = FakeWrap.makeVt();
-    var wraps = kit.qs.WrapCache.initWithVTable(testing.allocator, &vt);
+    var wraps = kit.qs.WrapCache.initWithVTableAndHoldContext(testing.allocator, &vt, kit.qs.lifecycle.hold.fallbackContext());
     defer wraps.deinit();
 
     var dev_sentinel: u64 = 1;
