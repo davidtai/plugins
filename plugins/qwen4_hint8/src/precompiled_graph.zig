@@ -2410,8 +2410,7 @@ test "qwen4_hint8: B2 live patch alias check delegates to core ReplayGraph.check
             errdefer replay.deinit();
             {
                 var b0 = replay.beginCmd();
-                var p0 = compiled_patches[0];
-                p0.patch_id = 0;
+                const p0 = try compiled_patches[0].withPatch(0);
                 try b0.bindTensorReadOnly(0, p0);
                 if (ext_written) try b0.bindTensor(1, ext_t) else try b0.bindTensorReadOnly(1, ext_t);
                 try b0.bindTensor(2, try ext.Tensor.initContiguous(cap, 0, null, &.{16}, .float32));
@@ -2419,8 +2418,7 @@ test "qwen4_hint8: B2 live patch alias check delegates to core ReplayGraph.check
             }
             {
                 var b1 = replay.beginCmd();
-                var p1 = compiled_patches[1];
-                p1.patch_id = 1;
+                const p1 = try compiled_patches[1].withPatch(1);
                 if (patch1_written) try b1.bindTensor(0, p1) else try b1.bindTensorReadOnly(0, p1);
                 try b1.bindTensor(1, try ext.Tensor.initContiguous(cap, 256, null, &.{16}, .float32));
                 try b1.finish(pso, .{ 1, 1, 1 }, .{ 1, 1, 1 }, true, false);
@@ -2431,12 +2429,8 @@ test "qwen4_hint8: B2 live patch alias check delegates to core ReplayGraph.check
         }
     }.run;
 
-    var t_alias_same_handle = t_a;
-    t_alias_same_handle.mtl_buf = @ptrCast(&h_ext);
-    t_alias_same_handle.host_ptr = &buf_ext;
-    var t_alias_host_overlap = t_a;
-    t_alias_host_overlap.mtl_buf = @ptrCast(&h_ext_dup);
-    t_alias_host_overlap.host_ptr = buf_ext[512..].ptr;
+    const t_alias_same_handle = try t_a.rebindBuffer(@ptrCast(&h_ext), &buf_ext, 0, t_a.owner);
+    const t_alias_host_overlap = try t_a.rebindBuffer(@ptrCast(&h_ext_dup), buf_ext[512..].ptr, 0, t_a.owner);
 
     // Cases 1–4: ext written, patch 1 written, compile-time disjoint patches [t_a, t_b].
     {
@@ -2527,8 +2521,7 @@ test "qwen4_hint8: R2 DirectSession splice updates host_lo/host_hi from live inp
         .kernel_id = 0,
     };
 
-    var t_cap_a = try ext.Tensor.initContiguous(@ptrCast(&h_a), 0, &buf_a, &.{1024}, .float32);
-    t_cap_a.patch_id = 0;
+    const t_cap_a = try (try ext.Tensor.initContiguous(@ptrCast(&h_a), 0, &buf_a, &.{1024}, .float32)).withPatch(0);
     const t_live_b = try ext.Tensor.initContiguous(@ptrCast(&h_b), 0, &buf_b, &.{1024}, .float32);
     const t_writer_b = try ext.Tensor.initContiguous(@ptrCast(&h_writer_b), 0, &buf_b, &.{1024}, .float32);
     const t_writer_a = try ext.Tensor.initContiguous(@ptrCast(&h_writer_a), 0, &buf_a, &.{1024}, .float32);
@@ -2621,8 +2614,7 @@ test "qwen4_hint8: P-R3 ring-slot chooser flips to alternate slot when live inpu
     defer replay.deinit();
     {
         var b0 = replay.beginCmd();
-        var p0 = t_slot1;
-        p0.patch_id = 0;
+        const p0 = try t_slot1.withPatch(0);
         try b0.bindTensorReadOnly(0, p0);
         try b0.bindTensor(1, try ext.Tensor.initContiguous(cap_raw, 0, null, &.{64}, .float32));
         try b0.finish(dummy_pso, .{ 1, 1, 1 }, .{ 1, 1, 1 }, true, false);
@@ -2648,7 +2640,7 @@ test "qwen4_hint8: P-R3 ring-slot chooser flips to alternate slot when live inpu
         .metal,
     );
     try testing.expectEqual(@as(usize, 1), chosen);
-    try testing.expectEqual(t_slot1.mtl_buf, patch_buf[1].mtl_buf);
+    try testing.expectEqual(t_slot1.mtlBuf(), patch_buf[1].mtlBuf());
 }
 
 test "qwen4_hint8: CbC step 3 recordKernelWriteMask refuses mutation after first apply" {
@@ -2741,7 +2733,7 @@ test "qwen4_hint8: P-R4 DirectSession multi-round ring-slot pooling pools output
         const slot = chosen.?;
         if (prev_slot) |ps| try testing.expect(slot != ps);
         for (0..N_OUT) |oi| {
-            try testing.expectEqual(cand_tensors[oi][slot].mtl_buf, patch_buf[oi].mtl_buf);
+            try testing.expectEqual(cand_tensors[oi][slot].mtlBuf(), patch_buf[oi].mtlBuf());
         }
         // Keep pref_slot stuck at 0 on round 1 to also verify flip-to-alternate on live conflict.
         pref_slot = if (round == 0) 0 else (slot + 1) % 2;
