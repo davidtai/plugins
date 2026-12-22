@@ -196,7 +196,8 @@ fn addQsEngineTarget(
 ) void {
     const qs_step = b.step("qs-engine", "Build zero-MLX Quicksilver qs_engine_v1 dylib (requires -Dquicksilver=true)");
     const qs_spec_test_step = b.step("qs-spec-test", "Run pure-Zig RoundSession scheduler unit tests (uses kit rounds.zig + qpk-installed mtp_lookup.zig)");
-    const qs_test_step = b.step("qs-engine-test", "Run RoundSession tests + plain zero-MLX dlopen ABI test on libqwen4_hint8_qs.dylib");
+    const qs_cpu_test_step = b.step("qs-cpu-test", "Run pure-Zig CPU tests (qs_engine_abi, qs_sampler, qs_inbox, spec_session; works with -Dquicksilver=false)");
+    const qs_test_step = b.step("qs-engine-test", "Run CPU tests + plain zero-MLX dlopen ABI test on libqwen4_hint8_qs.dylib");
 
     const mlx_serve_spec_opt = b.option(
         []const u8,
@@ -278,6 +279,11 @@ fn addQsEngineTarget(
         .root_module = qs_engine_abi_mod,
     });
     const run_abi_test = b.addRunArtifact(abi_test);
+
+    qs_cpu_test_step.dependOn(&run_abi_test.step);
+    qs_cpu_test_step.dependOn(&run_sampler_test.step);
+    qs_cpu_test_step.dependOn(&run_inbox_test.step);
+    qs_cpu_test_step.dependOn(&run_spec_test.step);
 
     if (!has_quicksilver) {
         const fail = b.addFail("qs-engine requires -Dquicksilver=true");

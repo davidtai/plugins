@@ -158,6 +158,28 @@ test "qs_engine_v1: dlopen zero-MLX dylib, ABI layout, probe, context_for, and f
     try testing.expect(qs_tbl.open(&o_open_mem_small, &info, &v) == null);
     try testing.expectEqual(qe.Verdict.Code.too_large, v.code);
 
+    // 3b. open: fail closed on malformed `generation_config.json` (never silently drop EOS ids).
+    {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try tmp.dir.writeFile(std.Io.Threaded.global_single_threaded.io(), .{
+            .sub_path = "config.json",
+            .data = qwen4_hint8_cfg,
+        });
+        try tmp.dir.writeFile(std.Io.Threaded.global_single_threaded.io(), .{
+            .sub_path = "generation_config.json",
+            .data = "{not valid json",
+        });
+        const tmp_path = try tmp.dir.realPathFileAlloc(std.Io.Threaded.global_single_threaded.io(), ".", testing.allocator);
+        defer testing.allocator.free(tmp_path);
+
+        var o_bad_gen = o_ctx;
+        o_bad_gen.model_dir = qe.Str.of(tmp_path);
+        v = .{};
+        try testing.expect(qs_tbl.open(&o_bad_gen, &info, &v) == null);
+        try testing.expectEqual(qe.Verdict.Code.failed, v.code);
+    }
+
     // 4. Fail-closed capability checks for undeclared capabilities.
     const declared_caps: qe.Caps = .{ .penalties = true, .logit_bias = true, .logprobs = true, .drafts = true };
     const prompt = [_]u32{ 1, 2, 3 };
@@ -168,7 +190,9 @@ test "qs_engine_v1: dlopen zero-MLX dylib, ABI layout, probe, context_for, and f
     try testing.expectEqualStrings("Caps.grammar is not declared by this engine for this model", qe.items(u8, ref_g.why));
 
     // 5. Real dylib C-ABI `submit` refuses invalid Sampling parameters (B3).
-    var dummy_eng: u64 = 0;
+    // `cSubmit` validates `r.sampling` before casting or dereferencing `e`, so every
+    // invalid case below must return `.unsupported` without touching the sentinel pointer.
+    var uninit_sentinel: usize = 0;
     const dummy_sink: qe.Sink = .{ .ctx = &host_dummy, .event = noopEvent };
     const bad_samplings = [_]qe.Sampling{
         .{ .temperature = 0.7, .top_p = 0.0 },
@@ -183,7 +207,7 @@ test "qs_engine_v1: dlopen zero-MLX dylib, ABI layout, probe, context_for, and f
             .max_tokens = 4,
             .sampling = s,
         };
-        const sv = qs_tbl.submit(@ptrCast(&dummy_eng), idx, &bad_req, dummy_sink);
+        const sv = qs_tbl.submit(@ptrCast(&uninit_sentinel), idx, &bad_req, dummy_sink);
         try testing.expectEqual(qe.Verdict.Code.unsupported, sv.code);
     }
 }

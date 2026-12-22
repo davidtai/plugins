@@ -97,29 +97,41 @@ fn sumSafetensorsBytes(model_dir: []const u8) u64 {
     return total;
 }
 
-fn parseGenerationEos(allocator: Allocator, model_dir: []const u8, eos_list: *std.ArrayListUnmanaged(u32)) void {
+fn parseGenerationEos(allocator: Allocator, model_dir: []const u8, eos_list: *std.ArrayListUnmanaged(u32)) !void {
     if (model_dir.len == 0) return;
-    const raw = readFileInDirAlloc(allocator, model_dir, "generation_config.json", 1024 * 1024) catch return;
+    const raw = readFileInDirAlloc(allocator, model_dir, "generation_config.json", 1024 * 1024) catch |err| switch (err) {
+        error.FileNotFound => return,
+        else => {
+            log.err("[qwen4_hint8/eos] generation_config.json unreadable ({s}); refusing load\n", .{@errorName(err)});
+            return err;
+        },
+    };
     defer allocator.free(raw);
-    var parsed = std.json.parseFromSlice(std.json.Value, allocator, raw, .{}) catch return;
+    var parsed = std.json.parseFromSlice(std.json.Value, allocator, raw, .{}) catch |err| {
+        log.err("[qwen4_hint8/eos] generation_config.json parse failed ({s}); refusing load\n", .{@errorName(err)});
+        return err;
+    };
     defer parsed.deinit();
-    if (parsed.value != .object) return;
+    if (parsed.value != .object) {
+        log.err("[qwen4_hint8/eos] generation_config.json root is not a JSON object; refusing load\n", .{});
+        return error.InvalidGenerationConfig;
+    }
     const ev = parsed.value.object.get("eos_token_id") orelse return;
     switch (ev) {
         .integer => |i| {
             if (i >= 0) {
-                const id: u32 = std.math.cast(u32, i) orelse return;
+                const id: u32 = std.math.cast(u32, i) orelse return error.InvalidGenerationConfig;
                 if (std.mem.indexOfScalar(u32, eos_list.items, id) == null) {
-                    eos_list.append(allocator, id) catch {};
+                    try eos_list.append(allocator, id);
                 }
             }
         },
         .array => |arr| {
             for (arr.items) |item| {
                 if (item == .integer and item.integer >= 0) {
-                    const id: u32 = std.math.cast(u32, item.integer) orelse continue;
+                    const id: u32 = std.math.cast(u32, item.integer) orelse return error.InvalidGenerationConfig;
                     if (std.mem.indexOfScalar(u32, eos_list.items, id) == null) {
-                        eos_list.append(allocator, id) catch {};
+                        try eos_list.append(allocator, id);
                     }
                 }
             }
@@ -585,12 +597,14 @@ const Qwen4Engine = struct {
             self.inbox.markWorkerExited(self.host);
             return;
         }
+        const drafts_ready = self.draft_active and (self.ladder != null);
+        self.caps.drafts = drafts_ready;
         self.refreshMemorySnapshot();
 
         const startup_msg = std.fmt.bufPrint(
             &self.startup_buf,
             "qwen4_hint8 zero-mlx quicksilver (ctx={d}, prefill_chunk={d}, drafts={s})",
-            .{ self.context_window, self.prefill_chunk, if (self.draft_active) "on" else "off" },
+            .{ self.context_window, self.prefill_chunk, if (drafts_ready) "on" else "off" },
         ) catch "qwen4_hint8 zero-mlx quicksilver";
         self.startup_len = startup_msg.len;
 
@@ -604,7 +618,7 @@ const Qwen4Engine = struct {
                 self.vocab_size,
                 self.context_window,
                 self.prefill_chunk,
-                if (self.draft_active) "true" else "false",
+                if (drafts_ready) "true" else "false",
             },
         ) catch "{}";
         self.props_len = props_msg.len;
@@ -696,14 +710,26 @@ const Qwen4Engine = struct {
         const slot_id: u32 = 0;
         defer sv.releaseSlot(slot_id);
 
-        const nc = sv.nativeCacheFor(slot_id) catch return;
+        const nc = sv.nativeCacheFor(slot_id) catch |err| {
+            log.warn("[qwen4_hint8/rounds] startup calibration nativeCacheFor failed ({s}); speculation disabled\n", .{@errorName(err)});
+            return;
+        };
         nc.resetKeepCapacity();
-        const slot = sv.slotFor(slot_id) catch return;
-        const ms = sv.mtpSlotFor(slot_id) catch return;
+        const slot = sv.slotFor(slot_id) catch |err| {
+            log.warn("[qwen4_hint8/rounds] startup calibration slotFor failed ({s}); speculation disabled\n", .{@errorName(err)});
+            return;
+        };
+        const ms = sv.mtpSlotFor(slot_id) catch |err| {
+            log.warn("[qwen4_hint8/rounds] startup calibration mtpSlotFor failed ({s}); speculation disabled\n", .{@errorName(err)});
+            return;
+        };
         const mw_opt: ?*const mtp_mod.MtpWeights = if (sv.loaded.mtp) |*m| m else null;
 
         const prompt_len: u32 = 1280;
-        const synth = self.allocator.alloc(u32, prompt_len) catch return;
+        const synth = self.allocator.alloc(u32, prompt_len) catch |err| {
+            log.warn("[qwen4_hint8/rounds] startup calibration synth alloc failed ({s}); speculation disabled\n", .{@errorName(err)});
+            return;
+        };
         defer self.allocator.free(synth);
         const mod_v: u32 = @max(1, @min(self.vocab_size, 1000));
         for (synth, 0..) |*t, i| t.* = 3 + @as(u32, @intCast(i % mod_v));
@@ -1781,7 +1807,11 @@ fn cOpen(o: *const qe.Open, info: *qe.Info, out: *qe.Verdict) callconv(.c) ?*any
             return null;
         };
     }
-    parseGenerationEos(gpa, model_dir, &eos_list);
+    parseGenerationEos(gpa, model_dir, &eos_list) catch |err| {
+        gpa.destroy(c);
+        out.* = qe.Verdict.named(.failed, @errorName(err));
+        return null;
+    };
     const eos_owned = eos_list.toOwnedSlice(gpa) catch {
         gpa.destroy(c);
         out.* = qe.Verdict.refuse(.failed, "qwen4_hint8: out of memory");

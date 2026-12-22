@@ -307,12 +307,13 @@ fn buildDistribution(
     var max_tok: u32 = 0;
     var any_finite = false;
     var any_pos_inf = false;
+    var pos_inf_tok: u32 = 0;
     for (logits, 0..) |v, i| {
         if (std.math.isNan(v)) continue;
         if (std.math.isPositiveInf(v)) {
             if (!any_pos_inf) {
                 any_pos_inf = true;
-                max_tok = @intCast(i);
+                pos_inf_tok = @intCast(i);
             }
             continue;
         }
@@ -326,7 +327,7 @@ fn buildDistribution(
         }
     }
     if (any_pos_inf) {
-        try scratch.candidates.append(gpa, .{ .token = max_tok, .val = std.math.inf(f32) });
+        try scratch.candidates.append(gpa, .{ .token = pos_inf_tok, .val = std.math.inf(f32) });
         try scratch.probs.append(gpa, 1.0);
         return 1;
     }
@@ -721,6 +722,35 @@ test "qs_sampler: all-NaN logits fail closed with NonFiniteLogits" {
 
     try testing.expectError(error.NonFiniteLogits, sample(testing.allocator, &nan_logits, .{ .temperature = 1.0 }, &rng, &scratch));
     try testing.expectError(error.NonFiniteLogits, sample(testing.allocator, &nan_logits, .{ .temperature = 1.0, .top_k = 2 }, &rng, &scratch));
+}
+
+test "qs_sampler (R2-1/N9): +inf followed by finite, min_p alone, and top_k alone" {
+    const testing = std.testing;
+    var scratch: SamplerScratch = .{};
+    defer scratch.deinit(testing.allocator);
+    var rng = Philox4x32.init(55);
+
+    // [+inf, 1.0] with top_p < 1 MUST select token 0 (+inf), never overwritten by trailing finite 1.0.
+    const inf_logits = [_]f32{ std.math.inf(f32), 1.0, 2.0 };
+    const m_inf = try buildDistribution(testing.allocator, &inf_logits, .{ .temperature = 1.0, .top_p = 0.5 }, &scratch);
+    try testing.expectEqual(@as(usize, 1), m_inf);
+    try testing.expectEqual(@as(u32, 0), scratch.candidates.items[0].token);
+    try testing.expectEqual(@as(u32, 0), try sample(testing.allocator, &inf_logits, .{ .temperature = 1.0, .top_p = 0.5 }, &rng, &scratch));
+
+    // min_p alone (top_p = 1.0, top_k = 0): probs [0.50, 0.30, 0.15, 0.05], min_p = 0.25 -> thresh 0.125 keeps {0, 1, 2}.
+    const mp_logits = [_]f32{ @log(@as(f32, 0.50)), @log(@as(f32, 0.30)), @log(@as(f32, 0.15)), @log(@as(f32, 0.05)) };
+    const m_mp = try buildDistribution(testing.allocator, &mp_logits, .{ .temperature = 1.0, .top_p = 1.0, .min_p = 0.25 }, &scratch);
+    try testing.expectEqual(@as(usize, 3), m_mp);
+    try testing.expectEqual(@as(u32, 0), scratch.candidates.items[0].token);
+    try testing.expectEqual(@as(u32, 1), scratch.candidates.items[1].token);
+    try testing.expectEqual(@as(u32, 2), scratch.candidates.items[2].token);
+
+    // top_k = 2 alone with tie on rank 2 (ascending token id wins: token 1 beats token 3).
+    const tk_logits = [_]f32{ 1.0, 2.0, 3.0, 2.0 };
+    const m_tk = try buildDistribution(testing.allocator, &tk_logits, .{ .temperature = 1.0, .top_k = 2, .top_p = 1.0 }, &scratch);
+    try testing.expectEqual(@as(usize, 2), m_tk);
+    try testing.expectEqual(@as(u32, 2), scratch.candidates.items[0].token);
+    try testing.expectEqual(@as(u32, 1), scratch.candidates.items[1].token);
 }
 
 test "qs_sampler: penalties, logit_bias, and computeLogprob exact math + tie-break" {

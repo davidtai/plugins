@@ -144,6 +144,7 @@ pub const RequestInbox = struct {
 
     pub fn deinit(self: *RequestInbox) void {
         std.debug.assert(self.reqs.items.len == 0);
+        std.debug.assert(self.trim_head == null);
         self.reqs.deinit(self.allocator);
     }
 
@@ -576,4 +577,41 @@ test "qs_inbox: cancel while queued, close with queued, queue-full, caps, and de
     try testing.expect(r11.isCancelled());
     inbox.complete(r11, .cancelled, .{}, sink_state.host());
     try testing.expect(inbox.isClosingAndDrained());
+}
+
+test "qs_inbox (N9): cancel running request and blocking trim completes / unblocks on exit" {
+    const testing = std.testing;
+    var inbox: RequestInbox = .{ .allocator = testing.allocator };
+    defer inbox.deinit();
+
+    var sink_state: TestSinkState = .{};
+    const caps: qe.Caps = .{ .penalties = true, .logit_bias = true, .logprobs = true, .drafts = true };
+    const prompt = [_]u32{ 1, 2, 3 };
+    const req_ok: qe.Request = .{ .prompt = qe.span(u32, &prompt), .max_tokens = 4 };
+
+    // Cancel a request AFTER worker has popped it (state == .running).
+    try testing.expect(inbox.submit(caps, 1024, 20, &req_ok, sink_state.sink()).isOk());
+    const running = inbox.nextWaiting(false).?;
+    try testing.expect(!running.isCancelled());
+    inbox.cancel(20);
+    try testing.expect(running.isCancelled());
+    inbox.complete(running, .cancelled, .{}, sink_state.host());
+    try testing.expectEqual(qe.Reason.cancelled, sink_state.last_reason);
+
+    // Blocking trim completed by worker thread returns exact freed bytes.
+    const TrimWorker = struct {
+        fn run(ib: *RequestInbox) void {
+            while (true) {
+                if (ib.popTrim()) |tr| {
+                    ib.finishTrim(tr, tr.want_bytes / 2);
+                    return;
+                }
+                std.atomic.spinLoopHint();
+            }
+        }
+    };
+    const t = try std.Thread.spawn(.{}, TrimWorker.run, .{&inbox});
+    const freed = inbox.requestTrimBlocking(8192);
+    t.join();
+    try testing.expectEqual(@as(u64, 4096), freed);
 }

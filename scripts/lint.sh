@@ -127,6 +127,48 @@ for d in sorted((root / "plugins").glob("*/")):
             bad.append(f"plugins/{n}/build.zig.zon: .name must be .{n}")
         if '.path = "../../.kit/kit"' not in z:
             bad.append(f"plugins/{n}/build.zig.zon: the kit dependency must be .path = \"../../.kit/kit\"")
+        # Single-owner Quicksilver ABI/runtime pin rule: when a plugin pins Quicksilver in
+        # build.zig.zon AND pulls Quicksilver files via quickpack, every pin must match.
+        qs_zon_m = re.search(r"quicksilver-ai/quicksilver/archive/([0-9a-f]{40})\.tar\.gz", z)
+        qpy = d / "quickpack.yaml"
+        qpl = d / "quickpack.lock"
+        if qs_zon_m and (qpy.exists() or qpl.exists()):
+            zon_rev = qs_zon_m.group(1)
+            if qpy.exists():
+                y_text = qpy.read_text()
+                for m in re.finditer(
+                    r"repo:\s*quicksilver-ai/quicksilver\b[\s\S]*?(?=\n\s{0,2}\S|\Z)",
+                    y_text,
+                ):
+                    rev_m = re.search(r'rev:\s*"?([0-9a-f]{40})"?', m.group(0))
+                    if not rev_m:
+                        bad.append(f"plugins/{n}/quickpack.yaml: quicksilver-ai/quicksilver entry missing 40-char rev")
+                    elif rev_m.group(1) != zon_rev:
+                        bad.append(
+                            f"plugins/{n}/quickpack.yaml: quicksilver rev {rev_m.group(1)[:12]} != "
+                            f"build.zig.zon {zon_rev[:12]}"
+                        )
+            if qpl.exists():
+                l_text = qpl.read_text()
+                for m in re.finditer(
+                    r"resolved:\s*git\+https://github\.com/quicksilver-ai/quicksilver\.git\b[\s\S]*?(?=\n\s{0,6}[a-zA-Z0-9_-]+:\s*\n\s+kind:|\Z)",
+                    l_text,
+                ):
+                    block = m.group(0)
+                    c_m = re.search(r"\bcommit:\s*([0-9a-f]{40})\b", block)
+                    w_m = re.search(r"\bwant:\s*rev:([0-9a-f]{40})\b", block)
+                    if not c_m:
+                        bad.append(f"plugins/{n}/quickpack.lock: quicksilver entry missing 40-char commit")
+                    elif c_m.group(1) != zon_rev:
+                        bad.append(
+                            f"plugins/{n}/quickpack.lock: quicksilver commit {c_m.group(1)[:12]} != "
+                            f"build.zig.zon {zon_rev[:12]}"
+                        )
+                    if w_m and w_m.group(1) != zon_rev:
+                        bad.append(
+                            f"plugins/{n}/quickpack.lock: quicksilver want rev {w_m.group(1)[:12]} != "
+                            f"build.zig.zon {zon_rev[:12]}"
+                        )
 # A plugin reads a pack's safetensors through the kit's weight reader (kit.weights.load: loadWeightsSingleFile,
 # readSafetensors), which reads past the page cache on macOS. MLX's own reader leaves every byte it copies in the
 # page cache beside the MLX buffer that keeps it: up to twice the pack at the load's peak. Tests and fixtures may read
