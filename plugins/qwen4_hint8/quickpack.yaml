@@ -14,6 +14,6 @@ libs:
     source: github
     repo: quicksilver-ai/quicksilver
     files: [packages/quickengine/src/engine_abi.zig]
-    rev: "a8273afd46b52952f554110d6e67c71608fb7036"
+    rev: "80109c30abad4cab16b74d712fa2f2d4dfdef1e3"
     endpoints: [metal]
     adapter: adapters/quicksilver-engine-abi.yaml
