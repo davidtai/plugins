@@ -1328,8 +1328,11 @@ const Qwen4Engine = struct {
         }
 
         // ── Phase 1: Prefill via `model_mod.forward` (exact `mlx-serve` calling sequence) ──
-        // Match `mlx-serve` `generate/init.zig` + `plugin/driver.zig`:
-        //   1A. Prefill `prompt[0 .. prompt_len - 1]` with `.mode = .prefill`, `.logits = .none`.
+        // Match `mlx-serve` `generate/init.zig:573` + `plugin/driver.zig:1356-1361,1600-1619`:
+        //   1A. Prefill `prompt[0 .. prompt_len - 1]` with `.mode = .prefill`,
+        //       `.eval_every = 4` (`PREFILL_EVAL_CADENCE_DEFAULT`, enables 4-layer async eval pipelining),
+        //       and `.logits = .last_row` on the final chunk (`end == prefix_len`, so `model.zig:2035`
+        //       slices `h` to `mixer_seq = 1` instead of running `hcReadPending` over all `N-1` rows).
         //   1B. Forward final prompt token `prompt[prompt_len - 1]` with `.mode = .decode`,
         //       `.logits = .last_row`, `.rows = 1`, `.prefill = true`, so row `N-1` takes the
         //       identical decode kernel path as `mlx-serve`.
@@ -1337,6 +1340,7 @@ const Qwen4Engine = struct {
         mtp_mod.clearLazyGdnCommitForModel(@intFromPtr(&sv.loaded));
         mtp_mod.clearBatchDf2OverlapForModel(@intFromPtr(&sv.loaded));
 
+        const t_p1a_start = nowNs();
         const prefix_len: u32 = prompt_len - 1;
         var pos: u32 = 0;
         while (pos < prefix_len) {
@@ -1345,6 +1349,7 @@ const Qwen4Engine = struct {
                 return;
             }
             const step_len: u32 = @min(chunk_size, prefix_len - pos);
+            const is_last_chunk = (pos + step_len >= prefix_len);
 
             var slot_arr = [_]u32{slot_id};
             var pos_arr = [_]u32{pos};
@@ -1352,13 +1357,14 @@ const Qwen4Engine = struct {
 
             const f: plugin_abi.Forward = .{
                 .mode = .prefill,
-                .logits = .none,
+                .logits = if (is_last_chunk) .last_row else .none,
                 .rows = step_len,
                 .tokens = plugin_abi.Span(u32).of(req.prompt[pos .. pos + step_len]),
                 .slots = plugin_abi.Span(u32).of(&slot_arr),
                 .positions = plugin_abi.Span(u32).of(&pos_arr),
                 .caches = plugin_abi.Span(plugin_abi.Handle).of(&cache_arr),
                 .cache_ops = &native_cache_mod.ops,
+                .eval_every = if (step_len >= 32) 4 else 0,
                 .prefill = true,
             };
             var out: plugin_abi.ForwardOut = .{};
@@ -1378,6 +1384,7 @@ const Qwen4Engine = struct {
             progress_done += step_len;
             self.reportProgress(.prefill_done, @intCast(step_len));
         }
+        const t_p1a_end = nowNs();
 
         if (req.isCancelled()) {
             self.inbox.complete(req, .cancelled, .{}, self.host);
@@ -1388,6 +1395,8 @@ const Qwen4Engine = struct {
         const use_gpu_argmax_p1b = is_greedy_unshaped and req.logprobs == 0;
 
         // Phase 1B: final prompt token (`rows = 1`, `.mode = .decode`, `.logits = .last_row`, `.prefill = true`).
+        const t_p1b_start = nowNs();
+        var t_p1b_fwd_end: u64 = t_p1b_start;
         var first_tok: u32 = 0;
         {
             var slot_arr = [_]u32{slot_id};
@@ -1417,6 +1426,7 @@ const Qwen4Engine = struct {
                 if (out_last.logits.ctx != null) _ = mlx.mlx_array_free(.{ .ctx = out_last.logits.ctx });
                 if (out_last.hidden.ctx != null) _ = mlx.mlx_array_free(.{ .ctx = out_last.hidden.ctx });
             }
+            t_p1b_fwd_end = nowNs();
 
             if (use_gpu_argmax_p1b) {
                 first_tok = gpuArgmaxSuppressed(.{ .ctx = out_last.logits.ctx }, self.suppress_mask_arr, sv.loaded.s) catch |e| {
@@ -1435,20 +1445,16 @@ const Qwen4Engine = struct {
             self.refreshMemorySnapshot();
             self.reportProgress(.prefill_done, 1);
         }
+        const t_p1b_end = nowNs();
 
         if (req.isCancelled()) {
             self.inbox.complete(req, .cancelled, .{}, self.host);
             return;
         }
 
-        req.prefill_end_ns = nowNs();
+        req.prefill_end_ns = t_p1b_end;
         req.stats.prefill_ns = req.prefill_end_ns -| req.t0_ns;
         req.did_prefill = true;
-        if (roundTraceEnabled()) {
-            log.info("[qs_prefill] prompt={d} engine_prefill_ms={d:.2}\n", .{
-                prompt_len, @as(f64, @floatFromInt(req.stats.prefill_ns)) / 1_000_000.0,
-            });
-        }
 
         const pre_ev: qe.Event = .{
             .kind = .prefilled,
@@ -1467,6 +1473,8 @@ const Qwen4Engine = struct {
             return;
         }
 
+        // Initialize RoundSession WITHOUT indexing `req.prompt` yet so `t1` reaches the client sink
+        // immediately (matching `mlx-serve`, which indexes `mtpLookupIndex` lazily on round 1 after TTFT).
         var session = spec_session.RoundSession.init(self.allocator, .{
             .arm = arm,
             .raw_native_block = self.parsed.spec.native_block,
@@ -1475,6 +1483,7 @@ const Qwen4Engine = struct {
             .max_tokens = req.max_tokens,
             .context_window = self.context_window,
             .prompt = req.prompt,
+            .defer_prompt_index = true,
         }) catch |e| {
             self.inbox.complete(req, .failed, qe.Verdict.named(.failed, @errorName(e)), self.host);
             return;
@@ -1509,11 +1518,27 @@ const Qwen4Engine = struct {
                 self.inbox.complete(req, .failed, qe.Verdict.named(.failed, @errorName(e)), self.host);
                 return;
             };
+            if (roundTraceEnabled()) {
+                const t_emit = nowNs();
+                log.info("[qs_prefill] prompt={d} p1a_ms={d:.2} p1b_fwd_ms={d:.2} p1b_arg_ms={d:.2} emit_t1_ms={d:.2} engine_prefill_ms={d:.2}\n", .{
+                    prompt_len,
+                    @as(f64, @floatFromInt(t_p1a_end -| t_p1a_start)) / 1_000_000.0,
+                    @as(f64, @floatFromInt(t_p1b_fwd_end -| t_p1b_start)) / 1_000_000.0,
+                    @as(f64, @floatFromInt(t_p1b_end -| t_p1b_fwd_end)) / 1_000_000.0,
+                    @as(f64, @floatFromInt(t_emit -| t_p1b_end)) / 1_000_000.0,
+                    @as(f64, @floatFromInt(t_emit -| req.t0_ns)) / 1_000_000.0,
+                });
+            }
             if (maybe_reason) |reason| {
                 self.inbox.complete(req, reason, .{}, self.host);
                 return;
             }
         }
+        // Populate prompt lookup index AFTER `t1` has been flushed to the client sink (off TTFT path).
+        session.indexPrompt(req.prompt) catch |e| {
+            self.inbox.complete(req, .failed, qe.Verdict.named(.failed, @errorName(e)), self.host);
+            return;
+        };
 
         // ── Phase 2: Single-Owner `RoundSession` Decode Loop (Speculative or Plain) ──
         const mw_opt: ?*const mtp_mod.MtpWeights = if (sv.loaded.mtp) |*m| m else null;

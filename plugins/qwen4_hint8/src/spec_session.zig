@@ -75,6 +75,9 @@ pub const InitOptions = struct {
     max_tokens: u32,
     context_window: u32,
     prompt: []const u32,
+    /// When true, `init` records `pos = prompt.len` without indexing `prompt` into `lookup` yet;
+    /// caller MUST call `indexPrompt(prompt)` right after emitting `t1` (off the TTFT critical path).
+    defer_prompt_index: bool = false,
 };
 
 pub const RoundSession = struct {
@@ -92,7 +95,7 @@ pub const RoundSession = struct {
     pub fn init(allocator: std.mem.Allocator, opts: InitOptions) !RoundSession {
         var lookup = mtp_lookup.Index.init(allocator);
         errdefer lookup.deinit();
-        if (opts.arm != .off and opts.prompt.len > 0) {
+        if (!opts.defer_prompt_index and opts.arm != .off and opts.prompt.len > 0) {
             try lookup.extend(opts.prompt);
         }
         const policy: Policy = if (opts.every_round)
@@ -118,6 +121,12 @@ pub const RoundSession = struct {
 
     pub fn deinit(self: *RoundSession) void {
         self.lookup.deinit();
+    }
+
+    pub fn indexPrompt(self: *RoundSession, prompt: []const u32) !void {
+        if (self.arm != .off and prompt.len > 0) {
+            try self.lookup.extend(prompt);
+        }
     }
 
     /// True while another decode step can legally emit tokens within `[0, max_tokens)` and `[0, context_window)`.
