@@ -1008,11 +1008,7 @@ pub const ModelFingerprint = struct {
 
     pub fn hashWithSeed(self: ModelFingerprint, seed: u64) u64 {
         var h = std.hash.Wyhash.init(seed);
-        std.hash.autoHash(&h, self.layers_ptr);
-        std.hash.autoHash(&h, self.layers_len);
-        std.hash.autoHash(&h, @intFromPtr(self.embed_ctx));
-        std.hash.autoHash(&h, @intFromPtr(self.s_ctx));
-        std.hash.autoHash(&h, @intFromPtr(self.layer0_norm_ctx));
+        std.hash.autoHash(&h, self);
         return h.final();
     }
 };
@@ -1029,14 +1025,7 @@ pub const SegmentKey = struct {
 
     pub fn hashWithSeed(self: SegmentKey, seed: u64) u64 {
         var h = std.hash.Wyhash.init(seed);
-        std.hash.autoHash(&h, self.extra);
-        std.hash.autoHash(&h, self.flags_a);
-        std.hash.autoHash(&h, self.flags_b);
-        std.hash.autoHash(&h, self.seg_idx);
-        std.hash.autoHash(&h, self.batch_rows);
-        std.hash.autoHash(&h, self.w_rows);
-        std.hash.autoHash(&h, self.kind);
-        std.hash.autoHash(&h, self.qsa_mode);
+        std.hash.autoHash(&h, self);
         return h.final();
     }
 

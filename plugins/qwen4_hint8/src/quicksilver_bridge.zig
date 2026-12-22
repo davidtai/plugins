@@ -1545,7 +1545,7 @@ pub const DirectSegInSig = struct {
     shape: [ext.types.MAX_DIMS]i32,
     strides: [ext.types.MAX_DIMS]i64,
 
-    pub fn fromTensor(t: ext.Tensor) DirectSegInSig {
+    fn fromTensor(t: ext.Tensor) DirectSegInSig {
         var sh: [ext.types.MAX_DIMS]i32 = @splat(0);
         var st: [ext.types.MAX_DIMS]i64 = @splat(0);
         for (0..t.ndim) |d| {
@@ -1558,12 +1558,7 @@ pub const DirectSegInSig = struct {
 
 pub fn hashDirectSegInSigs(seed: u64, sigs: []const DirectSegInSig) u64 {
     var h = std.hash.Wyhash.init(seed);
-    for (sigs) |sig| {
-        std.hash.autoHash(&h, sig.dtype);
-        std.hash.autoHash(&h, sig.ndim);
-        for (sig.shape) |d| std.hash.autoHash(&h, d);
-        for (sig.strides) |s| std.hash.autoHash(&h, s);
-    }
+    for (sigs) |sig| std.hash.autoHash(&h, sig);
     return h.final();
 }
 
