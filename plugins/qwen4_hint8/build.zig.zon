@@ -6,13 +6,13 @@
     .dependencies = .{
         .mlx_serve_kit = .{ .path = "../../.kit/kit", .lazy = true },
         .turbonax = .{
-            .url = "https://github.com/davidtai/turbonax/archive/25b193e5863c649cbf7e06e5a864d45358641579.tar.gz",
-            .hash = "turbonax-0.1.0-1X9VxNVbiACevfXJQ6R5i9FqbifzHVMs46UnkSGt8F-C",
+            .url = "https://github.com/davidtai/turbonax/archive/b163633d24aba9367951c3442f7623e18ced0e7d.tar.gz",
+            .hash = "turbonax-0.1.0-1X9VxGCEiAAhdsLWc4AaBS9gfb9ouoMXKgAzS7AnhjJP",
             .lazy = true,
         },
         .quicksilver = .{
-            .url = "https://github.com/quicksilver-ai/quicksilver/archive/0548511d36cd4f07f07116167304bed04ad3d60a.tar.gz",
-            .hash = "quicksilver-0.1.0-v3PSMyq4jQG6MXM861qf2ktXoSEgBbu3LFlKWR2OPzBl",
+            .url = "https://github.com/quicksilver-ai/quicksilver/archive/124d398fd7c106eb828db25909b81478fe63fdf1.tar.gz",
+            .hash = "quicksilver-0.1.0-v3PSM8SCkgGzBLJ_c3gGyRpMOilsDqMTj0doMkY21NWu",
             .lazy = true,
         },
     },
