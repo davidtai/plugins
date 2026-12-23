@@ -2576,10 +2576,11 @@ pub const DirectSession = struct {
                 const ev_n = g_dir_eval_cnt.swap(0, .monotonic);
                 const eph_n = g_dir_eph_cnt.swap(0, .monotonic);
                 const pool_ref_n = g_dir_pool_refused.load(.monotonic);
+                const sdpa_unfused_n = g_sdpa_unfused_refusals.load(.monotonic);
                 const arena_mb = @as(f64, @floatFromInt(compacted_hw)) / (1024.0 * 1024.0);
                 raw_kit.log.info(
-                    "[qs-direct-break] per-round (cmds={d}, waves={d}, pooled={d}, pool_refused={d}, arena={d:.1}MiB, splice={d}/{d}, eph={d}): sync={d:.2}ms bld={d:.2}ms (eval={d:.2}ms/{d}) sched={d:.2}ms enc={d:.2}ms wait={d:.2}ms (gpu_hw={d:.2}ms) mat={d:.2}ms ({d}t/{d:.1}MiB) tot={d:.2}ms\n",
-                    .{ self.replay.cmdCount(), sched.n_waves, n_pooled, pool_ref_n, arena_mb, sp_h, sp_h + sp_m, eph_n / 10, s_ms / 10.0, b_ms / 10.0, ev_ms / 10.0, ev_n / 10, sc_ms / 10.0, e_ms / 10.0, w_ms / 10.0, hw_ms / 10.0, m_ms / 10.0, up_n / 10, up_mb / 10.0, (s_ms + b_ms + sc_ms + e_ms + w_ms + m_ms) / 10.0 },
+                    "[qs-direct-break] per-round (cmds={d}, waves={d}, pooled={d}, pool_refused={d}, sdpa_unfused={d}, arena={d:.1}MiB, splice={d}/{d}, eph={d}): sync={d:.2}ms bld={d:.2}ms (eval={d:.2}ms/{d}) sched={d:.2}ms enc={d:.2}ms wait={d:.2}ms (gpu_hw={d:.2}ms) mat={d:.2}ms ({d}t/{d:.1}MiB) tot={d:.2}ms\n",
+                    .{ self.replay.cmdCount(), sched.n_waves, n_pooled, pool_ref_n, sdpa_unfused_n, arena_mb, sp_h, sp_h + sp_m, eph_n / 10, s_ms / 10.0, b_ms / 10.0, ev_ms / 10.0, ev_n / 10, sc_ms / 10.0, e_ms / 10.0, w_ms / 10.0, hw_ms / 10.0, m_ms / 10.0, up_n / 10, up_mb / 10.0, (s_ms + b_ms + sc_ms + e_ms + w_ms + m_ms) / 10.0 },
                 );
             }
         }
@@ -4543,7 +4544,16 @@ pub fn hookArgmaxAxis(res: *raw_mlx.mlx_array, a: raw_mlx.mlx_array, axis: c_int
     return assignSlot(sess, res, dst_u32);
 }
 
-var g_sdpa_unfused_logged: std.atomic.Value(bool) = .init(false);
+var g_sdpa_unfused_refusals: std.atomic.Value(u64) = .init(0);
+
+pub fn sdpaUnfusedRefusals() u64 {
+    return g_sdpa_unfused_refusals.load(.monotonic);
+}
+
+pub fn resetSdpaUnfusedRefusalsForTest() void {
+    if (comptime !builtin.is_test) @compileError("resetSdpaUnfusedRefusalsForTest is test-only");
+    g_sdpa_unfused_refusals.store(0, .monotonic);
+}
 
 pub fn hookFastSdpa(
     res: *raw_mlx.mlx_array,
@@ -4552,6 +4562,7 @@ pub fn hookFastSdpa(
     v: raw_mlx.mlx_array,
     scale: f32,
     mask_mode: ?[*:0]const u8,
+    force_fused: bool,
 ) ?c_int {
     const sess = tls_session orelse return null;
     var qt = resolveTensor(sess, q) catch |err| return logFailErr("hookFastSdpa.resolveQ", err);
@@ -4587,10 +4598,11 @@ pub fn hookFastSdpa(
     const hkv_u = std.math.cast(u32, kt.shape[1]) orelse return logFail("hookFastSdpa", "hkv cast overflow");
     const d_u = std.math.cast(u32, qt.shape[3]) orelse return logFail("hookFastSdpa", "head dim cast overflow");
     // Single-owner bf16 SDPA choice, scratch sizing, and fused dispatch shared with mlx_fast_scaled_dot_product_attention (#1302).
-    const kernel = ext.ops.sdpaMlxBf16Kernel(sess.ctx.dev.info, b_u, hq_u, hkv_u, sq, sk, d_u, is_causal, false, false) orelse
+    const kernel = ext.ops.sdpaMlxBf16Kernel(sess.ctx.dev.info, b_u, hq_u, hkv_u, sq, sk, d_u, is_causal, false, force_fused) orelse
         return logFail("hookFastSdpa", "unsupported bf16 sdpa shape");
     if (kernel == .unfused) {
-        if (!g_sdpa_unfused_logged.swap(true, .monotonic)) {
+        const n = g_sdpa_unfused_refusals.fetchAdd(1, .monotonic) + 1;
+        if (n == 1) {
             return logFail("hookFastSdpa", "unfused bf16 sdpa refused in bridge session; falling back to eager MLX");
         }
         return -1;
@@ -4622,7 +4634,7 @@ pub fn hookFastSdpa(
 }
 
 /// Test seam: runs `hookFastSdpa` in a session on `ctx` over q/k/v and returns its output tensor.
-pub fn fastSdpaInSessionForTest(ctx: *qs.Context, arena: *ext.Arena, enc: *ext.Encoder, q: ext.Tensor, k: ext.Tensor, v: ext.Tensor, scale: f32, causal: bool) !ext.Tensor {
+pub fn fastSdpaInSessionForTest(ctx: *qs.Context, arena: *ext.Arena, enc: *ext.Encoder, q: ext.Tensor, k: ext.Tensor, v: ext.Tensor, scale: f32, causal: bool, force_fused: bool) !ext.Tensor {
     if (comptime !builtin.is_test) @compileError("fastSdpaInSessionForTest is test-only");
     var owned: std.ArrayListUnmanaged(ext.Buffer) = .empty;
     defer owned.deinit(std.heap.c_allocator);
@@ -4635,7 +4647,7 @@ pub fn fastSdpaInSessionForTest(ctx: *qs.Context, arena: *ext.Arena, enc: *ext.E
     tls_session = &sess;
     defer tls_session = prev;
     var res: raw_mlx.mlx_array = .{ .ctx = null };
-    const rc = hookFastSdpa(&res, qa, ka, va, scale, if (causal) "causal" else null) orelse return error.NoSession;
+    const rc = hookFastSdpa(&res, qa, ka, va, scale, if (causal) "causal" else null, force_fused) orelse return error.NoSession;
     if (rc != 0) return error.HookFailed;
     return (sess.getSlot(res) orelse return error.HookFailed).tensor;
 }

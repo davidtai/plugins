@@ -68,15 +68,17 @@ test "gpu-q4h8: hookFastSdpa equals mlx_fast_scaled_dot_product_attention on fus
             var cb = try ctx.beginCommandBuffer(true);
             var enc = try cb.beginCompute();
             if (kernel == .unfused) {
+                const before = kit.quicksilver_bridge.bridge_impl.sdpaUnfusedRefusals();
                 try testing.expectError(
                     error.HookFailed,
-                    kit.quicksilver_bridge.bridge_impl.fastSdpaInSessionForTest(&ctx, &arena, &enc, q, k, v, scale, causal),
+                    kit.quicksilver_bridge.bridge_impl.fastSdpaInSessionForTest(&ctx, &arena, &enc, q, k, v, scale, causal, false),
                 );
+                try testing.expectEqual(before + 1, kit.quicksilver_bridge.bridge_impl.sdpaUnfusedRefusals());
                 enc.end();
                 _ = try cb.commitAndWait();
                 continue;
             }
-            const out = try kit.quicksilver_bridge.bridge_impl.fastSdpaInSessionForTest(&ctx, &arena, &enc, q, k, v, scale, causal);
+            const out = try kit.quicksilver_bridge.bridge_impl.fastSdpaInSessionForTest(&ctx, &arena, &enc, q, k, v, scale, causal, false);
             enc.end();
             _ = try cb.commitAndWait();
 
@@ -88,5 +90,45 @@ test "gpu-q4h8: hookFastSdpa equals mlx_fast_scaled_dot_product_attention on fus
             const got: [*]const u16 = @ptrCast(@alignCast(out.hostPtr().?));
             try testing.expectEqualSlices(u16, m.mlx_array_data_bfloat16(want).?[0..n], got[0..n]);
         }
+    }
+
+    // force_fused=true passthrough (verify block SQ=12, SK=64, D=256 causal):
+    // must run the fused kernel and match mlx_fast_scaled_dot_product_attention(..., force_fused=true)
+    // bit-for-bit without incrementing sdpaUnfusedRefusals.
+    {
+        var arena = try ctx.createArena(64 << 20);
+        defer arena.deinit();
+        const q_dims = [_]i32{ 1, 16, 12, 256 };
+        const kv_dims = [_]i32{ 1, 2, 64, 256 };
+        const q = try arena.allocTensor(&q_dims, .bfloat16);
+        const k = try arena.allocTensor(&kv_dims, .bfloat16);
+        const v = try arena.allocTensor(&kv_dims, .bfloat16);
+        for ([_]qs.Tensor{ q, k, v }) |t| {
+            const p: [*]u16 = @ptrCast(@alignCast(t.hostPtr().?));
+            for (p[0..t.elemCount()]) |*e| e.* = qs.f32ToBf16(rnd.float(f32) * 2.0 - 1.0);
+        }
+        const qa = m.mlx_array_new_data(q.hostPtr().?, &q_dims, 4, .bfloat16);
+        defer _ = m.mlx_array_free(qa);
+        const ka = m.mlx_array_new_data(k.hostPtr().?, &kv_dims, 4, .bfloat16);
+        defer _ = m.mlx_array_free(ka);
+        const va = m.mlx_array_new_data(v.hostPtr().?, &kv_dims, 4, .bfloat16);
+        defer _ = m.mlx_array_free(va);
+        const scale: f32 = 1.0 / 16.0;
+
+        kit.quicksilver_bridge.bridge_impl.resetSdpaUnfusedRefusalsForTest();
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        const out = try kit.quicksilver_bridge.bridge_impl.fastSdpaInSessionForTest(&ctx, &arena, &enc, q, k, v, scale, true, true);
+        enc.end();
+        _ = try cb.commitAndWait();
+        try testing.expectEqual(@as(u64, 0), kit.quicksilver_bridge.bridge_impl.sdpaUnfusedRefusals());
+
+        var want = m.mlx_array_new();
+        defer _ = m.mlx_array_free(want);
+        try testing.expectEqual(@as(c_int, 0), m.mlx_fast_scaled_dot_product_attention(&want, qa, ka, va, scale, "causal", m.mlx_array_new(), m.mlx_array_new(), true, s));
+        try testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(want));
+        const n: usize = 16 * 12 * 256;
+        const got: [*]const u16 = @ptrCast(@alignCast(out.hostPtr().?));
+        try testing.expectEqualSlices(u16, m.mlx_array_data_bfloat16(want).?[0..n], got[0..n]);
     }
 }
