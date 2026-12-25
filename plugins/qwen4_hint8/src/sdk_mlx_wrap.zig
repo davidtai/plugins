@@ -2292,7 +2292,7 @@ pub const mlx = struct {
         }
         if (qs_b.inSession()) {
             if (mask_arr.ctx != null or sinks.ctx != null) return qs_b.logFail(@src().fn_name, "mask_arr or sinks non-null in session");
-            if (qs_b.hookFastSdpa(res, queries, keys, values, scale, mask_mode)) |rc| return rc;
+            if (qs_b.hookFastSdpa(res, queries, keys, values, scale, mask_mode, force_fused)) |rc| return rc;
             return qs_b.logFail(@src().fn_name, "hookFastSdpa returned null");
         }
         return base.mlx_fast_scaled_dot_product_attention(res, queries, keys, values, scale, mask_mode, mask_arr, sinks, force_fused, s);

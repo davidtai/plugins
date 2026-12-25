@@ -2576,10 +2576,11 @@ pub const DirectSession = struct {
                 const ev_n = g_dir_eval_cnt.swap(0, .monotonic);
                 const eph_n = g_dir_eph_cnt.swap(0, .monotonic);
                 const pool_ref_n = g_dir_pool_refused.load(.monotonic);
+                const sdpa_unfused_n = g_sdpa_unfused_refusals.load(.monotonic);
                 const arena_mb = @as(f64, @floatFromInt(compacted_hw)) / (1024.0 * 1024.0);
                 raw_kit.log.info(
-                    "[qs-direct-break] per-round (cmds={d}, waves={d}, pooled={d}, pool_refused={d}, arena={d:.1}MiB, splice={d}/{d}, eph={d}): sync={d:.2}ms bld={d:.2}ms (eval={d:.2}ms/{d}) sched={d:.2}ms enc={d:.2}ms wait={d:.2}ms (gpu_hw={d:.2}ms) mat={d:.2}ms ({d}t/{d:.1}MiB) tot={d:.2}ms\n",
-                    .{ self.replay.cmdCount(), sched.n_waves, n_pooled, pool_ref_n, arena_mb, sp_h, sp_h + sp_m, eph_n / 10, s_ms / 10.0, b_ms / 10.0, ev_ms / 10.0, ev_n / 10, sc_ms / 10.0, e_ms / 10.0, w_ms / 10.0, hw_ms / 10.0, m_ms / 10.0, up_n / 10, up_mb / 10.0, (s_ms + b_ms + sc_ms + e_ms + w_ms + m_ms) / 10.0 },
+                    "[qs-direct-break] per-round (cmds={d}, waves={d}, pooled={d}, pool_refused={d}, sdpa_unfused={d}, arena={d:.1}MiB, splice={d}/{d}, eph={d}): sync={d:.2}ms bld={d:.2}ms (eval={d:.2}ms/{d}) sched={d:.2}ms enc={d:.2}ms wait={d:.2}ms (gpu_hw={d:.2}ms) mat={d:.2}ms ({d}t/{d:.1}MiB) tot={d:.2}ms\n",
+                    .{ self.replay.cmdCount(), sched.n_waves, n_pooled, pool_ref_n, sdpa_unfused_n, arena_mb, sp_h, sp_h + sp_m, eph_n / 10, s_ms / 10.0, b_ms / 10.0, ev_ms / 10.0, ev_n / 10, sc_ms / 10.0, e_ms / 10.0, w_ms / 10.0, hw_ms / 10.0, m_ms / 10.0, up_n / 10, up_mb / 10.0, (s_ms + b_ms + sc_ms + e_ms + w_ms + m_ms) / 10.0 },
                 );
             }
         }
@@ -4543,6 +4544,17 @@ pub fn hookArgmaxAxis(res: *raw_mlx.mlx_array, a: raw_mlx.mlx_array, axis: c_int
     return assignSlot(sess, res, dst_u32);
 }
 
+var g_sdpa_unfused_refusals: std.atomic.Value(u64) = .init(0);
+
+pub fn sdpaUnfusedRefusals() u64 {
+    return g_sdpa_unfused_refusals.load(.monotonic);
+}
+
+pub fn resetSdpaUnfusedRefusalsForTest() void {
+    if (comptime !builtin.is_test) @compileError("resetSdpaUnfusedRefusalsForTest is test-only");
+    g_sdpa_unfused_refusals.store(0, .monotonic);
+}
+
 pub fn hookFastSdpa(
     res: *raw_mlx.mlx_array,
     q: raw_mlx.mlx_array,
@@ -4550,6 +4562,7 @@ pub fn hookFastSdpa(
     v: raw_mlx.mlx_array,
     scale: f32,
     mask_mode: ?[*:0]const u8,
+    force_fused: bool,
 ) ?c_int {
     const sess = tls_session orelse return null;
     var qt = resolveTensor(sess, q) catch |err| return logFailErr("hookFastSdpa.resolveQ", err);
@@ -4579,30 +4592,134 @@ pub fn hookFastSdpa(
     } else false;
     const sk = std.math.cast(u32, kt.shape[2]) orelse return logFail("hookFastSdpa", "sk cast overflow");
     const sq = std.math.cast(u32, qt.shape[2]) orelse return logFail("hookFastSdpa", "sq cast overflow");
-    if (is_causal and sk < sq) return logFail("hookFastSdpa", "causal sk < sq");
-    const causal_off: u32 = if (is_causal) sk - sq else 0;
-    const dst = sess.allocArenaTensor(qt.shapeSlice(), qt.dtype) catch |err| return logFailErr("hookFastSdpa.allocTensor", err);
     const b_u = std.math.cast(u32, qt.shape[0]) orelse return logFail("hookFastSdpa", "batch cast overflow");
     const hq_u = std.math.cast(u32, qt.shape[1]) orelse return logFail("hookFastSdpa", "hq cast overflow");
     const hkv_u = std.math.cast(u32, kt.shape[1]) orelse return logFail("hookFastSdpa", "hkv cast overflow");
     const d_u = std.math.cast(u32, qt.shape[3]) orelse return logFail("hookFastSdpa", "head dim cast overflow");
-    // Decode steps run the kernel mlx_fast_scaled_dot_product_attention picks; wider steps run its generic branch.
-    if (ext.ops.decodeMlxBf16Kernel(sess.ctx.dev, b_u, hq_u, hkv_u, sq, sk, d_u)) |kernel| {
-        var scratch: [3]?ext.Tensor = .{ null, null, null };
-        if (ext.ops.decodeMlxBf16Scratch(kernel, b_u, hq_u, sq, d_u)) |specs| {
-            for (specs, 0..) |spec, i| {
-                scratch[i] = sess.allocArenaTensor(spec.shape(), spec.dtype) catch |err| return logFailErr("hookFastSdpa.allocScratch", err);
+    const vd_u = std.math.cast(u32, vt.shape[3]) orelse return logFail("hookFastSdpa", "v head dim cast overflow");
+
+    // Single-owner Stock MLX SDPA choice, scratch sizing, and fused dispatch shared with mlx_fast_scaled_dot_product_attention (#1302).
+    const stock = ext.mlx_sdpa_stock;
+    const shape: stock.StockSdpaShape = .{
+        .B = b_u,
+        .H = hq_u,
+        .kvH = hkv_u,
+        .qL = sq,
+        .kL = sk,
+        .D = d_u,
+        .V_D = vd_u,
+        .dtype = qt.dtype,
+    };
+    const p = stock.plan(sess.ctx.dev.info, shape, .{
+        .is_causal = is_causal,
+        .force_fused = force_fused,
+    });
+    switch (p) {
+        .unfused, .full_blocked_d512, .full_nax_pad96 => {
+            const n = g_sdpa_unfused_refusals.fetchAdd(1, .monotonic) + 1;
+            if (n == 1) {
+                return logFail("hookFastSdpa", "unfused/multi-op sdpa refused in bridge session; falling back to eager MLX");
             }
-        }
-        ext.ops.sdpaDecodeMlxBf16(sess.ctx.dev, &sess.ctx.pipelines, sess.enc, kernel, qt, kt, vt, scratch, dst, scale, is_causal, causal_off, abi_order) catch |err| return logFailErr("hookFastSdpa.sdpaDecodeMlxBf16", err);
-    } else {
-        ext.ops.sdpa(sess.ctx.dev, &sess.ctx.pipelines, sess.enc, qt, kt, vt, dst, scale, is_causal, causal_off, abi_order) catch |err| return logFailErr("hookFastSdpa.sdpa", err);
+            return -1;
+        },
+        .refuse_force_fused => |reason| return logFail("hookFastSdpa", reason),
+        .unavailable => |ch| return logFail("hookFastSdpa", ch.unavailableMessage()),
+        else => {},
+    }
+
+    const out_dims = [_]i32{ qt.shape[0], qt.shape[1], qt.shape[2], vt.shape[3] };
+    const dst = sess.allocArenaTensor(&out_dims, qt.dtype) catch |err| return logFailErr("hookFastSdpa.allocTensor", err);
+
+    switch (p) {
+        .vector_1pass => |v1| {
+            const resolved = stock.resolveVector1PassPso(
+                sess.ctx.dev,
+                &sess.ctx.pipelines,
+                qt.dtype,
+                d_u,
+                vd_u,
+                v1.csl,
+                false,
+                false,
+                false,
+                -1,
+                .mlx_abi,
+            ) catch |err| return logFailErr("hookFastSdpa.resolveVector1PassPso", err);
+            if (resolved.fits_1024) {
+                stock.dispatchVector1PassWithPso(
+                    sess.ctx.dev,
+                    sess.enc,
+                    resolved.pso,
+                    qt,
+                    kt,
+                    vt,
+                    null,
+                    null,
+                    dst,
+                    scale,
+                    .{},
+                ) catch |err| return logFailErr("hookFastSdpa.dispatchVector1Pass", err);
+            } else {
+                const fb_blocks = stock.fallback2PassBlocks(sess.ctx.dev.info, shape, is_causal, -1);
+                const fb_specs = stock.scratchFor2Pass(qt.dtype, b_u, hq_u, sq, fb_blocks, vd_u) catch |err|
+                    return logFailErr("hookFastSdpa.fbScratch", err);
+                var fb_scr: [3]ext.Tensor = undefined;
+                for (fb_specs, 0..) |spec, i| {
+                    fb_scr[i] = sess.allocArenaTensor(spec.shape(), spec.dtype) catch |err|
+                        return logFailErr("hookFastSdpa.allocFbScratch", err);
+                }
+                stock.dispatchVector2Pass(
+                    sess.ctx.dev,
+                    &sess.ctx.pipelines,
+                    sess.enc,
+                    qt,
+                    kt,
+                    vt,
+                    null,
+                    null,
+                    fb_scr[0],
+                    fb_scr[1],
+                    fb_scr[2],
+                    dst,
+                    scale,
+                    v1.csl,
+                    fb_blocks,
+                    false,
+                    -1,
+                    .{},
+                    .mlx_abi,
+                ) catch |err| return logFailErr("hookFastSdpa.dispatchVector2PassFallback", err);
+            }
+        },
+        else => {
+            var scratch: [3]?ext.Tensor = .{ null, null, null };
+            const scratch_specs = stock.scratch(p, shape) catch |err|
+                return logFailErr("hookFastSdpa.scratch", err);
+            if (scratch_specs) |specs| {
+                for (specs, 0..) |spec, i| {
+                    scratch[i] = sess.allocArenaTensor(spec.shape(), spec.dtype) catch |err|
+                        return logFailErr("hookFastSdpa.allocScratch", err);
+                }
+            }
+            stock.dispatchFused(
+                sess.ctx.dev,
+                &sess.ctx.pipelines,
+                sess.enc,
+                p,
+                qt,
+                kt,
+                vt,
+                dst,
+                scale,
+                .{ .scratch = scratch, .is_causal = is_causal },
+            ) catch |err| return logFailErr("hookFastSdpa.dispatchFused", err);
+        },
     }
     return assignSlot(sess, res, dst);
 }
 
 /// Test seam: runs `hookFastSdpa` in a session on `ctx` over q/k/v and returns its output tensor.
-pub fn fastSdpaInSessionForTest(ctx: *qs.Context, arena: *ext.Arena, enc: *ext.Encoder, q: ext.Tensor, k: ext.Tensor, v: ext.Tensor, scale: f32, causal: bool) !ext.Tensor {
+pub fn fastSdpaInSessionForTest(ctx: *qs.Context, arena: *ext.Arena, enc: *ext.Encoder, q: ext.Tensor, k: ext.Tensor, v: ext.Tensor, scale: f32, causal: bool, force_fused: bool) !ext.Tensor {
     if (comptime !builtin.is_test) @compileError("fastSdpaInSessionForTest is test-only");
     var owned: std.ArrayListUnmanaged(ext.Buffer) = .empty;
     defer owned.deinit(std.heap.c_allocator);
@@ -4615,7 +4732,7 @@ pub fn fastSdpaInSessionForTest(ctx: *qs.Context, arena: *ext.Arena, enc: *ext.E
     tls_session = &sess;
     defer tls_session = prev;
     var res: raw_mlx.mlx_array = .{ .ctx = null };
-    const rc = hookFastSdpa(&res, qa, ka, va, scale, if (causal) "causal" else null) orelse return error.NoSession;
+    const rc = hookFastSdpa(&res, qa, ka, va, scale, if (causal) "causal" else null, force_fused) orelse return error.NoSession;
     if (rc != 0) return error.HookFailed;
     return (sess.getSlot(res) orelse return error.HookFailed).tensor;
 }

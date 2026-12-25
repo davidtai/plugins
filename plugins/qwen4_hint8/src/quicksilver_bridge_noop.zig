@@ -270,7 +270,7 @@ pub inline fn hookSigmoid(_: *raw_mlx.mlx_array, _: raw_mlx.mlx_array) ?c_int {
 pub inline fn hookArgmaxAxis(_: *raw_mlx.mlx_array, _: raw_mlx.mlx_array, _: c_int, _: bool) ?c_int {
     return null;
 }
-pub inline fn hookFastSdpa(_: *raw_mlx.mlx_array, _: raw_mlx.mlx_array, _: raw_mlx.mlx_array, _: raw_mlx.mlx_array, _: f32, _: ?[*:0]const u8) ?c_int {
+pub inline fn hookFastSdpa(_: *raw_mlx.mlx_array, _: raw_mlx.mlx_array, _: raw_mlx.mlx_array, _: raw_mlx.mlx_array, _: f32, _: ?[*:0]const u8, _: bool) ?c_int {
     return null;
 }
 pub inline fn hookMoeRouteTopK(_: raw_mlx.mlx_array, _: c_int, _: raw_mlx.mlx_dtype) ?struct { inds: raw_mlx.mlx_array, scores: raw_mlx.mlx_array } {
