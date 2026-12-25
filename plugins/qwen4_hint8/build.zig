@@ -15,7 +15,8 @@
 //! - `-Dprecompile-metal=<bool>`: optional override forwarded to Quicksilver only when set (otherwise uses Quicksilver's default).
 //! - `-Dverify-readonly-inputs=<bool>`: optional override forwarded to Quicksilver only when set (enables CbC read-only input checksum verification).
 //! - `-Dturbonax=<path>`: local TurboNAX checkout (zero network fetch; never touches `b.lazyDependency("turbonax", ...)`).
-//!   Without it, TurboNAX comes from `build.zig.zon`, pinned by URL and hash.
+//!   Without it, TurboNAX comes from `build.zig.zon`, pinned by URL and hash. `-Dquicksilver=true` always takes the
+//!   session router from that pin, so it needs the package in the Zig cache.
 //! - `-Dmlx-serve-kit=<path>`: staged kit folder overriding `../../.kit/kit`.
 
 const std = @import("std");
@@ -435,6 +436,7 @@ fn buildQuicksilverModules(
             .optimize = optimize,
         })) orelse return null;
     const qs_mod = qs_dep.module("quicksilver");
+    const tnx_nax_int8 = turbonaxNaxInt8(b, qs_dep, target, optimize) orelse return null;
     const bridge = b.createModule(.{
         .root_source_file = b.path("src/quicksilver_bridge.zig"),
         .target = target,
@@ -444,9 +446,26 @@ fn buildQuicksilverModules(
             .{ .name = "mlx_serve_raw", .module = mlx_serve_raw },
             .{ .name = "mlx_c", .module = mlx_c },
             .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "turbonax_nax_int8", .module = tnx_nax_int8 },
         },
     });
     return .{ .qs_mod = qs_mod, .bridge_mod = bridge };
+}
+
+/// TurboNAX's Quicksilver group `turbonax_nax_int8` from the `build.zig.zon` pin (also with `-Dturbonax=<path>`),
+/// built on this plugin's Quicksilver so that the bridge's tensors and encoder have one type.
+fn turbonaxNaxInt8(
+    b: *std.Build,
+    qs_dep: *std.Build.Dependency,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+) ?*std.Build.Module {
+    const tnx_dep = b.lazyDependency("turbonax", .{ .target = target, .optimize = optimize }) orelse return null;
+    const mod = tnx_dep.module("turbonax_nax_int8");
+    mod.addImport("quicksilver", qs_dep.module("quicksilver"));
+    mod.addImport("quickgroup_fusion", qs_dep.module("quickgroup_fusion"));
+    mod.import_table.get("turbonax_fusion_generated").?.addImport("quicksilver", qs_dep.module("quicksilver"));
+    return mod;
 }
 
 /// TurboNAX: `-Dturbonax=<path>` first, then the URL + hash pin in `build.zig.zon`.
