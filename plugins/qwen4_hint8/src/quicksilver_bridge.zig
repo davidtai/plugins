@@ -520,7 +520,6 @@ const CkFastEntry = struct {
     pso: ext.Pipeline,
     shape_infos: [31]ext.custom_kernel.ShapeInfo = @splat(.{}),
     n_ins: u8 = 0,
-    write_in_mask: u32 = 0,
 };
 var g_ck_fast_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER;
 var g_ck_fast_cache: std.AutoHashMapUnmanaged(u64, CkFastEntry) = .empty;
@@ -3949,13 +3948,13 @@ pub fn hookFastMetalKernelApply(
             }
             return -1;
         };
-        // Read reflected binding access directly from the compiled Metal pipeline (#875 CbC).
-        const write_in_mask = ext.custom_kernel.writtenInputsFromPipeline(
+        // Validate reflected binding access from the compiled Metal pipeline before caching (#875 CbC).
+        _ = ext.custom_kernel.writtenInputsFromPipeline(
             pso,
             in_tensors[0..n_ins],
             gen.shape_infos[0..n_ins],
         ) catch |err| return logFailErr("hookFastMetalKernelApply.writtenInputs", err);
-        var ce: CkFastEntry = .{ .pso = pso, .n_ins = @intCast(n_ins), .write_in_mask = write_in_mask };
+        var ce: CkFastEntry = .{ .pso = pso, .n_ins = @intCast(n_ins) };
         for (0..n_ins) |i| ce.shape_infos[i] = gen.shape_infos[i];
         {
             _ = std.c.pthread_mutex_lock(&g_ck_fast_mu);
@@ -3965,45 +3964,19 @@ pub fn hookFastMetalKernelApply(
         break :blk_miss ce;
     };
 
-    // Fast-path bind + dispatch (zero MSL regeneration, zero string duping, zero Wyhash over source!).
-    if (init_val) |iv| {
-        for (out_tensors[0..n_outs]) |out_t| {
-            ext.ops.fillAny(sess.ctx.dev, &sess.ctx.pipelines, sess.enc, out_t, iv) catch |err| return logFailErr("hookFastMetalKernelApply.fillInit", err);
-        }
-        sess.enc.memoryBarrierBuffers();
-    }
-    sess.enc.setPipeline(entry.pso);
-    var slot: u32 = 0;
-    for (in_tensors[0..n_ins], 0..) |in_t, i| {
-        const is_in_write = (entry.write_in_mask == 0xFFFF_FFFF) or
-            ((i < 31) and ((entry.write_in_mask & (@as(u32, 1) << @as(u5, @intCast(i)))) != 0));
-        if (is_in_write) {
-            sess.enc.setTensor(in_t, slot) catch |err| return logFailErr("hookFastMetalKernelApply.setIn", err);
-        } else {
-            sess.enc.setTensorReadOnly(in_t, slot) catch |err| return logFailErr("hookFastMetalKernelApply.setIn", err);
-        }
-        slot += 1;
-        if (in_t.ndim > 0) {
-            if (entry.shape_infos[i].has_shape) {
-                sess.enc.setBytes(@ptrCast(&in_t.shape[0]), @as(usize, in_t.ndim) * @sizeOf(i32), slot) catch |err| return logFailErr("hookFastMetalKernelApply.setShape", err);
-                slot += 1;
-            }
-            if (entry.shape_infos[i].has_strides) {
-                sess.enc.setBytes(@ptrCast(&in_t.strides[0]), @as(usize, in_t.ndim) * @sizeOf(i64), slot) catch |err| return logFailErr("hookFastMetalKernelApply.setStrides", err);
-                slot += 1;
-            }
-            if (entry.shape_infos[i].has_ndim) {
-                const nd: i32 = @intCast(in_t.ndim);
-                sess.enc.setValue(i32, &nd, slot) catch |err| return logFailErr("hookFastMetalKernelApply.setNdim", err);
-                slot += 1;
-            }
-        }
-    }
-    for (out_tensors[0..n_outs]) |out_t| {
-        sess.enc.setTensor(out_t, slot) catch |err| return logFailErr("hookFastMetalKernelApply.setOut", err);
-        slot += 1;
-    }
-    sess.enc.dispatchThreads(grid, tg) catch |err| return logFailErr("hookFastMetalKernelApply.dispatch", err);
+    // Fast-path validated + ticketed bind + dispatch (zero MSL regeneration, zero string duping).
+    ext.custom_kernel.dispatchPsoRw(
+        sess.ctx.dev,
+        &sess.ctx.pipelines,
+        sess.enc,
+        entry.pso,
+        entry.shape_infos[0..n_ins],
+        in_tensors[0..n_ins],
+        out_tensors[0..n_outs],
+        grid,
+        tg,
+        init_val,
+    ) catch |err| return logFailErr("hookFastMetalKernelApply.dispatch", err);
 
     if (do_p) {
         const tp3 = monoNs();
