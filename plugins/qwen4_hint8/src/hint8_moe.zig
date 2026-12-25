@@ -2179,7 +2179,7 @@ pub fn routeTopK(logits: Array, k: c_int, dt: mlx.mlx_dtype, gate: ?router_kerne
         }
     }
 
-    // Chain fallback: softmax(f32) -> argpartition top-k -> take_along_axis -> normalize
+    // Chain fallback, as stock MLX routes: softmax(f32) -> the last k of an ascending argpartition -> normalize
     var l32 = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(l32);
     try mlx.check(mlx.mlx_astype(&l32, logits, .float32, s));
@@ -2187,19 +2187,17 @@ pub fn routeTopK(logits: Array, k: c_int, dt: mlx.mlx_dtype, gate: ?router_kerne
     defer _ = mlx.mlx_array_free(probs);
     try mlx.check(mlx.mlx_softmax_axis(&probs, l32, -1, false, s));
 
-    var neg = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(neg);
-    try mlx.check(mlx.mlx_negative(&neg, probs, s));
+    const psh = mlx.getShape(probs);
+    const e_cnt = psh[psh.len - 1];
     var part = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(part);
-    try mlx.check(mlx.mlx_argpartition_axis(&part, neg, k - 1, -1, s));
+    try mlx.check(mlx.mlx_argpartition_axis(&part, probs, e_cnt - k, -1, s));
 
-    const psh = mlx.getShape(probs);
     var stop: [8]c_int = undefined;
     var start: [8]c_int = @splat(0);
     var st: [8]c_int = @splat(1);
     @memcpy(stop[0..psh.len], psh);
-    stop[psh.len - 1] = k;
+    start[psh.len - 1] = e_cnt - k;
 
     var inds = mlx.mlx_array_new();
     errdefer _ = mlx.mlx_array_free(inds);
@@ -5551,6 +5549,138 @@ test "qwen4_hint8: Big Swing #1 moeH4l2PassEnabled and moeSelfGrpM8Enabled defau
     try checkBool("MLX_SERVE_QWEN4_MOE_SELFGRP_M8", &g_moe_selfgrp_m8_flag, &moeSelfGrpM8Enabled);
     try checkBool("MLX_SERVE_QWEN4_MOE_GRP_FUSED_RT", &g_moe_grp_fused_rt_flag, &moeGrpFusedRtEnabled);
     try checkBool("MLX_SERVE_QWEN4_MOE_GRP_FUSED_SH", &g_moe_grp_fused_sh_flag, &moeGrpFusedShEnabled);
+}
+
+test "gpu-q4h8: routeTopK picks stock MLX's experts when scores are equal" {
+    if (mlx.noGpuBackend()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    const rows: c_int = 512;
+    const experts: c_int = 256;
+    const topk: c_int = 8;
+
+    // Router logits spread so narrowly that BF16 makes many of them equal.
+    var key = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(key);
+    try mlx.check(mlx.mlx_random_key(&key, 0x71e5));
+    const lo = mlx.mlx_array_new_float(8.0);
+    defer _ = mlx.mlx_array_free(lo);
+    const hi = mlx.mlx_array_new_float(9.0);
+    defer _ = mlx.mlx_array_free(hi);
+    var wide = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(wide);
+    try mlx.check(mlx.mlx_random_uniform(&wide, lo, hi, &[_]c_int{ rows, experts }, 2, .float32, key, s));
+    var logits = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(logits);
+    try mlx.check(mlx.mlx_astype(&logits, wide, .bfloat16, s));
+
+    // Stock: softmax, then the last 8 of an ascending argpartition.
+    var probs = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(probs);
+    try mlx.check(mlx.mlx_softmax_axis(&probs, logits, -1, true, s));
+    var part = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(part);
+    try mlx.check(mlx.mlx_argpartition_axis(&part, probs, experts - topk, -1, s));
+    var stock = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(stock);
+    try mlx.check(mlx.mlx_slice(&stock, part, &[_]c_int{ 0, experts - topk }, 2, &[_]c_int{ rows, experts }, 2, &[_]c_int{ 1, 1 }, 2, s));
+
+    const zeros = mlx.mlx_array_new_float(0.0);
+    defer _ = mlx.mlx_array_free(zeros);
+    var x = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(x);
+    try mlx.check(mlx.mlx_broadcast_to(&x, zeros, &[_]c_int{ rows, 2048 }, 2, s));
+    var x_bf = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(x_bf);
+    try mlx.check(mlx.mlx_astype(&x_bf, x, .bfloat16, s));
+    var w_bf = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(w_bf);
+    try mlx.check(mlx.mlx_slice(&w_bf, x_bf, &[_]c_int{ 0, 0 }, 2, &[_]c_int{ 1, 2048 }, 2, &[_]c_int{ 1, 1 }, 2, s));
+
+    const sorted = struct {
+        fn run(a: Array, st: Stream) !Array {
+            var u = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(u);
+            try mlx.check(mlx.mlx_astype(&u, a, .int32, st));
+            var o = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(o);
+            try mlx.check(mlx.mlx_sort_axis(&o, u, -1, st));
+            try mlx.check(mlx.mlx_array_eval(o));
+            return o;
+        }
+    }.run;
+    const want = try sorted(stock, s);
+    defer _ = mlx.mlx_array_free(want);
+    for ([_]?router_kernel.RouterGate{ null, .{ .x = x_bf, .w = w_bf } }) |gate| {
+        const got = try routeTopK(logits, topk, .bfloat16, gate, s);
+        defer _ = mlx.mlx_array_free(got.inds);
+        defer _ = mlx.mlx_array_free(got.scores);
+        defer if (got.gate_logit.ctx != null) {
+            _ = mlx.mlx_array_free(got.gate_logit);
+        };
+        const have = try sorted(got.inds, s);
+        defer _ = mlx.mlx_array_free(have);
+        const n: usize = @intCast(rows * topk);
+        try std.testing.expectEqualSlices(i32, mlx.mlx_array_data_int32(want).?[0..n], mlx.mlx_array_data_int32(have).?[0..n]);
+    }
+}
+
+test "gpu-q4h8: routeTopK records in a Quicksilver session and equals the router outside it" {
+    if (comptime !kit.has_quicksilver) return error.SkipZigTest;
+    if (mlx.noGpuBackend()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    const Seg = struct {
+        fn build(ctx: *@This(), in: []const Array) anyerror![]Array {
+            const rt = try routeTopK(in[0], 8, .bfloat16, null, ctx.s);
+            return std.heap.c_allocator.dupe(Array, &.{ rt.inds, rt.scores });
+        }
+        s: Stream,
+        layout: u8 = 0,
+    };
+
+    // 1 and 16 rows are what a verify round sends; 17 needs a second dispatch.
+    for ([_]c_int{ 1, 16, 17 }) |rows| {
+        // Scores on a 1/16 grid, so that every row has equal ones.
+        var key = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(key);
+        try mlx.check(mlx.mlx_random_key(&key, 0x5e55 + @as(u64, @intCast(rows))));
+        const lo = mlx.mlx_array_new_float(8.0);
+        defer _ = mlx.mlx_array_free(lo);
+        const hi = mlx.mlx_array_new_float(9.0);
+        defer _ = mlx.mlx_array_free(hi);
+        var wide = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(wide);
+        try mlx.check(mlx.mlx_random_uniform(&wide, lo, hi, &[_]c_int{ rows, 256 }, 2, .float32, key, s));
+        var logits = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(logits);
+        try mlx.check(mlx.mlx_astype(&logits, wide, .bfloat16, s));
+        try mlx.check(mlx.mlx_array_eval(logits));
+
+        const want = try routeTopK(logits, 8, .bfloat16, null, s);
+        defer _ = mlx.mlx_array_free(want.inds);
+        defer _ = mlx.mlx_array_free(want.scores);
+        try mlx.check(mlx.mlx_array_eval(want.inds));
+        try mlx.check(mlx.mlx_array_eval(want.scores));
+
+        const ds = try kit.quicksilver_bridge.DirectSession.begin(.trunk, s, 16 << 20);
+        var ctx: Seg = .{ .s = s };
+        var layout: [1]u8 = undefined;
+        const outs = ds.spliceOrRecord(0x71e5, @intCast(rows), false, Seg, &ctx, Seg.build, &.{logits}, &layout) catch |err| {
+            ds.abort(&.{});
+            return err;
+        };
+        defer std.heap.c_allocator.free(outs);
+        var inds = outs[0];
+        var scores = outs[1];
+        try ds.executeAndMaterialize(&.{ &inds, &scores });
+        defer _ = mlx.mlx_array_free(inds);
+        defer _ = mlx.mlx_array_free(scores);
+        try mlx.check(mlx.mlx_array_eval(inds));
+        try mlx.check(mlx.mlx_array_eval(scores));
+
+        const n: usize = @intCast(rows * 8);
+        try std.testing.expectEqualSlices(u32, mlx.mlx_array_data_uint32(want.inds).?[0..n], mlx.mlx_array_data_uint32(inds).?[0..n]);
+        try std.testing.expectEqualSlices(u16, mlx.mlx_array_data_bfloat16(want.scores).?[0..n], mlx.mlx_array_data_bfloat16(scores).?[0..n]);
+    }
 }
 
 test "gpu-q4h8: moeRouterTopKGate parity and 40L A/B microbench" {

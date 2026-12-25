@@ -19,6 +19,7 @@ const raw_kit = @import("mlx_serve_raw");
 const raw_mlx = raw_kit.mlx;
 const mlx_c = @import("mlx_c");
 const qs = @import("quicksilver");
+const tnx_nax_int8 = @import("turbonax_nax_int8");
 const ext = qs.ext;
 /// The hooks stand in for `mlx_*` calls, so they run the `mlx_*` ABI's math order.
 const abi_order = qs.mlx.abi_order;
@@ -4737,52 +4738,40 @@ pub fn fastSdpaInSessionForTest(ctx: *qs.Context, arena: *ext.Arena, enc: *ext.E
     return (sess.getSlot(res) orelse return error.HookFailed).tensor;
 }
 
-/// High-level `ext.llm` MoE router hook (`logits [..., E]` bf16 -> `inds [..., K]` i32, `scores [..., K]` dt).
-pub fn hookMoeRouteTopK(
-    logits: raw_mlx.mlx_array,
-    k: c_int,
-    dt: raw_mlx.mlx_dtype,
-) ?struct { inds: raw_mlx.mlx_array, scores: raw_mlx.mlx_array } {
+/// TurboNAX's MoE router (equal scores -> highest expert index, as stock MLX):
+/// `logits [..., 256]` bf16 -> `inds [..., 8]` u32, `scores [..., 8]` bf16.
+pub fn hookMoeRouteTopK(logits: raw_mlx.mlx_array, k: c_int, dt: raw_mlx.mlx_dtype) ?struct { inds: raw_mlx.mlx_array, scores: raw_mlx.mlx_array } {
     const sess = tls_session orelse return null;
-    if (k <= 0 or k > 16) return null;
+    const router = tnx_nax_int8.moe_route_gate;
+    if (k != router.SUPPORTED_TOPK or dt != .bfloat16) return null;
     var lt = resolveTensor(sess, logits) catch return null;
-    if (lt.ndim < 2 or lt.dtype != .bfloat16) return null;
-    if (!lt.isRowContiguous()) lt = ensureContiguousTensor(sess, lt) catch return null;
+    if (lt.ndim < 2 or lt.dtype != .bfloat16 or lt.shape[lt.ndim - 1] != router.ROUTER_E_DIM) return null;
+    lt = ensureContiguousTensor(sess, lt) catch return null;
 
-    const E = lt.shape[lt.ndim - 1];
-    if (E <= 0 or E > 512) return null;
-    const M: i32 = std.math.cast(i32, lt.elemCount() / @as(usize, @intCast(E))) orelse return null;
-    const lt_2d = lt.reshape(&.{ M, E }) catch return null;
-
-    const want_dt = toQsDType(dt) catch return null;
-    const direct_dt: ext.DType = if (want_dt == .bfloat16) .bfloat16 else .float32;
+    const rows = lt.elemCount() / router.ROUTER_E_DIM;
+    const rows_i = std.math.cast(i32, rows) orelse return null;
     var out_dims = lt.shape;
-    out_dims[lt.ndim - 1] = @intCast(k);
-    const out_ids = sess.allocArenaTensor(out_dims[0..lt.ndim], .int32) catch return null;
-    const out_w_direct = sess.allocArenaTensor(out_dims[0..lt.ndim], direct_dt) catch return null;
+    out_dims[lt.ndim - 1] = k;
+    const inds = sess.allocArenaTensor(out_dims[0..lt.ndim], .uint32) catch return null;
+    const scores = sess.allocArenaTensor(out_dims[0..lt.ndim], .bfloat16) catch return null;
+    const logits_2d = lt.reshape(&.{ rows_i, router.ROUTER_E_DIM }) catch return null;
+    const inds_2d = inds.reshape(&.{ rows_i, k }) catch return null;
+    const scores_2d = scores.reshape(&.{ rows_i, k }) catch return null;
 
-    ext.llm.moeRouteTopK(
-        sess.ctx.dev,
-        &sess.ctx.pipelines,
-        sess.enc,
-        lt_2d,
-        null,
-        out_ids,
-        out_w_direct,
-        .{ .top_k = @intCast(k), .use_sigmoid = false, .renorm = true, .route_scale = 1.0 },
-    ) catch return null;
-
-    const out_scores = if (want_dt == direct_dt) out_w_direct else blk_c: {
-        const cast_t = sess.allocArenaTensor(out_dims[0..lt.ndim], want_dt) catch return null;
-        ext.ops.cast(sess.ctx.dev, &sess.ctx.pipelines, sess.enc, out_w_direct, cast_t) catch return null;
-        break :blk_c cast_t;
+    var row: usize = 0;
+    while (row < rows) {
+        const n: usize = @min(rows - row, router.ROUTER_MAX_M);
+        _ = router.encodeMoeRouterSoftmax(sess.ctx.dev, &sess.ctx.pipelines, sess.enc, .{
+            .logits = logits_2d.sliceDim0(row, n) catch return null,
+            .inds = inds_2d.sliceDim0(row, n) catch return null,
+            .scores = scores_2d.sliceDim0(row, n) catch return null,
+        }) catch return null;
+        row += n;
+    }
+    return .{
+        .inds = sess.allocSlot(inds) catch return null,
+        .scores = sess.allocSlot(scores) catch return null,
     };
-
-    var out_ids_u32 = out_ids;
-    out_ids_u32.dtype = .uint32;
-    const ids_h = sess.allocSlot(out_ids_u32) catch return null;
-    const sc_h = sess.allocSlot(out_scores) catch return null;
-    return .{ .inds = ids_h, .scores = sc_h };
 }
 
 /// High-level `ext.llm` fused joined SwiGLU (`gate_up [..., 2*I]` bf16 -> `out [..., I]` bf16).

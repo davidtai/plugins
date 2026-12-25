@@ -2258,7 +2258,31 @@ pub fn Blocks(
                 const MoeRouting = raw_blocks.moe.routing.MoeRouting;
 
                 pub const RouterMode = raw_rk.RouterMode;
-                pub const ROUTER_SOURCES = raw_rk.ROUTER_SOURCES;
+                /// The kit's router kernels. The softmax ones give equal scores to the highest expert index, as
+                /// stock MLX's argpartition does; the kit gives them to the lowest.
+                pub const ROUTER_SOURCES = blk: {
+                    var src = raw_rk.ROUTER_SOURCES;
+                    for ([_]RouterMode{ .softmax, .softmax_gate }) |m| src[@intFromEnum(m)] = tiesToHighestIndex(src[@intFromEnum(m)]);
+                    break :blk src;
+                };
+
+                fn tiesToHighestIndex(comptime kit_src: [:0]const u8) [:0]const u8 {
+                    return comptime blk: {
+                        @setEvalBranchQuota(1_000_000);
+                        var src: [:0]const u8 = kit_src;
+                        for ([_][2][]const u8{
+                            .{ "if (mine[i] > best)", "if (mine[i] >= best)" },
+                            .{ "(best == gmax) ? lane + 32 * bslot : 0xFFFFFFFFu", "(best == gmax) ? lane + 32 * bslot : 0u" },
+                            .{ "metal::min(simd_min(cand), uint(NE - 1))", "metal::min(simd_max(cand), uint(NE - 1))" },
+                        }) |e| {
+                            const at = std.mem.indexOf(u8, src, e[0]) orelse @compileError("the kit's router kernel changed: no '" ++ e[0] ++ "'");
+                            const tail = src[at + e[0].len ..];
+                            if (std.mem.indexOf(u8, tail, e[0]) != null) @compileError("the kit's router kernel changed: more than one '" ++ e[0] ++ "'");
+                            src = src[0..at] ++ e[1] ++ tail;
+                        }
+                        break :blk src;
+                    };
+                }
                 pub const ShapeKey = raw_rk.ShapeKey;
                 pub const RouterGate = raw_rk.RouterGate;
                 pub const moeRouterThreadGroup = raw_rk.moeRouterThreadGroup;
@@ -2266,10 +2290,10 @@ pub fn Blocks(
 
                 const ROUTER_MAX_EXPERTS: c_int = 2048;
                 const ROUTER_NAMES = [5][*:0]const u8{
-                    "mlxserve_moe_router_softmax",
+                    "qwen4_moe_router_softmax", // not the kit's name: MLX keys a kernel's library on it
                     "mlxserve_moe_router_sigmoid",
                     "mlxserve_moe_router_sigmoid_grouped",
-                    "mlxserve_moe_router_softmax_gate",
+                    "qwen4_moe_router_softmax_gate",
                     "mlxserve_moe_router_logit_bias",
                 };
 
@@ -2333,7 +2357,7 @@ pub fn Blocks(
                     topk_group: c_int,
                     gate: ?RouterGate,
                 ) !?MoeRouting {
-                    if (!zero_mlx_only and !isZeroMlx()) return raw_rk.moeRouterTopK(s, logits, bias, k, mode_in, route_norm, route_scale, out_dtype, n_group, topk_group, gate);
+                    if (mode_in != .softmax and mode_in != .softmax_gate and !zero_mlx_only and !isZeroMlx()) return raw_rk.moeRouterTopK(s, logits, bias, k, mode_in, route_norm, route_scale, out_dtype, n_group, topk_group, gate);
                     if (!moeRouterFusedEnabled() or !mlx.streamIsGpu(s)) return null;
                     const mode: RouterMode = if (gate != null and mode_in == .softmax) .softmax_gate else mode_in;
                     const sigmoid_mode = mode == .sigmoid_bias or mode == .sigmoid_bias_grouped or mode == .logit_bias;
