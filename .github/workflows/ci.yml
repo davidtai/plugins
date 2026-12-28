@@ -8,8 +8,8 @@ on:
     - cron: "17 5 * * 1" # weekly: a toolchain or kit change must not rot a plugin unseen
 
 jobs:
-  all-plugins-compile:
-    runs-on: macos-26
+  lint-and-index:
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - name: Repo rules
@@ -18,6 +18,11 @@ jobs:
         run: |
           scripts/gen-index.sh
           git diff --exit-code plugins.json
+
+  all-plugins-compile:
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v4
       # fetch-kit stages the kit of mlx-serve at exactly MLX_SERVE_REF: the KIT_VERSION release's asset only when that
       # tag is at MLX_SERVE_REF, else built there (scripts/build-kit.sh). Its mlx + mlx-c stage is the slow part, so it
       # and the kit are cached on the pins.
